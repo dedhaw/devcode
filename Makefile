@@ -7,8 +7,8 @@ BIN         := ./target/debug/devcode
 RELEASE_BIN := ./target/release/devcode
 MODEL       ?= inkling-2-mini-64k:latest
 
-.PHONY: help build release install run fast doctor scout plan prompt login \
-        test check lint fmt ox-status ox-plans clean
+.PHONY: help build release install run fast doctor scout plan prompt \
+        auth-status auth-check login logout test check lint fmt ox-status ox-plans clean
 
 help: ## Show all available make commands and usage examples
 	@printf "\033[1;32mdevcode\033[0m — Ox-First Hybrid Rust Harness (inkling-2-mini-64k + Subscriptions)\n\n"
@@ -52,8 +52,18 @@ prompt: build ## Run a one-shot task non-interactively (usage: make prompt P="..
 	@if [ -z "$(P)" ]; then echo "Usage: make prompt P=\"task description\""; exit 1; fi
 	$(BIN) --local-model "$(MODEL)" -p "$(P)"
 
-login: build ## Authenticate cloud provider (default PROVIDER=copilot)
-	$(BIN) login $(or $(PROVIDER),copilot)
+auth-status: build ## Display status of all OAuth subscriptions, Keychain/auth.json keys, and CLI bridges
+	$(BIN) auth status
+
+auth-check: build ## Verify active provider credentials (refreshes expiring OAuth tokens; usage: make auth-check [PROVIDER=...])
+	@if [ -n "$(PROVIDER)" ]; then $(BIN) auth check --provider "$(PROVIDER)"; else $(BIN) auth check; fi
+
+login: build ## Sign in to a cloud provider (usage: make login [PROVIDER=openai-codex|copilot|openrouter|meta|...])
+	$(BIN) auth login $(PROVIDER) $(ARGS)
+
+logout: build ## Remove stored credentials for a provider (usage: make logout PROVIDER=copilot)
+	@if [ -z "$(PROVIDER)" ]; then echo "Usage: make logout PROVIDER=<provider-id>"; exit 1; fi
+	$(BIN) auth logout "$(PROVIDER)"
 
 test: ## Run all unit and integration tests across the Cargo workspace
 	$(CARGO) test --workspace

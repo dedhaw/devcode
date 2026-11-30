@@ -1,5 +1,9 @@
+pub mod anthropic;
+pub mod auth;
 pub mod cli_bridge;
+pub mod codex_api;
 pub mod copilot_and_api;
+pub mod gemini;
 pub mod ollama;
 
 use anyhow::Result;
@@ -8,9 +12,15 @@ use devcode_core::{
     config::DevcodeConfig, CompletionResponse, Message, ThinkLevel, ToolDefinition,
 };
 
-use crate::cli_bridge::{discover_cli_bridges, CliBridgeProvider, CliSubscriptionKind};
-use crate::copilot_and_api::{AuthStore, CopilotOrApiProvider};
-use crate::ollama::OllamaProvider;
+use crate::{
+    anthropic::AnthropicApiProvider,
+    auth::store::{CredentialVault, ProviderId},
+    cli_bridge::{discover_cli_bridges, CliBridgeProvider, CliSubscriptionKind},
+    codex_api::OpenAiCodexProvider,
+    copilot_and_api::OpenAiCompatibleCloudProvider,
+    gemini::GeminiApiProvider,
+    ollama::OllamaProvider,
+};
 
 #[derive(Debug, Clone)]
 pub struct CompletionRequest {
@@ -28,52 +38,82 @@ pub trait ModelProvider: Send + Sync {
     async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse>;
 }
 
-/// Resolves the best available cloud subscription provider according to user config,
-/// stored OAuth credentials (`~/.config/devcode/auth.json`), env API keys, and installed
-/// official subscription CLIs (`claude`, `codex`, `gemini`).
-pub fn resolve_cloud_provider(cfg: &DevcodeConfig) -> Option<Box<dyn ModelProvider>> {
-    let pref = cfg.cloud_backend.trim().to_ascii_lowercase();
-    let auth_store = AuthStore::load().unwrap_or_default();
-
-    match pref.as_str() {
-        "claude-cli" | "claude" => {
-            CliBridgeProvider::detect(CliSubscriptionKind::ClaudeCode, cfg.cloud_model.clone())
+/// Instantiates a specific `ProviderId` when explicitly requested via `--cloud` or `/provider`.
+#[must_use]
+pub fn instantiate_provider(
+    provider_id: ProviderId,
+    model_override: Option<String>,
+) -> Option<Box<dyn ModelProvider>> {
+    match provider_id {
+        ProviderId::OpenaiCodex => Some(Box::new(OpenAiCodexProvider::new(model_override))),
+        ProviderId::Anthropic => Some(Box::new(AnthropicApiProvider::new(model_override))),
+        ProviderId::Gemini => Some(Box::new(GeminiApiProvider::new(model_override))),
+        ProviderId::Copilot
+        | ProviderId::Openrouter
+        | ProviderId::Meta
+        | ProviderId::Openai
+        | ProviderId::OllamaCloud => Some(Box::new(OpenAiCompatibleCloudProvider::new(
+            provider_id,
+            model_override,
+        ))),
+        ProviderId::ClaudeCli => {
+            CliBridgeProvider::detect(CliSubscriptionKind::ClaudeCode, model_override)
                 .map(|p| Box::new(p) as Box<dyn ModelProvider>)
         }
-        "codex-cli" | "codex" => {
-            CliBridgeProvider::detect(CliSubscriptionKind::CodexCli, cfg.cloud_model.clone())
+        ProviderId::CodexCli => {
+            CliBridgeProvider::detect(CliSubscriptionKind::CodexCli, model_override)
                 .map(|p| Box::new(p) as Box<dyn ModelProvider>)
         }
-        "gemini-cli" | "gemini" => {
-            CliBridgeProvider::detect(CliSubscriptionKind::GeminiCli, cfg.cloud_model.clone())
+        ProviderId::GeminiCli => {
+            CliBridgeProvider::detect(CliSubscriptionKind::GeminiCli, model_override)
                 .map(|p| Box::new(p) as Box<dyn ModelProvider>)
-        }
-        "copilot" => CopilotOrApiProvider::from_copilot_store(&auth_store, cfg.cloud_model.clone())
-            .map(|p| Box::new(p) as Box<dyn ModelProvider>),
-        "openai-compat" | "api" => CopilotOrApiProvider::from_env(cfg.cloud_model.clone())
-            .map(|p| Box::new(p) as Box<dyn ModelProvider>),
-        _ => {
-            // Auto priority:
-            // 1. GitHub Copilot OAuth if logged in via `/login copilot`
-            // 2. Official installed CLI subscriptions (`claude`, `codex`, `gemini`)
-            // 3. Environment API keys (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`)
-            if let Some(p) =
-                CopilotOrApiProvider::from_copilot_store(&auth_store, cfg.cloud_model.clone())
-            {
-                return Some(Box::new(p));
-            }
-            if let Some(first_cli) = discover_cli_bridges(cfg.cloud_model.clone())
-                .into_iter()
-                .next()
-            {
-                return Some(Box::new(first_cli));
-            }
-            if let Some(p) = CopilotOrApiProvider::from_env(cfg.cloud_model.clone()) {
-                return Some(Box::new(p));
-            }
-            None
         }
     }
+}
+
+/// Resolves the active Cloud Lead provider from user configuration, OAuth/Keychain vault,
+/// environment variables, or installed official Subscription CLIs (`claude`, `codex`, `gemini`).
+#[must_use]
+pub fn resolve_cloud_provider(cfg: &DevcodeConfig) -> Option<Box<dyn ModelProvider>> {
+    let pref = cfg.cloud_backend.trim();
+    if !pref.is_empty() && !pref.eq_ignore_ascii_case("auto") {
+        if let Some(pid) = ProviderId::parse(pref) {
+            return instantiate_provider(pid, cfg.cloud_model.clone());
+        }
+    }
+
+    let vault = CredentialVault::load().ok();
+
+    // 1. Prefer native OAuth subscriptions stored in Vault or env (`openai-codex`, `copilot`, `openrouter`, `meta`)
+    for pid in [
+        ProviderId::OpenaiCodex,
+        ProviderId::Copilot,
+        ProviderId::Openrouter,
+        ProviderId::Meta,
+        ProviderId::Anthropic,
+        ProviderId::Gemini,
+        ProviderId::Openai,
+        ProviderId::OllamaCloud,
+    ] {
+        let has_env = pid
+            .env_var_candidates()
+            .iter()
+            .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()));
+        let has_vault = vault.as_ref().and_then(|v| v.get(pid)).is_some();
+        if has_env || has_vault {
+            return instantiate_provider(pid, cfg.cloud_model.clone());
+        }
+    }
+
+    // 2. Fallback to auto-discovered official Subscription CLIs (`claude`, `codex`, `gemini`)
+    if let Some(first_cli) = discover_cli_bridges(cfg.cloud_model.clone())
+        .into_iter()
+        .next()
+    {
+        return Some(Box::new(first_cli));
+    }
+
+    None
 }
 
 #[must_use]
