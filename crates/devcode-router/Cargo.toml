@@ -15,4 +15,3 @@ devcode-providers.workspace = true
 devcode-tools.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tracing.workspace = true

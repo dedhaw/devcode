@@ -267,12 +267,11 @@ fn try_parse_inline_tool_call(content: &str, declared: &[ToolDefinition]) -> Opt
     let trimmed = content.trim();
     let candidate = if trimmed.starts_with('{') && trimmed.ends_with('}') {
         trimmed
-    } else if let Some(start) = trimmed.find("```json") {
+    } else {
+        let start = trimmed.find("```json")?;
         let rest = &trimmed[start + 7..];
         let end = rest.find("```")?;
         rest[..end].trim()
-    } else {
-        return None;
     };
 
     let val: Value = serde_json::from_str(candidate).ok()?;
