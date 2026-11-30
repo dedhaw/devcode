@@ -1,0 +1,9 @@
+{
+  "requiredPlugins": [
+    {
+      "path": "devin-plugin",
+      "source": "git-subdir",
+      "url": "https://github.com/sageox/ox.git"
+    }
+  ]
+}
