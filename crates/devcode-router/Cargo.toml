@@ -1,0 +1,18 @@
+[package]
+name = "devcode-router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+devcode-core.workspace = true
+devcode-ox.workspace = true
+devcode-providers.workspace = true
+devcode-tools.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true

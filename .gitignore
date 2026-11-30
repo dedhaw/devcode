@@ -1,0 +1,12 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Reference repositories (not committed)
+/.refs/
+
+# Local runtime & scratch artifacts
+/.devcode/
+/.context/
+/plan.html
+/.DS_Store

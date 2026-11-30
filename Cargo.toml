@@ -1,0 +1,53 @@
+[workspace]
+members = [
+    "crates/devcode-core",
+    "crates/devcode-ox",
+    "crates/devcode-providers",
+    "crates/devcode-tools",
+    "crates/devcode-router",
+    "crates/devcode-cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Dev Dhawan <dev@sageox.ai>"]
+repository = "https://github.com/dedhaw/devcode"
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+dirs = "5"
+futures-util = "0.3"
+ignore = "0.4"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+rustyline = "14"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+devcode-core = { path = "crates/devcode-core" }
+devcode-ox = { path = "crates/devcode-ox" }
+devcode-providers = { path = "crates/devcode-providers" }
+devcode-tools = { path = "crates/devcode-tools" }
+devcode-router = { path = "crates/devcode-router" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
