@@ -54,6 +54,8 @@ impl ToolExecutor {
             def_write_file(),
             def_bash(),
             def_create_pr(),
+            def_update_pr(),
+            def_pr_checks(),
         ]
     }
 
@@ -70,6 +72,14 @@ impl ToolExecutor {
             "bash" => self.exec_bash(&call.arguments).await,
             "create_pr" => self
                 .exec_create_pr(&call.arguments)
+                .await
+                .map(|s| (s, false)),
+            "update_pr" => self
+                .exec_update_pr(&call.arguments)
+                .await
+                .map(|s| (s, false)),
+            "pr_checks" => self
+                .exec_pr_checks(&call.arguments)
                 .await
                 .map(|s| (s, false)),
             other => Err(anyhow::anyhow!("unknown tool `{other}`")),
@@ -580,6 +590,215 @@ impl ToolExecutor {
             "{commit_note}Created PR ({branch} -> {base}): {pr_url}"
         ))
     }
+
+    async fn exec_update_pr(&self, args: &Value) -> Result<String> {
+        let commit_message = args
+            .get("commit_message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("fix: update PR changes");
+        let pr_target = args
+            .get("pr")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let new_title = args
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let new_body = args
+            .get("body")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let branch = run_cmd_capture(
+            &self.repo_root,
+            "git",
+            &["rev-parse", "--abbrev-ref", "HEAD"],
+        )
+        .await
+        .context("failed resolving current git branch")?;
+
+        if branch == "main" || branch == "master" || branch == "HEAD" {
+            anyhow::bail!(
+                "refusing to run `update_pr` on `{branch}`; switch to a PR feature branch first"
+            );
+        }
+
+        let status = run_cmd_capture(&self.repo_root, "git", &["status", "--porcelain"]).await?;
+        let mut notes = Vec::new();
+        if !status.is_empty() {
+            run_cmd_capture(&self.repo_root, "git", &["add", "-A"]).await?;
+            run_cmd_capture(&self.repo_root, "git", &["commit", "-m", commit_message]).await?;
+            let sha = run_cmd_capture(&self.repo_root, "git", &["rev-parse", "--short", "HEAD"])
+                .await
+                .unwrap_or_default();
+            notes.push(format!("Committed changes ({sha}) on `{branch}`."));
+        } else {
+            notes.push(format!("No uncommitted edits; pushing `{branch}`."));
+        }
+
+        run_cmd_capture(&self.repo_root, "git", &["push", "-u", "origin", &branch])
+            .await
+            .with_context(|| format!("failed pushing `{branch}` to origin"))?;
+        notes.push(format!("Pushed `{branch}` to origin."));
+
+        if new_title.is_some() || new_body.is_some() {
+            let mut edit_args: Vec<String> = vec!["pr".to_string(), "edit".to_string()];
+            if let Some(pr) = pr_target {
+                edit_args.push(pr.to_string());
+            }
+            if let Some(t) = new_title {
+                edit_args.push("--title".to_string());
+                edit_args.push(t.to_string());
+            }
+            let mut tmp_body: Option<PathBuf> = None;
+            if let Some(b) = new_body {
+                let p =
+                    std::env::temp_dir().join(format!("devcode-pr-edit-{}.md", std::process::id()));
+                fs::write(&p, b)?;
+                edit_args.push("--body-file".to_string());
+                edit_args.push(p.to_string_lossy().into_owned());
+                tmp_body = Some(p);
+            }
+            let arg_refs: Vec<&str> = edit_args.iter().map(String::as_str).collect();
+            let edit_res = run_cmd_capture(&self.repo_root, "gh", &arg_refs).await;
+            if let Some(p) = tmp_body {
+                let _ = fs::remove_file(p);
+            }
+            edit_res.context("failed updating PR metadata via `gh pr edit`")?;
+            notes.push("Updated PR title/body.".to_string());
+        }
+
+        let mut view_args = vec!["pr", "view"];
+        if let Some(pr) = pr_target {
+            view_args.push(pr);
+        }
+        view_args.extend(["--json", "number,url", "-q", "\"#\\(.number) \\(.url)\""]);
+        if let Ok(pr_info) = run_cmd_capture(&self.repo_root, "gh", &view_args).await {
+            if !pr_info.is_empty() {
+                notes.push(format!("PR: {pr_info}"));
+            }
+        }
+
+        Ok(notes.join("\n"))
+    }
+
+    async fn exec_pr_checks(&self, args: &Value) -> Result<String> {
+        let pr_target = args
+            .get("pr")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
+        let timeout_secs = args
+            .get("timeout_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(90)
+            .clamp(10, 120);
+        let include_failed_logs = args
+            .get("include_failed_logs")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+        let last_json: Value = loop {
+            let mut view_args = vec!["pr", "view"];
+            if let Some(pr) = pr_target {
+                view_args.push(pr);
+            }
+            view_args.extend([
+                "--json",
+                "number,title,state,mergeable,url,statusCheckRollup",
+            ]);
+            let raw = run_cmd_capture(&self.repo_root, "gh", &view_args)
+                .await
+                .context("failed querying PR checks via `gh pr view`")?;
+            let parsed: Value =
+                serde_json::from_str(&raw).context("failed parsing `gh pr view` JSON")?;
+
+            let checks = parsed
+                .get("statusCheckRollup")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let any_pending = checks.is_empty()
+                || checks.iter().any(|c| {
+                    let st = c.get("status").and_then(Value::as_str).unwrap_or("");
+                    !st.eq_ignore_ascii_case("COMPLETED")
+                });
+
+            if !wait || !any_pending || tokio::time::Instant::now() >= deadline {
+                break parsed;
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        };
+
+        let number = last_json.get("number").and_then(Value::as_u64).unwrap_or(0);
+        let title = last_json.get("title").and_then(Value::as_str).unwrap_or("");
+        let state = last_json.get("state").and_then(Value::as_str).unwrap_or("");
+        let mergeable = last_json
+            .get("mergeable")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let url = last_json.get("url").and_then(Value::as_str).unwrap_or("");
+
+        let mut out =
+            format!("PR #{number}: {title}\nState: {state} · Mergeable: {mergeable}\nURL: {url}\n");
+        let checks = last_json
+            .get("statusCheckRollup")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        if checks.is_empty() {
+            out.push_str("Checks: none reported yet.\n");
+            return Ok(out);
+        }
+
+        let mut failed_run_id: Option<String> = None;
+        out.push_str("Checks:\n");
+        for c in &checks {
+            let name = c.get("name").and_then(Value::as_str).unwrap_or("check");
+            let st = c.get("status").and_then(Value::as_str).unwrap_or("UNKNOWN");
+            let conc = c
+                .get("conclusion")
+                .and_then(Value::as_str)
+                .unwrap_or("PENDING");
+            let details = c.get("detailsUrl").and_then(Value::as_str).unwrap_or("");
+            out.push_str(&format!("- {name}: {st} / {conc}\n"));
+            if failed_run_id.is_none()
+                && conc.eq_ignore_ascii_case("FAILURE")
+                && !details.is_empty()
+            {
+                failed_run_id = extract_github_run_id(details);
+            }
+        }
+
+        if include_failed_logs {
+            if let Some(run_id) = failed_run_id {
+                if let Ok(logs) = run_cmd_capture(
+                    &self.repo_root,
+                    "gh",
+                    &["run", "view", &run_id, "--log-failed"],
+                )
+                .await
+                {
+                    if !logs.is_empty() {
+                        out.push_str(&format!(
+                            "\nFailed CI log (run {run_id}):\n{}\n",
+                            truncate_middle(&logs, 6_000)
+                        ));
+                    }
+                }
+            }
+        }
+
+        Ok(out)
+    }
 }
 
 fn def_list_files() -> ToolDefinition {
@@ -691,6 +910,38 @@ fn def_create_pr() -> ToolDefinition {
                 "draft": { "type": "boolean", "description": "Open as a draft pull request (default: false)." }
             },
             "required": ["title", "body"]
+        }),
+    }
+}
+
+fn def_update_pr() -> ToolDefinition {
+    ToolDefinition {
+        name: "update_pr".to_string(),
+        description: "Stage & commit pending changes on the current PR branch, push updates to origin, and optionally edit PR title/body via `gh pr edit`.".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "commit_message": { "type": "string", "description": "Commit message for pending edits (default: \"fix: update PR changes\")." },
+                "pr": { "type": "string", "description": "Optional PR number or branch (defaults to current branch's PR)." },
+                "title": { "type": "string", "description": "Optional updated PR title." },
+                "body": { "type": "string", "description": "Optional updated Markdown PR description." }
+            }
+        }),
+    }
+}
+
+fn def_pr_checks() -> ToolDefinition {
+    ToolDefinition {
+        name: "pr_checks".to_string(),
+        description: "Inspect GitHub PR CI check status (optionally waiting up to 120s for completion) and automatically fetch failing CI job logs when a check fails.".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "pr": { "type": "string", "description": "Optional PR number or branch (defaults to current branch's PR)." },
+                "wait": { "type": "boolean", "description": "Poll until checks finish or timeout_secs elapses (default: false)." },
+                "timeout_secs": { "type": "integer", "description": "Max seconds to wait when wait=true (10-120, default: 90)." },
+                "include_failed_logs": { "type": "boolean", "description": "Fetch failing GitHub Actions logs automatically (default: true)." }
+            }
         }),
     }
 }
@@ -916,18 +1167,87 @@ fn is_verification_command(cmd: &str) -> bool {
     .any(|kw| lower.contains(kw))
 }
 
+fn extract_github_run_id(details_url: &str) -> Option<String> {
+    let (_, after) = details_url.split_once("/actions/runs/")?;
+    let id: String = after.chars().take_while(char::is_ascii_digit).collect();
+    (!id.is_empty()).then_some(id)
+}
+
+/// Resolves extra `.git` directories needed for git writes when `repo_root` is a linked worktree
+/// (where `.git` is a file containing `gitdir: /path/to/main/.git/worktrees/<name>`).
+fn resolve_worktree_git_dirs(repo_root: &Path) -> Vec<PathBuf> {
+    let dot_git = repo_root.join(".git");
+    if !dot_git.is_file() {
+        return Vec::new();
+    }
+    let Ok(raw) = fs::read_to_string(&dot_git) else {
+        return Vec::new();
+    };
+    let Some(gitdir_raw) = raw
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("gitdir:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Vec::new();
+    };
+
+    let gitdir_path = {
+        let p = PathBuf::from(gitdir_raw);
+        let joined = if p.is_absolute() {
+            p
+        } else {
+            repo_root.join(p)
+        };
+        joined.canonicalize().unwrap_or(joined)
+    };
+
+    let mut dirs = vec![gitdir_path.clone()];
+
+    // Linked worktrees write objects/refs/logs into the shared common `.git` dir.
+    let commondir_file = gitdir_path.join("commondir");
+    if let Ok(common_raw) = fs::read_to_string(&commondir_file) {
+        let trimmed = common_raw.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            let joined = if p.is_absolute() {
+                p
+            } else {
+                gitdir_path.join(p)
+            };
+            let resolved = joined.canonicalize().unwrap_or(joined);
+            if !dirs.contains(&resolved) {
+                dirs.push(resolved);
+            }
+        }
+    } else if let Some(parent) = gitdir_path.parent().and_then(Path::parent) {
+        let resolved = parent
+            .canonicalize()
+            .unwrap_or_else(|_| parent.to_path_buf());
+        if !dirs.contains(&resolved) {
+            dirs.push(resolved);
+        }
+    }
+
+    dirs
+}
+
 fn build_macos_seatbelt_profile(repo_root: &Path) -> String {
     let root = repo_root
         .canonicalize()
         .unwrap_or_else(|_| repo_root.to_path_buf());
     let home = std::env::var("HOME").unwrap_or_else(|_| "/Users".to_string());
+    let extra_git_rules: String = resolve_worktree_git_dirs(repo_root)
+        .into_iter()
+        .map(|d| format!("  (subpath \"{}\")\n", d.display()))
+        .collect();
     format!(
         r#"(version 1)
 (allow default)
 (deny file-write* (subpath "/"))
 (allow file-write*
   (subpath "{root}")
-  (subpath "/tmp")
+{extra_git_rules}  (subpath "/tmp")
   (subpath "/private/tmp")
   (subpath "/var/folders")
   (subpath "/private/var/folders")
@@ -937,6 +1257,7 @@ fn build_macos_seatbelt_profile(repo_root: &Path) -> String {
   (literal "/dev/null")
   (literal "/dev/tty"))"#,
         root = root.display(),
+        extra_git_rules = extra_git_rules,
         home = home,
     )
 }
@@ -1075,10 +1396,19 @@ mod tests {
     fn create_pr_tool_schema_and_body_composition() {
         let defs = ToolExecutor::builder_definitions();
         assert!(defs.iter().any(|d| d.name == "create_pr"));
+        assert!(defs.iter().any(|d| d.name == "update_pr"));
+        assert!(defs.iter().any(|d| d.name == "pr_checks"));
 
         assert_eq!(
             slugify_branch_name("feat(cli): Add /clear command!"),
             "feat-cli-add-clear-command"
+        );
+        assert_eq!(
+            extract_github_run_id(
+                "https://github.com/dedhaw/devcode/actions/runs/46735774588/job/142959102007"
+            )
+            .as_deref(),
+            Some("46735774588")
         );
 
         let composed = compose_pr_body(
@@ -1088,5 +1418,30 @@ mod tests {
         );
         assert!(composed.starts_with("<!-- sageox:pr-header v2 -->"));
         assert!(composed.ends_with("SageOx-Session: https://sageox.ai/c/ses_123"));
+    }
+
+    #[test]
+    fn seatbelt_profile_grants_write_access_to_linked_worktree_git_dirs() {
+        let base = std::env::temp_dir().join(format!("devcode-sb-test-{}", std::process::id()));
+        let common_git = base.join("main/.git");
+        let wt_git = common_git.join("worktrees/wt1");
+        let wt_root = base.join("wt1");
+        let _ = fs::create_dir_all(&wt_git);
+        let _ = fs::create_dir_all(&wt_root);
+        fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            wt_root.join(".git"),
+            format!("gitdir: {}\n", wt_git.display()),
+        )
+        .unwrap();
+
+        let profile = build_macos_seatbelt_profile(&wt_root);
+        let canonical_common = common_git.canonicalize().unwrap_or(common_git);
+        assert!(
+            profile.contains(&canonical_common.display().to_string()),
+            "expected seatbelt profile to include common .git dir: {profile}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

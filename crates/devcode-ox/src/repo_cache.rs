@@ -456,6 +456,22 @@ impl RepoExplorationCache {
         }
 
         let lower_prompt = prompt.to_ascii_lowercase();
+        if (lower_prompt.contains("pr")
+            || lower_prompt.contains("pull request")
+            || lower_prompt.contains("ci")
+            || lower_prompt.contains("monitor")
+            || lower_prompt.contains("merge"))
+            && self
+                .payload
+                .skills
+                .iter()
+                .any(|s| s == "pr-monitor-and-update")
+        {
+            lines.push(
+                "- .agents/skills/pr-monitor-and-update/SKILL.md (use `pr_checks` + `update_pr` to monitor CI, fix failures, and update open PRs)"
+                    .to_string(),
+            );
+        }
         if (lower_prompt.contains("skill") || lower_prompt.contains("slash"))
             && !self.payload.skills.is_empty()
         {
