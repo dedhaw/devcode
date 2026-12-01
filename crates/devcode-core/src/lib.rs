@@ -1,6 +1,7 @@
 pub mod config;
 pub mod prompt;
 pub mod session;
+pub mod worktree;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

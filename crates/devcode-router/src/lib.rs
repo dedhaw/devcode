@@ -3,6 +3,7 @@ use devcode_core::{
     config::DevcodeConfig,
     prompt::{build_system_prompt, AgentRoleProfile, PromptContext},
     session::{compact_messages, LocalSessionRecorder},
+    worktree::SessionWorktree,
     Message, ThinkLevel,
 };
 use devcode_ox::{
@@ -78,6 +79,7 @@ pub struct HybridOrchestrator {
     pub tools: ToolExecutor,
     pub prompt_ctx: PromptContext,
     pub session_recorder: LocalSessionRecorder,
+    pub worktree: Option<SessionWorktree>,
     pub history: Vec<Message>,
     tool_step_counter: usize,
 }
@@ -89,28 +91,38 @@ pub struct TurnReport {
     pub model_used: String,
     pub escalated_to_cloud: bool,
     pub whispers: Vec<String>,
+    pub auto_commit_sha: Option<String>,
 }
 
 impl HybridOrchestrator {
     pub async fn initialize(config: DevcodeConfig, ox: OxRuntime) -> Result<Self> {
-        let repo_root = ox.repo_root().to_path_buf();
+        let origin_root = ox.repo_root().to_path_buf();
+        let session_recorder = LocalSessionRecorder::create()?;
+        let worktree = if config.auto_worktree {
+            SessionWorktree::create_isolated(&origin_root, &session_recorder.session_id).ok()
+        } else {
+            None
+        };
+        let active_root = worktree
+            .as_ref()
+            .map_or_else(|| origin_root.clone(), |wt| wt.worktree_path.clone());
+
         let local = build_local_ollama_provider(&config);
         let cloud = resolve_cloud_provider(&config);
-        let tools = ToolExecutor::new(repo_root.clone(), ox.clone(), config.sandbox_bash);
+        let tools = ToolExecutor::new(active_root.clone(), ox.clone(), config.sandbox_bash);
 
         let prompt_ctx = PromptContext {
-            cwd: repo_root.display().to_string(),
+            cwd: active_root.display().to_string(),
             ox_active: ox.is_active(),
             ox_worker_digest: ox.worker_digest(),
             ox_full_context: ox.full_architect_context(),
             repo_agents_md: if ox.is_active() {
                 None
             } else {
-                PromptContext::load_standalone_agents_md(&repo_root)
+                PromptContext::load_standalone_agents_md(&active_root)
             },
         };
 
-        let session_recorder = LocalSessionRecorder::create()?;
         let builder_sys = build_system_prompt(AgentRoleProfile::Builder, &prompt_ctx);
 
         Ok(Self {
@@ -121,6 +133,7 @@ impl HybridOrchestrator {
             tools,
             prompt_ctx,
             session_recorder,
+            worktree,
             history: vec![Message::system(builder_sys)],
             tool_step_counter: 0,
         })
@@ -263,6 +276,7 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                     .unwrap_or_else(|| format!("ollama-local ({})", self.local.model_id())),
                 escalated_to_cloud: self.cloud.is_some(),
                 whispers,
+                auto_commit_sha: None,
             });
         }
 
@@ -278,6 +292,7 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                 ),
                 escalated_to_cloud: false,
                 whispers,
+                auto_commit_sha: None,
             });
         }
 
@@ -327,12 +342,20 @@ Respond ONLY with a valid JSON object matching this schema:\n\
             self.history.push(assistant_msg);
 
             if resp.tool_calls.is_empty() {
+                let auto_commit_sha = if self.config.auto_commit {
+                    self.worktree
+                        .as_ref()
+                        .and_then(|wt| wt.auto_commit_turn(user_input).ok().flatten())
+                } else {
+                    None
+                };
                 return Ok(TurnReport {
                     answer: resp.content,
                     route,
                     model_used: format!("{} (think={})", resp.model, current_think.as_ollama_str()),
                     escalated_to_cloud: escalated,
                     whispers,
+                    auto_commit_sha,
                 });
             }
 

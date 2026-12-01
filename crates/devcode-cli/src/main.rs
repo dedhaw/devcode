@@ -43,6 +43,14 @@ struct Cli {
     #[arg(long)]
     no_prime: bool,
 
+    /// Edit directly in the current checkout instead of isolating onto a `devcode/<session>` git worktree
+    #[arg(long)]
+    no_worktree: bool,
+
+    /// Disable automatic checkpoint commits after Builder turns
+    #[arg(long)]
+    no_auto_commit: bool,
+
     /// Working directory
     #[arg(short = 'C', long)]
     cwd: Option<PathBuf>,
@@ -157,6 +165,12 @@ async fn main() -> Result<()> {
     }
     if let Some(c) = cli.cloud {
         cfg.cloud_backend = c;
+    }
+    if cli.no_worktree {
+        cfg.auto_worktree = false;
+    }
+    if cli.no_auto_commit {
+        cfg.auto_commit = false;
     }
 
     let mut orchestrator = HybridOrchestrator::initialize(cfg, ox).await?;
@@ -382,6 +396,14 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
                 }
                 if input == "/status" || input == "/ox" {
                     println!("{}", orch.ox.status_line());
+                    if let Some(wt) = &orch.worktree {
+                        println!(
+                            "Worktree branch: {} ({} commits ahead · {})",
+                            wt.branch_name,
+                            wt.commit_count_ahead(),
+                            wt.worktree_path.display()
+                        );
+                    }
                     if let Some(cloud) = &orch.cloud {
                         println!("Active Cloud Lead: {} ({})", cloud.name(), cloud.model_id());
                     }
@@ -478,8 +500,13 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
                         for w in &report.whispers {
                             println!("[SageOx whisper] {w}");
                         }
+                        let commit_note = report
+                            .auto_commit_sha
+                            .as_deref()
+                            .map(|sha| format!(" · commit={sha}"))
+                            .unwrap_or_default();
                         println!(
-                            "\n{}\n\n[route={:?} · model={}{}]",
+                            "\n{}\n\n[route={:?} · model={}{}{}]",
                             report.answer,
                             report.route,
                             report.model_used,
@@ -487,7 +514,8 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
                                 " · escalated"
                             } else {
                                 ""
-                            }
+                            },
+                            commit_note
                         );
                     }
                     Err(err) => {
