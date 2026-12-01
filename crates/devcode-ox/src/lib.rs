@@ -31,6 +31,7 @@ pub struct OxActiveState {
     pub repo_root: PathBuf,
     pub config: SageOxRepoConfig,
     pub prime: Option<OxPrimeData>,
+    pub recording_enabled: bool,
 }
 
 /// Runtime-enforced SageOx state machine.
@@ -108,6 +109,7 @@ impl OxRuntime {
                         repo_root,
                         config,
                         prime,
+                        recording_enabled: true,
                     })),
                 }
             }
@@ -151,6 +153,50 @@ impl OxRuntime {
         self.active_state()
             .and_then(|s| s.prime.as_ref())
             .and_then(|p| p.agent_id.as_deref())
+    }
+
+    pub fn set_recording_enabled(&mut self, enabled: bool) {
+        if let OxMode::Active(state) = &mut self.mode {
+            state.recording_enabled = enabled;
+        }
+    }
+
+    #[must_use]
+    pub fn is_recording(&self) -> bool {
+        self.active_state()
+            .is_some_and(|s| s.recording_enabled && self.agent_id().is_some())
+    }
+
+    /// Ensures `ox daemon` is running and an active SageOx session recording is started
+    /// so `devcode` sessions record and sync to the team ledger by default.
+    pub async fn ensure_recording_started(&self) {
+        if !self.is_recording() {
+            return;
+        }
+        let Some(state) = self.active_state() else {
+            return;
+        };
+        let Some(agent_id) = self.agent_id() else {
+            return;
+        };
+
+        // Start daemon if not already running (idempotent no-op when running).
+        let daemon_args = vec!["daemon".to_string(), "start".to_string()];
+        let _ = self
+            .exec_ox(&state.ox_bin, &state.repo_root, &daemon_args)
+            .await;
+
+        // Explicitly start session recording in case the repo uses manual recording mode
+        // (harmless no-op if `ox agent prime` already started it).
+        let start_args = vec![
+            "agent".to_string(),
+            agent_id.to_string(),
+            "session".to_string(),
+            "start".to_string(),
+        ];
+        let _ = self
+            .exec_ox(&state.ox_bin, &state.repo_root, &start_args)
+            .await;
     }
 
     #[must_use]
@@ -200,7 +246,12 @@ impl OxRuntime {
                 } else {
                     &state.config.team_name
                 };
-                format!("OxMode::Active ({team} · agent={agent} · ox plan enabled)")
+                let rec = if self.is_recording() {
+                    "recording"
+                } else {
+                    "recording off"
+                };
+                format!("OxMode::Active ({team} · agent={agent} · {rec} · ox plan enabled)")
             }
             OxMode::AvailableUninitialized { .. } => {
                 "OxMode::Uninitialized (ox binary found, no .sageox/ — using local Markdown plans; run `/ox init` to enable SageOx)".to_string()
@@ -353,6 +404,9 @@ impl OxRuntime {
     /// active SageOx session via `ox agent <id> session log` so `devcode` sessions populate
     /// the team ledger instead of remaining 0-entry ghost stubs.
     pub async fn log_session_entry(&self, role: &str, content: &str) {
+        if !self.is_recording() {
+            return;
+        }
         let Some(state) = self.active_state() else {
             return;
         };
@@ -368,6 +422,9 @@ impl OxRuntime {
     /// Finalizes and saves the active SageOx recording session (`ox agent <id> session stop`)
     /// so the daemon syncs it to the team ledger.
     pub async fn stop_session(&self) -> Result<()> {
+        if !self.is_recording() {
+            return Ok(());
+        }
         let Some(state) = self.active_state() else {
             return Ok(());
         };
@@ -444,8 +501,21 @@ pub(crate) async fn exec_ox_cmd(bin: &Path, cwd: &Path, args: &[String]) -> Resu
     Ok(stdout)
 }
 
+#[must_use]
+fn prime_args(version: &str) -> Vec<String> {
+    vec![
+        "agent".to_string(),
+        "prime".to_string(),
+        "--agent".to_string(),
+        "generic".to_string(),
+        "--agent-ver".to_string(),
+        version.to_string(),
+    ]
+}
+
 async fn run_ox_prime(bin: &Path, repo_root: &Path) -> Result<OxPrimeData> {
-    let raw = exec_ox_cmd(bin, repo_root, &["agent".to_string(), "prime".to_string()]).await?;
+    let args = prime_args(env!("CARGO_PKG_VERSION"));
+    let raw = exec_ox_cmd(bin, repo_root, &args).await?;
     Ok(parse_ox_prime_xml(&raw))
 }
 
@@ -779,6 +849,18 @@ Team whispers from SageOx coworkers:
                 "user",
                 "--content",
                 "hello world"
+            ]
+        );
+
+        assert_eq!(
+            prime_args("0.1.0"),
+            vec![
+                "agent",
+                "prime",
+                "--agent",
+                "generic",
+                "--agent-ver",
+                "0.1.0"
             ]
         );
     }

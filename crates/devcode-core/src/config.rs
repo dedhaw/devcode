@@ -40,6 +40,9 @@ pub struct DevcodeConfig {
     /// Automatically create checkpoint commits on the isolated session branch after Builder edits
     #[serde(default = "default_auto_commit")]
     pub auto_commit: bool,
+    /// Automatically record turns to the active SageOx team ledger when `.sageox/` is present
+    #[serde(default = "default_ox_record")]
+    pub ox_record: bool,
 }
 
 fn default_ollama_url() -> String {
@@ -98,6 +101,10 @@ fn default_auto_commit() -> bool {
     true
 }
 
+fn default_ox_record() -> bool {
+    true
+}
+
 impl Default for DevcodeConfig {
     fn default() -> Self {
         Self {
@@ -116,6 +123,7 @@ impl Default for DevcodeConfig {
             sandbox_bash: default_sandbox_bash(),
             auto_worktree: default_auto_worktree(),
             auto_commit: default_auto_commit(),
+            ox_record: default_ox_record(),
         }
     }
 }
