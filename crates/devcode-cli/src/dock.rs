@@ -290,7 +290,7 @@ impl DockShared {
                 self.paint("2", &truncate_visible(&hint, cols.saturating_sub(4)))
             ));
         } else if self.composer.is_empty() {
-            let hint = "/help commands · Tab complete · Ctrl+J newline · /quit to exit";
+            let hint = "/help commands · Tab complete · Ctrl+J newline · Ctrl+C ×2 quit";
             dock_rows.push(format!(
                 "  {}",
                 self.paint("2", &truncate_visible(hint, cols.saturating_sub(4)))
@@ -711,8 +711,10 @@ impl ReplDock {
                 if matches!(action, ComposerAction::Redraw) {
                     g.render();
                 } else if matches!(action, ComposerAction::ShowCtrlCHint) {
-                    g.transient_notice =
-                        Some(("Type /quit to exit devcode".to_string(), Instant::now()));
+                    g.transient_notice = Some((
+                        "Press Ctrl+C again to exit (or type /quit)".to_string(),
+                        Instant::now(),
+                    ));
                     g.render();
                 }
                 action
