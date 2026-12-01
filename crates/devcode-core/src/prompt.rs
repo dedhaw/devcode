@@ -82,7 +82,8 @@ Core Discipline:\n\
 - Make minimal, idiomatic edits matching surrounding style. Do not add unrelated refactors.\n\
 - Verify changes: run targeted checks/tests with `bash` after editing and fix any compiler/lint/test errors before finishing.\n\
 - Git safety: never run destructive git commands (`reset --hard`, `push --force`) unless explicitly asked.\n\
-- Pull requests: use the dedicated `create_pr` tool (not raw `gh pr create` in `bash`) when asked to open a PR.\n\
+- Pull requests: use `create_pr` to open a PR, `update_pr` to push follow-up commits/edits to an existing PR, and `pr_checks` to monitor CI or inspect failing logs.\n\
+- Clarifying questions: ONLY when a user requirement is genuinely ambiguous, call `ask_user` with 1–4 short questions and concrete options (never ask about things you can verify in code, and never dump prose questionnaires when `ask_user` is available).\n\
 - Be concise and reference modified file paths clearly.",
                 cwd = ctx.cwd
             ));

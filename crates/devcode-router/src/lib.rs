@@ -10,7 +10,8 @@ use devcode_core::{
         compact_messages, compact_stale_tool_outputs, estimate_history_tokens, LocalSessionRecorder,
     },
     worktree::SessionWorktree,
-    EventSink, Message, NoopEventSink, Role, ThinkLevel, TokenUsage, ToolCall, TurnEvent,
+    EventSink, Message, NoopEventSink, QuestionResponse, Role, ThinkLevel, TokenUsage, ToolCall,
+    TurnEvent, UserQuestion,
 };
 use devcode_ox::{
     plan::{slugify, PlanSpec, SavedPlanReceipt},
@@ -1025,9 +1026,20 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                     summary: summary.clone(),
                 });
                 let tool_start = Instant::now();
-                let out = if is_duplicate && tc.name == "search_code" {
+                let out = if tc.name == "ask_user" {
+                    let result_str = handle_ask_user_tool(&tc.arguments, sink).await;
+                    consecutive_read_steps = 0;
                     devcode_tools::ToolOutcome {
-                        output: "[Already ran this exact search_code query earlier in this turn — use the matches already in context and proceed to read_file or edit_file.]".to_string(),
+                        output: result_str,
+                        is_error: false,
+                        is_verification_failure: false,
+                    }
+                } else if is_duplicate && matches!(tc.name.as_str(), "search_code" | "bash") {
+                    devcode_tools::ToolOutcome {
+                        output: format!(
+                            "[Already ran this exact `{}` call earlier in this turn — use the output already in context and proceed to read_file or edit_file.]",
+                            tc.name
+                        ),
                         is_error: false,
                         is_verification_failure: false,
                     }
@@ -1083,10 +1095,10 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                 }
 
                 if tc_idx + 1 == call_count {
-                    if !has_edited && consecutive_read_steps == 6 {
+                    if !has_edited && consecutive_read_steps == 4 {
                         let cur_k = estimate_history_tokens(&self.history) / 1000;
                         tool_output.push_str(&format!(
-                            "\n[Builder pacing note: You have spent 6 consecutive steps reading (~{cur_k}k tokens in context). Start implementing with `edit_file`/`write_file` now, or ask the user a clarifying question if blocked.]"
+                            "\n[Builder pacing note: You have spent 4 steps exploring (~{cur_k}k tokens in context). Start applying changes with `edit_file`/`write_file` now, or call `ask_user` ONLY if a requirement is genuinely ambiguous.]"
                         ));
                     }
                     if step + 2 == max_steps {
@@ -1455,10 +1467,87 @@ pub fn detect_stuck_builder_loop(
     if duplicate_tool_calls >= 3 {
         return Some("repeated identical tool calls 3+ times");
     }
-    if !has_edited && consecutive_read_steps >= 9 {
-        return Some("9 consecutive read-only steps without making edits");
+    if !has_edited && consecutive_read_steps >= 14 {
+        return Some("14 consecutive read-only steps without making edits");
     }
     None
+}
+
+async fn handle_ask_user_tool(args: &serde_json::Value, sink: &dyn EventSink) -> String {
+    let raw_questions = args
+        .get("questions")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let questions: Vec<UserQuestion> = match serde_json::from_value(raw_questions) {
+        Ok(qs) => qs,
+        Err(err) => {
+            return format!(
+                "ERROR: invalid `ask_user` arguments (expected `questions` array of {{question, options}}): {err}"
+            );
+        }
+    };
+    if questions.is_empty() {
+        return "ERROR: `ask_user` requires at least 1 question.".to_string();
+    }
+
+    let slot: std::sync::Arc<
+        std::sync::Mutex<(Option<QuestionResponse>, Option<std::task::Waker>)>,
+    > = std::sync::Arc::new(std::sync::Mutex::new((None, None)));
+    let slot_tx = std::sync::Arc::clone(&slot);
+    let handled = sink.prompt_user_questions(
+        questions,
+        Box::new(move |resp| {
+            if let Ok(mut guard) = slot_tx.lock() {
+                guard.0 = Some(resp);
+                if let Some(waker) = guard.1.take() {
+                    waker.wake();
+                }
+            }
+        }),
+    );
+    if !handled {
+        return "Interactive prompting is unavailable in non-interactive mode — make a reasonable default choice and proceed."
+            .to_string();
+    }
+
+    let response = std::future::poll_fn(|cx| {
+        let Ok(mut guard) = slot.lock() else {
+            return std::task::Poll::Ready(QuestionResponse::Cancelled);
+        };
+        if let Some(resp) = guard.0.take() {
+            std::task::Poll::Ready(resp)
+        } else {
+            guard.1 = Some(cx.waker().clone());
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+
+    match response {
+        QuestionResponse::Answered(answers) => {
+            let mut out = String::from("User answered your clarifying question(s):\n");
+            for a in answers {
+                let mut parts = a.selected;
+                if let Some(custom) = a.custom.filter(|s| !s.trim().is_empty()) {
+                    parts.push(format!("Custom: {}", custom.trim()));
+                }
+                let joined = if parts.is_empty() {
+                    "(no selection)".to_string()
+                } else {
+                    parts.join(", ")
+                };
+                out.push_str(&format!("- {}: {}\n", a.question, joined));
+            }
+            out.push_str(
+                "\nApply these decisions immediately with `edit_file`/`write_file` — do not ask the same questions again.",
+            );
+            out
+        }
+        QuestionResponse::Cancelled => {
+            "User cancelled the question prompt. Stop and wait for the user's next instruction."
+                .to_string()
+        }
+    }
 }
 
 /// Selects per-step thinking effort for local `Builder` turns to avoid multi-minute
@@ -1665,9 +1754,10 @@ mod tests {
     fn detects_stuck_builder_read_spirals_and_duplicate_tool_calls() {
         assert_eq!(detect_stuck_builder_loop(5, false, 0), None);
         assert_eq!(detect_stuck_builder_loop(12, true, 1), None);
+        assert_eq!(detect_stuck_builder_loop(10, false, 0), None);
         assert_eq!(
-            detect_stuck_builder_loop(9, false, 0),
-            Some("9 consecutive read-only steps without making edits")
+            detect_stuck_builder_loop(14, false, 0),
+            Some("14 consecutive read-only steps without making edits")
         );
         assert_eq!(
             detect_stuck_builder_loop(4, true, 3),

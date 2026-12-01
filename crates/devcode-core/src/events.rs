@@ -1,4 +1,4 @@
-use crate::{ThinkLevel, TokenUsage};
+use crate::{QuestionResponse, ThinkLevel, TokenUsage, UserQuestion};
 
 #[derive(Debug, Clone)]
 pub enum TurnEvent {
@@ -52,6 +52,17 @@ pub enum TurnEvent {
 
 pub trait EventSink: Send + Sync {
     fn on_event(&self, event: TurnEvent);
+
+    /// Interactive user question selector hook.
+    /// Return `true` when handled interactively (invoking `respond` once the user submits or cancels);
+    /// return `false` in non-interactive modes.
+    fn prompt_user_questions(
+        &self,
+        _questions: Vec<UserQuestion>,
+        _respond: Box<dyn FnOnce(QuestionResponse) + Send>,
+    ) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
