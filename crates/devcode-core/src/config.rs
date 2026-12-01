@@ -24,6 +24,10 @@ pub struct DevcodeConfig {
     pub cloud_model: Option<String>,
     #[serde(default = "default_max_local_retries")]
     pub max_local_retries: usize,
+    #[serde(default = "default_local_step_timeout_secs")]
+    pub local_step_timeout_secs: u64,
+    #[serde(default = "default_local_max_thinking_chars")]
+    pub local_max_thinking_chars: usize,
     #[serde(default = "default_sandbox_bash")]
     pub sandbox_bash: bool,
 }
@@ -56,6 +60,14 @@ fn default_max_local_retries() -> usize {
     2
 }
 
+fn default_local_step_timeout_secs() -> u64 {
+    120
+}
+
+fn default_local_max_thinking_chars() -> usize {
+    16_000
+}
+
 fn default_sandbox_bash() -> bool {
     cfg!(target_os = "macos")
 }
@@ -71,6 +83,8 @@ impl Default for DevcodeConfig {
             cloud_backend: default_cloud_backend(),
             cloud_model: None,
             max_local_retries: default_max_local_retries(),
+            local_step_timeout_secs: default_local_step_timeout_secs(),
+            local_max_thinking_chars: default_local_max_thinking_chars(),
             sandbox_bash: default_sandbox_bash(),
         }
     }
