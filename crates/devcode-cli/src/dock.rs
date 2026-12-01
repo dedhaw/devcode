@@ -711,10 +711,8 @@ impl ReplDock {
                 if matches!(action, ComposerAction::Redraw) {
                     g.render();
                 } else if matches!(action, ComposerAction::ShowCtrlCHint) {
-                    g.transient_notice = Some((
-                        "Type /quit to exit devcode".to_string(),
-                        Instant::now(),
-                    ));
+                    g.transient_notice =
+                        Some(("Type /quit to exit devcode".to_string(), Instant::now()));
                     g.render();
                 }
                 action
