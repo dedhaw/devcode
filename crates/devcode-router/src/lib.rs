@@ -809,6 +809,9 @@ Respond ONLY with a valid JSON object matching this schema:\n\
         let defs = ToolExecutor::builder_definitions();
         let mut consecutive_verif_failures = 0usize;
         let mut consecutive_read_steps = 0usize;
+        let mut duplicate_tool_calls = 0usize;
+        let mut seen_tool_signatures: HashSet<String> = HashSet::new();
+        let mut stuck_reason: Option<&'static str> = None;
         let mut has_edited = false;
         let mut escalated = false;
         let mut published_wip_murmur = false;
@@ -854,7 +857,7 @@ Respond ONLY with a valid JSON object matching this schema:\n\
             });
             let step_start = Instant::now();
             let tracker = ContentTrackingSink::new(sink);
-            let resp = self
+            let resp = match self
                 .local
                 .complete_streaming(
                     CompletionRequest {
@@ -865,7 +868,19 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                     },
                     &tracker,
                 )
-                .await?;
+                .await
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    if msg.contains("thinking guard") || msg.contains("step guard timeout") {
+                        stuck_reason =
+                            Some("local model hit the thinking/timeout guard while reasoning");
+                        break;
+                    }
+                    return Err(err);
+                }
+            };
             let step_ms = u64::try_from(step_start.elapsed().as_millis()).unwrap_or(u64::MAX);
             total_usage.input_tokens += resp.usage.input_tokens;
             total_usage.output_tokens += resp.usage.output_tokens;
@@ -932,6 +947,10 @@ Respond ONLY with a valid JSON object matching this schema:\n\
 
             let call_count = resp.tool_calls.len();
             for (tc_idx, tc) in resp.tool_calls.iter().enumerate() {
+                let sig = format!("{}:{}", tc.name, tc.arguments);
+                if !seen_tool_signatures.insert(sig) {
+                    duplicate_tool_calls += 1;
+                }
                 let summary = summarize_tool_call(tc);
                 sink.on_event(TurnEvent::ToolStarted {
                     call_id: tc.id.clone(),
@@ -989,10 +1008,10 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                 }
 
                 if tc_idx + 1 == call_count {
-                    if !has_edited && consecutive_read_steps == 7 {
+                    if !has_edited && consecutive_read_steps == 6 {
                         let cur_k = estimate_history_tokens(&self.history) / 1000;
                         tool_output.push_str(&format!(
-                            "\n[Builder pacing note: You have spent 7 consecutive steps reading (~{cur_k}k tokens in context). Start implementing with `edit_file`/`write_file` using the context gathered, or summarize blockers if you need clarification.]"
+                            "\n[Builder pacing note: You have spent 6 consecutive steps reading (~{cur_k}k tokens in context). Start implementing with `edit_file`/`write_file` now, or ask the user a clarifying question if blocked.]"
                         ));
                     }
                     if step + 2 == max_steps {
@@ -1005,6 +1024,13 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                 let tool_msg = Message::tool_result(&tc.id, &tc.name, tool_output);
                 let _ = self.session_recorder.append(&tool_msg, None);
                 self.history.push(tool_msg);
+            }
+
+            if let Some(reason) =
+                detect_stuck_builder_loop(consecutive_read_steps, has_edited, duplicate_tool_calls)
+            {
+                stuck_reason = Some(reason);
+                break;
             }
 
             // 2-Strike Escalation to Cloud Subscription Architect
@@ -1030,11 +1056,20 @@ Respond ONLY with a valid JSON object matching this schema:\n\
             }
         }
 
-        // Graceful tool-free synthesis if `max_steps` was reached without a final text turn
+        // Graceful tool-free check-in (if stuck) or final synthesis (if `max_steps` reached)
         let mut synth_msgs = self.history.clone();
-        synth_msgs.push(Message::user(
-            "You have reached the tool step limit for this turn. Do not call any more tools. Clearly summarize what you found or completed so far, citing relevant file paths and any remaining next steps.",
-        ));
+        if let Some(reason) = stuck_reason {
+            sink.on_event(TurnEvent::PhaseStarted {
+                label: format!("Agent looks stuck ({reason}) — pausing to ask for guidance"),
+            });
+            synth_msgs.push(Message::user(format!(
+                "Pause and check in with the user ({reason}). Do NOT call any more tools. In a few concise bullets: (1) state what you found so far with exact file paths, (2) explain what is ambiguous or blocking you from editing, and (3) propose a concrete next step or ask 1-2 short questions so the user can unblock you."
+            )));
+        } else {
+            synth_msgs.push(Message::user(
+                "You have reached the tool step limit for this turn. Do not call any more tools. Clearly summarize what you found or completed so far, citing relevant file paths and any remaining next steps.",
+            ));
+        }
         let synth_est = estimate_history_tokens(&synth_msgs);
         sink.on_event(TurnEvent::ModelTurnStarted {
             role_label: "Builder".to_string(),
@@ -1333,6 +1368,23 @@ fn format_plan_receipt(spec: &PlanSpec, receipt: &SavedPlanReceipt) -> String {
     )
 }
 
+/// Detects when a local `Builder` turn is spinning without making progress so the
+/// harness can pause and ask the user for guidance instead of burning minutes.
+#[must_use]
+pub fn detect_stuck_builder_loop(
+    consecutive_read_steps: usize,
+    has_edited: bool,
+    duplicate_tool_calls: usize,
+) -> Option<&'static str> {
+    if duplicate_tool_calls >= 3 {
+        return Some("repeated identical tool calls 3+ times");
+    }
+    if !has_edited && consecutive_read_steps >= 9 {
+        return Some("9 consecutive read-only steps without making edits");
+    }
+    None
+}
+
 /// Selects per-step thinking effort for local `Builder` turns to avoid multi-minute
 /// reasoning monologues on routine read/search steps at high KV-cache depth while
 /// preserving full `High`/`XHigh` reasoning for initial planning, edits, and failure recovery.
@@ -1499,6 +1551,20 @@ mod tests {
         assert_eq!(
             select_builder_step_think(ThinkLevel::High, 8, true, 2, 40_000),
             ThinkLevel::XHigh
+        );
+    }
+
+    #[test]
+    fn detects_stuck_builder_read_spirals_and_duplicate_tool_calls() {
+        assert_eq!(detect_stuck_builder_loop(5, false, 0), None);
+        assert_eq!(detect_stuck_builder_loop(12, true, 1), None);
+        assert_eq!(
+            detect_stuck_builder_loop(9, false, 0),
+            Some("9 consecutive read-only steps without making edits")
+        );
+        assert_eq!(
+            detect_stuck_builder_loop(4, true, 3),
+            Some("repeated identical tool calls 3+ times")
         );
     }
 }
