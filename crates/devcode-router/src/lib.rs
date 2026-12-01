@@ -92,6 +92,20 @@ fn has_builder_action_cue(lower: &str) -> bool {
         "compile",
         "debug",
         "resolve",
+        "save",
+        "saved",
+        "run",
+        "push",
+        "merge",
+        "publish",
+        "render",
+        "author",
+        "generate",
+        "continue",
+        "resume",
+        "proceed",
+        "finish",
+        "complete",
     ];
     if words.iter().any(|w| action_verbs.contains(w)) {
         return true;
@@ -729,10 +743,26 @@ Respond ONLY with a valid JSON object matching this schema:\n\
             .skills
             .parse_slash_invocation(user_input)
             .map(|(skill, args)| (skill.clone(), args.to_string()));
+        let has_prior_builder_activity = self
+            .history
+            .iter()
+            .any(|m| m.role == Role::Tool || !m.tool_calls.is_empty());
         let route = if invoked_skill.is_some() {
             TaskRouteKind::LocalBuilderWithEscalation
         } else {
-            classify_prompt(user_input)
+            let base = classify_prompt(user_input);
+            // Once a session has active Builder tool history, keep follow-up questions
+            // (e.g. "Did you run the save?") on Builder so it retains `bash`/`write_file`
+            // tools instead of being silently downgraded to read-only Scout.
+            if base == TaskRouteKind::ScoutOnly
+                && has_prior_builder_activity
+                && !user_input.trim().to_ascii_lowercase().starts_with("/scout")
+                && !is_conversational_greeting(&user_input.trim().to_ascii_lowercase())
+            {
+                TaskRouteKind::LocalBuilderWithEscalation
+            } else {
+                base
+            }
         };
         let mut whispers = Vec::new();
         let mut total_usage = TokenUsage::default();
@@ -1118,7 +1148,7 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                     duplicate_tool_calls += 1;
                 }
                 if !is_duplicate
-                    && matches!(
+                    && (matches!(
                         tc.name.as_str(),
                         "read_file"
                             | "edit_file"
@@ -1127,7 +1157,7 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                             | "load_skill"
                             | "create_pr"
                             | "update_pr"
-                    )
+                    ) || (tc.name == "bash" && is_productive_bash_command(&tc.arguments)))
                 {
                     step_was_productive = true;
                 }
@@ -1609,6 +1639,34 @@ fn format_plan_receipt(spec: &PlanSpec, receipt: &SavedPlanReceipt) -> String {
     )
 }
 
+/// Returns `true` when a non-duplicate `bash` tool call executes a meaningful workflow,
+/// build/test, or file-writing command (e.g. `ox plan save`, `ox session list`, `cargo test`,
+/// `gh pr`, `git commit`, or output redirection) rather than a passive read-only shell loop
+/// (`ls`/`find`/`grep`/`head`).
+#[must_use]
+fn is_productive_bash_command(args: &serde_json::Value) -> bool {
+    let Some(cmd) = args.get("command").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    let lower = cmd.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let prefixes = [
+        "ox ", "gh ", "git ", "cargo ", "make ", "npm ", "pnpm ", "yarn ", "pytest", "python",
+        "mkdir ", "cp ", "mv ", "rm ",
+    ];
+    prefixes.iter().any(|p| {
+        lower.starts_with(p)
+            || lower.contains(&format!(" {p}"))
+            || lower.contains(&format!("&& {p}"))
+            || lower.contains(&format!("; {p}"))
+    }) || lower.contains(" > ")
+        || lower.contains(" >> ")
+        || lower.contains("<<")
+        || lower.contains("tee ")
+}
+
 /// Detects when a local `Builder` turn is spinning without making progress so the
 /// harness can pause and check in instead of burning minutes. Distinct `read_file`
 /// calls reset `unproductive_steps` so legitimate multi-file orientation is never cut short.
@@ -1890,6 +1948,19 @@ mod tests {
             classify_prompt("Can you take a look at router and fix the step cap?"),
             TaskRouteKind::LocalBuilderWithEscalation
         );
+        assert_eq!(
+            classify_prompt("Did you run the save?"),
+            TaskRouteKind::LocalBuilderWithEscalation
+        );
+        assert!(is_productive_bash_command(&serde_json::json!({
+            "command": "ox plan save --file plan.html"
+        })));
+        assert!(is_productive_bash_command(&serde_json::json!({
+            "command": "cat <<'EOF' > /tmp/plan.html\n<html></html>\nEOF"
+        })));
+        assert!(!is_productive_bash_command(&serde_json::json!({
+            "command": "ls -la crates/"
+        })));
     }
 
     #[tokio::test]
