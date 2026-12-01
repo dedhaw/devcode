@@ -418,7 +418,7 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
     print_repl_banner(orch);
 
     let mut dock = ReplDock::enter(orch.config.builder_think)?;
-    dock.set_skill_commands(orch.skills.slash_completions());
+    dock.set_skills(orch.skills.list());
     let mut idle_tick = tokio::time::interval(Duration::from_millis(250));
 
     loop {
@@ -582,7 +582,7 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
             let sub = input.strip_prefix("/skills").unwrap_or("").trim();
             if sub == "refresh" {
                 orch.refresh_skills();
-                dock.set_skill_commands(orch.skills.slash_completions());
+                dock.set_skills(orch.skills.list());
             }
             dock.print_block(&orch.skills.format_list_table());
             continue;
@@ -591,7 +591,7 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
             let sub = input.strip_prefix("/map").unwrap_or("").trim();
             if sub == "refresh" {
                 orch.refresh_repo_map();
-                dock.set_skill_commands(orch.skills.slash_completions());
+                dock.set_skills(orch.skills.list());
             }
             let mut report = orch.repo_cache.status_report();
             if let Some(notes) = orch.repo_cache.render_valid_notes(600) {
