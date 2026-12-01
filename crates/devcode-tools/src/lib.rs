@@ -43,7 +43,7 @@ impl ToolExecutor {
         vec![def_search_code(), def_read_file()]
     }
 
-    /// Lean 5-tool schema set (<1.2k tokens) for Builder (`inkling-2-mini-64k` @ `think: high`).
+    /// Lean 6-tool schema set (<1.4k tokens) for Builder (`inkling-2-mini-64k` @ `think: high`).
     #[must_use]
     pub fn builder_definitions() -> Vec<ToolDefinition> {
         vec![
@@ -52,6 +52,7 @@ impl ToolExecutor {
             def_edit_file(),
             def_write_file(),
             def_bash(),
+            def_create_pr(),
         ]
     }
 
@@ -65,6 +66,10 @@ impl ToolExecutor {
                 .await
                 .map(|s| (s, false)),
             "bash" => self.exec_bash(&call.arguments).await,
+            "create_pr" => self
+                .exec_create_pr(&call.arguments)
+                .await
+                .map(|s| (s, false)),
             other => Err(anyhow::anyhow!("unknown tool `{other}`")),
         };
 
@@ -295,6 +300,129 @@ impl ToolExecutor {
         let is_verif_fail = code != 0 && is_verif_cmd;
         Ok((combined, is_verif_fail))
     }
+
+    async fn exec_create_pr(&self, args: &Value) -> Result<String> {
+        let title = args
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("missing non-empty `title`")?;
+        let raw_body = args
+            .get("body")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let base = args
+            .get("base")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("main");
+        let requested_branch = args
+            .get("branch")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let commit_message = args
+            .get("commit_message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(title);
+        let draft = args.get("draft").and_then(Value::as_bool).unwrap_or(false);
+
+        let mut branch = run_cmd_capture(
+            &self.repo_root,
+            "git",
+            &["rev-parse", "--abbrev-ref", "HEAD"],
+        )
+        .await
+        .context("failed resolving current git branch")?;
+
+        // Never push or open a PR directly from the base/default branch
+        if branch == "main" || branch == "master" || branch == "HEAD" || branch == base {
+            let new_branch = requested_branch
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("devcode/pr-{}", slugify_branch_name(title)));
+            run_cmd_capture(&self.repo_root, "git", &["checkout", "-b", &new_branch])
+                .await
+                .with_context(|| format!("failed creating feature branch `{new_branch}`"))?;
+            branch = new_branch;
+        }
+
+        // Stage & commit any pending changes in the repository/worktree
+        let status = run_cmd_capture(&self.repo_root, "git", &["status", "--porcelain"]).await?;
+        let mut commit_note = String::new();
+        if !status.is_empty() {
+            run_cmd_capture(&self.repo_root, "git", &["add", "-A"]).await?;
+            run_cmd_capture(&self.repo_root, "git", &["commit", "-m", commit_message]).await?;
+            let sha = run_cmd_capture(&self.repo_root, "git", &["rev-parse", "--short", "HEAD"])
+                .await
+                .unwrap_or_default();
+            commit_note = format!("Committed changes ({sha}) on `{branch}`.\n");
+        }
+
+        // Verify there is at least 1 commit ahead of the target base branch
+        let ahead_range = format!("{base}..HEAD");
+        let ahead_count = run_cmd_capture(
+            &self.repo_root,
+            "git",
+            &["rev-list", "--count", &ahead_range],
+        )
+        .await
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+        if ahead_count == 0 {
+            anyhow::bail!(
+                "branch `{branch}` has 0 commits ahead of `{base}`; make edits before calling `create_pr`"
+            );
+        }
+
+        run_cmd_capture(&self.repo_root, "git", &["push", "-u", "origin", &branch])
+            .await
+            .with_context(|| format!("failed pushing `{branch}` to origin"))?;
+
+        let ox_header = if self.ox.is_active() {
+            self.ox.pr_header().await
+        } else {
+            None
+        };
+        let full_body = compose_pr_body(ox_header.as_deref(), raw_body, self.ox.session_url());
+
+        let body_file = std::env::temp_dir().join(format!(
+            "devcode-pr-body-{}-{}.md",
+            std::process::id(),
+            slugify_branch_name(title)
+        ));
+        fs::write(&body_file, &full_body)?;
+        let body_path_str = body_file.to_string_lossy().into_owned();
+
+        let mut gh_args = vec![
+            "pr",
+            "create",
+            "--base",
+            base,
+            "--head",
+            &branch,
+            "--title",
+            title,
+            "--body-file",
+            &body_path_str,
+        ];
+        if draft {
+            gh_args.push("--draft");
+        }
+
+        let pr_res = run_cmd_capture(&self.repo_root, "gh", &gh_args).await;
+        let _ = fs::remove_file(&body_file);
+        let pr_url = pr_res.context("failed creating pull request via `gh pr create`")?;
+
+        Ok(format!(
+            "{commit_note}Created PR ({branch} -> {base}): {pr_url}"
+        ))
+    }
 }
 
 fn def_search_code() -> ToolDefinition {
@@ -374,6 +502,92 @@ fn def_bash() -> ToolDefinition {
             },
             "required": ["command"]
         }),
+    }
+}
+
+fn def_create_pr() -> ToolDefinition {
+    ToolDefinition {
+        name: "create_pr".to_string(),
+        description: "Commit pending changes if needed, push the current feature branch (auto-branching off main/master), attach SageOx PR credit metadata when active, and open a GitHub PR via `gh pr create`.".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "title": { "type": "string", "description": "Concise PR title." },
+                "body": { "type": "string", "description": "Markdown PR description (summary and verification steps)." },
+                "base": { "type": "string", "description": "Target base branch (default: \"main\")." },
+                "branch": { "type": "string", "description": "Optional feature branch name if currently on main/master." },
+                "commit_message": { "type": "string", "description": "Optional commit message if working tree has uncommitted changes." },
+                "draft": { "type": "boolean", "description": "Open as a draft pull request (default: false)." }
+            },
+            "required": ["title", "body"]
+        }),
+    }
+}
+
+async fn run_cmd_capture(cwd: &Path, program: &str, args: &[&str]) -> Result<String> {
+    let output = tokio::time::timeout(
+        Duration::from_secs(60),
+        Command::new(program)
+            .args(args)
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output(),
+    )
+    .await
+    .with_context(|| format!("`{program} {}` timed out after 60s", args.join(" ")))?
+    .with_context(|| format!("failed spawning `{program}`"))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !output.status.success() {
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        anyhow::bail!("`{program} {}` failed: {detail}", args.join(" "));
+    }
+    Ok(stdout)
+}
+
+#[must_use]
+pub fn compose_pr_body(ox_header: Option<&str>, body: &str, session_url: Option<&str>) -> String {
+    let mut parts = Vec::new();
+    if let Some(hdr) = ox_header.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(hdr.to_string());
+    }
+    let clean_body = body.trim();
+    if !clean_body.is_empty() {
+        parts.push(clean_body.to_string());
+    }
+    if let Some(url) = session_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let trailer = format!("SageOx-Session: {url}");
+        if !clean_body.contains(&trailer) {
+            parts.push(trailer);
+        }
+    }
+    parts.join("\n\n")
+}
+
+#[must_use]
+pub fn slugify_branch_name(raw: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+        if slug.len() >= 40 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        "changes".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -562,5 +776,24 @@ mod tests {
         assert_eq!(fs::read_to_string(&sample).unwrap(), "hello rust\n");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn create_pr_tool_schema_and_body_composition() {
+        let defs = ToolExecutor::builder_definitions();
+        assert!(defs.iter().any(|d| d.name == "create_pr"));
+
+        assert_eq!(
+            slugify_branch_name("feat(cli): Add /clear command!"),
+            "feat-cli-add-clear-command"
+        );
+
+        let composed = compose_pr_body(
+            Some("<!-- sageox:pr-header v2 -->"),
+            "## Summary\nAdds /clear.",
+            Some("https://sageox.ai/c/ses_123"),
+        );
+        assert!(composed.starts_with("<!-- sageox:pr-header v2 -->"));
+        assert!(composed.ends_with("SageOx-Session: https://sageox.ai/c/ses_123"));
     }
 }

@@ -68,6 +68,7 @@ Core Discipline:\n\
 - Make minimal, idiomatic edits matching surrounding style. Do not add unrelated refactors.\n\
 - Verify changes: run targeted checks/tests with `bash` after editing and fix any compiler/lint/test errors before finishing.\n\
 - Git safety: never run destructive git commands (`reset --hard`, `push --force`) unless explicitly asked.\n\
+- Pull requests: use the dedicated `create_pr` tool (not raw `gh pr create` in `bash`) when asked to open a PR.\n\
 - Be concise and reference modified file paths clearly.",
                 cwd = ctx.cwd
             ));
