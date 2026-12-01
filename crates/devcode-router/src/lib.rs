@@ -1213,6 +1213,11 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                 }
 
                 let mut tool_output = out.output;
+                if !has_edited && tc.name == "bash" && is_shell_file_read_command(&tc.arguments) {
+                    tool_output.push_str(
+                        "\n[Tip: Use `read_file(path, start_line, end_line)` instead of `bash` `sed`/`cat`/`head` — `read_file` is required before `edit_file` and avoids the shell-loop guard.]",
+                    );
+                }
 
                 self.tool_step_counter += 1;
                 if self.tool_step_counter.is_multiple_of(10) {
@@ -1667,6 +1672,22 @@ fn is_productive_bash_command(args: &serde_json::Value) -> bool {
         || lower.contains("tee ")
 }
 
+/// Returns `true` when a `bash` call is reading file contents via `sed`/`cat`/`head`/`tail`/`nl`
+/// rather than using the native `read_file` tool (which is required before `edit_file`).
+#[must_use]
+fn is_shell_file_read_command(args: &serde_json::Value) -> bool {
+    let Some(cmd) = args.get("command").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    let lower = cmd.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.contains(" > ") || lower.contains(" >> ") || lower.contains("<<") {
+        return false;
+    }
+    ["sed -n", "cat ", "head ", "tail ", "nl "]
+        .iter()
+        .any(|p| lower.starts_with(p))
+}
+
 /// Detects when a local `Builder` turn is spinning without making progress so the
 /// harness can pause and check in instead of burning minutes. Distinct `read_file`
 /// calls reset `unproductive_steps` so legitimate multi-file orientation is never cut short.
@@ -1679,8 +1700,8 @@ pub fn detect_stuck_builder_loop(
     if duplicate_tool_calls >= 3 {
         return Some("repeated identical tool calls 3+ times");
     }
-    if !has_edited && unproductive_steps >= 6 {
-        return Some("6 consecutive search/shell steps without reading new files or making edits");
+    if !has_edited && unproductive_steps >= 12 {
+        return Some("12 consecutive search/shell steps without reading new files or making edits");
     }
     None
 }
@@ -2052,16 +2073,22 @@ mod tests {
 
     #[test]
     fn detects_stuck_builder_read_spirals_and_duplicate_tool_calls() {
-        assert_eq!(detect_stuck_builder_loop(5, false, 0), None);
-        assert_eq!(detect_stuck_builder_loop(8, true, 1), None);
+        assert_eq!(detect_stuck_builder_loop(11, false, 0), None);
+        assert_eq!(detect_stuck_builder_loop(14, true, 1), None);
         assert_eq!(
-            detect_stuck_builder_loop(6, false, 0),
-            Some("6 consecutive search/shell steps without reading new files or making edits")
+            detect_stuck_builder_loop(12, false, 0),
+            Some("12 consecutive search/shell steps without reading new files or making edits")
         );
         assert_eq!(
             detect_stuck_builder_loop(2, true, 3),
             Some("repeated identical tool calls 3+ times")
         );
+        assert!(is_shell_file_read_command(&serde_json::json!({
+            "command": "sed -n '1,120p' crates/devcode-cli/src/main.rs"
+        })));
+        assert!(!is_shell_file_read_command(&serde_json::json!({
+            "command": "cat <<'EOF' > plan.html\n<html></html>\nEOF"
+        })));
     }
 
     #[test]
