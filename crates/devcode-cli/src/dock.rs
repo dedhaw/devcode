@@ -1077,6 +1077,12 @@ impl ReplDock {
         }
     }
 
+    pub fn set_skill_commands(&self, commands: Vec<String>) {
+        if let Ok(mut g) = self.shared.lock() {
+            g.composer.set_skill_commands(commands);
+        }
+    }
+
     pub fn tick_animation(&self) {
         if let Ok(mut g) = self.shared.lock() {
             if g.agent_busy || g.transient_notice.is_some() {

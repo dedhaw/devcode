@@ -26,6 +26,8 @@ pub struct PromptContext {
     pub repo_map: Option<String>,
     /// `HEAD`-cached `ox code insights` summary (hotspots and recent commits).
     pub ox_insights: Option<String>,
+    /// Compact catalog of discovered Agent Skills (`.agents/skills`, `.claude/skills`, etc.).
+    pub available_skills: Option<String>,
 }
 
 impl PromptContext {
@@ -71,6 +73,9 @@ Rules:\n\
             if let Some(digest) = &ctx.ox_worker_digest {
                 sections.push(format!("<ox_digest>\n{digest}\n</ox_digest>"));
             }
+            if let Some(skills) = &ctx.available_skills {
+                sections.push(format!("<available_skills>\n{skills}</available_skills>"));
+            }
         }
         AgentRoleProfile::Builder => {
             sections.push(format!(
@@ -83,12 +88,16 @@ Core Discipline:\n\
 - Verify changes: run targeted checks/tests with `bash` after editing and fix any compiler/lint/test errors before finishing.\n\
 - Git safety: never run destructive git commands (`reset --hard`, `push --force`) unless explicitly asked.\n\
 - Pull requests: use `create_pr` to open a PR, `update_pr` to push follow-up commits/edits to an existing PR, and `pr_checks` to monitor CI or inspect failing logs.\n\
+- Agent Skills: `<available_skills>` lists installed skills (`.agents/skills`, `.claude/skills`, etc.). When a task matches a skill, call `load_skill` with its name or alias (e.g. `ox-plan`, `ox-cli-plan`, `pr-monitor-and-update`) and follow its instructions; if an `<active_skill>` block is already attached to the user message, execute its workflow directly.\n\
 - Clarifying questions: ONLY when a user requirement is genuinely ambiguous, call `ask_user` with 1–4 short questions and concrete options (never ask about things you can verify in code, and never dump prose questionnaires when `ask_user` is available). Once the user confirms an approach or says to proceed, NEVER ask for confirmation again — immediately implement with `edit_file`/`write_file`.\n\
 - Be concise and reference modified file paths clearly.",
                 cwd = ctx.cwd
             ));
             if let Some(map) = &ctx.repo_map {
                 sections.push(format!("<repo_map>\n{map}\n</repo_map>"));
+            }
+            if let Some(skills) = &ctx.available_skills {
+                sections.push(format!("<available_skills>\n{skills}</available_skills>"));
             }
             if let Some(insights) = &ctx.ox_insights {
                 sections.push(format!(
@@ -121,6 +130,9 @@ Responsibilities:\n\
             ));
             if let Some(map) = &ctx.repo_map {
                 sections.push(format!("<repo_map>\n{map}\n</repo_map>"));
+            }
+            if let Some(skills) = &ctx.available_skills {
+                sections.push(format!("<available_skills>\n{skills}</available_skills>"));
             }
             if let Some(insights) = &ctx.ox_insights {
                 sections.push(format!(

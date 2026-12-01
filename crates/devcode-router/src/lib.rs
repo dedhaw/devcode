@@ -9,6 +9,7 @@ use devcode_core::{
     session::{
         compact_messages, compact_stale_tool_outputs, estimate_history_tokens, LocalSessionRecorder,
     },
+    skills::SkillRegistry,
     worktree::SessionWorktree,
     EventSink, Message, NoopEventSink, QuestionResponse, Role, ThinkLevel, TokenUsage, ToolCall,
     TurnEvent, UserQuestion,
@@ -193,6 +194,7 @@ pub struct HybridOrchestrator {
     pub config: DevcodeConfig,
     pub ox: OxRuntime,
     pub repo_cache: RepoExplorationCache,
+    pub skills: SkillRegistry,
     pub local: OllamaProvider,
     pub cloud: Option<Box<dyn ModelProvider>>,
     pub tools: ToolExecutor,
@@ -292,6 +294,8 @@ impl HybridOrchestrator {
             None
         };
 
+        let skills = SkillRegistry::discover(&active_root);
+
         let prompt_ctx = PromptContext {
             cwd: active_root.display().to_string(),
             ox_active: ox.is_active(),
@@ -300,6 +304,7 @@ impl HybridOrchestrator {
             repo_agents_md: PromptContext::load_standalone_agents_md(&active_root),
             repo_map: Some(repo_cache.render_compact_repo_map(3_800)),
             ox_insights,
+            available_skills: skills.render_catalog(3_500),
         };
 
         let builder_sys = build_system_prompt(AgentRoleProfile::Builder, &prompt_ctx);
@@ -308,6 +313,7 @@ impl HybridOrchestrator {
             config,
             ox,
             repo_cache,
+            skills,
             local,
             cloud,
             tools,
@@ -320,16 +326,27 @@ impl HybridOrchestrator {
         })
     }
 
-    /// Explicitly refreshes the structural exploration cache and updates the pinned system map.
-    pub fn refresh_repo_map(&mut self) {
-        let _ = self.repo_cache.refresh_incremental();
-        self.prompt_ctx.repo_map = Some(self.repo_cache.render_compact_repo_map(3_800));
+    /// Re-scans skill directories and updates `<available_skills>` in the pinned system prompt.
+    pub fn refresh_skills(&mut self) {
+        let active_root = self.worktree.as_ref().map_or_else(
+            || self.ox.repo_root().to_path_buf(),
+            |wt| wt.worktree_path.clone(),
+        );
+        self.skills = SkillRegistry::discover(&active_root);
+        self.prompt_ctx.available_skills = self.skills.render_catalog(3_500);
         if !self.history.is_empty() {
             self.history[0] = Message::system(build_system_prompt(
                 AgentRoleProfile::Builder,
                 &self.prompt_ctx,
             ));
         }
+    }
+
+    /// Explicitly refreshes the structural exploration cache and updates the pinned system map.
+    pub fn refresh_repo_map(&mut self) {
+        let _ = self.repo_cache.refresh_incremental();
+        self.prompt_ctx.repo_map = Some(self.repo_cache.render_compact_repo_map(3_800));
+        self.refresh_skills();
     }
 
     pub fn compact_history(&mut self) {
@@ -708,7 +725,15 @@ Respond ONLY with a valid JSON object matching this schema:\n\
         sink: &dyn EventSink,
     ) -> Result<TurnReport> {
         let turn_start = Instant::now();
-        let route = classify_prompt(user_input);
+        let invoked_skill = self
+            .skills
+            .parse_slash_invocation(user_input)
+            .map(|(skill, args)| (skill.clone(), args.to_string()));
+        let route = if invoked_skill.is_some() {
+            TaskRouteKind::LocalBuilderWithEscalation
+        } else {
+            classify_prompt(user_input)
+        };
         let mut whispers = Vec::new();
         let mut total_usage = TokenUsage::default();
 
@@ -786,7 +811,29 @@ Respond ONLY with a valid JSON object matching this schema:\n\
 
         // Refresh incremental file/symbol cache (~2ms) and attach matched file+line targets
         let _ = self.repo_cache.refresh_incremental();
-        let mut enriched_input = user_input.to_string();
+        let mut enriched_input = if let Some((ref skill, ref skill_args)) = invoked_skill {
+            sink.on_event(TurnEvent::PhaseStarted {
+                label: format!("Loading skill `{}` ({})", skill.name, skill.display_path),
+            });
+            let body = self
+                .skills
+                .load_body(skill)
+                .unwrap_or_else(|e| format!("(failed to read {}: {e:#})", skill.display_path));
+            let task_line = if skill_args.is_empty() {
+                format!(
+                    "Execute the `{}` skill workflow now for the current repository/session.",
+                    skill.name
+                )
+            } else {
+                skill_args.clone()
+            };
+            format!(
+                "<active_skill name=\"{}\" path=\"{}\">\n{body}\n</active_skill>\n\nUser request: {task_line}",
+                skill.name, skill.display_path
+            )
+        } else {
+            user_input.to_string()
+        };
         if let Some(targets) = self.repo_cache.match_relevant_targets(user_input, 6) {
             enriched_input.push_str(&format!(
                 "\n\n<relevant_cached_symbols>\n{targets}\n</relevant_cached_symbols>"
@@ -1077,6 +1124,7 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                             | "edit_file"
                             | "write_file"
                             | "ask_user"
+                            | "load_skill"
                             | "create_pr"
                             | "update_pr"
                     )
