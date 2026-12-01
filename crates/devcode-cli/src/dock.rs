@@ -969,23 +969,14 @@ fn spawn_tty_reader(
                     if paused.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
                         continue;
                     }
-                    match event::read() {
-                        Ok(CtEvent::Key(k)) => {
-                            if tx.send(TermEvent::Key(k)).is_err() {
-                                break;
-                            }
-                        }
-                        Ok(CtEvent::Paste(s)) => {
-                            if tx.send(TermEvent::Paste(s)).is_err() {
-                                break;
-                            }
-                        }
-                        Ok(CtEvent::Resize(w, _)) => {
-                            if tx.send(TermEvent::Resize(w)).is_err() {
-                                break;
-                            }
-                        }
-                        _ => {}
+                    let term_ev = match event::read() {
+                        Ok(CtEvent::Key(k)) => Some(TermEvent::Key(k)),
+                        Ok(CtEvent::Paste(s)) => Some(TermEvent::Paste(s)),
+                        Ok(CtEvent::Resize(w, _)) => Some(TermEvent::Resize(w)),
+                        _ => None,
+                    };
+                    if term_ev.is_some_and(|ev| tx.send(ev).is_err()) {
+                        break;
                     }
                 }
                 Ok(false) => {}
