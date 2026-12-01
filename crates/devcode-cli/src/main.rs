@@ -51,6 +51,14 @@ struct Cli {
     #[arg(long)]
     no_prime: bool,
 
+    /// Edit directly in the current checkout instead of isolating onto a `devcode/<session>` git worktree
+    #[arg(long)]
+    no_worktree: bool,
+
+    /// Disable automatic checkpoint commits after Builder turns
+    #[arg(long)]
+    no_auto_commit: bool,
+
     /// Working directory
     #[arg(short = 'C', long)]
     cwd: Option<PathBuf>,
@@ -178,6 +186,12 @@ async fn main() -> Result<()> {
     }
     if let Some(c) = cli.cloud {
         cfg.cloud_backend = c;
+    }
+    if cli.no_worktree {
+        cfg.auto_worktree = false;
+    }
+    if cli.no_auto_commit {
+        cfg.auto_commit = false;
     }
 
     let mut orchestrator = HybridOrchestrator::initialize(cfg, ox).await?;
@@ -425,6 +439,15 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
             let max_ctx = u64::try_from(orch.config.local_num_ctx).unwrap_or(98_304);
             let ctx_pct = ((est_ctx * 100) / max_ctx.max(1)).min(100);
             let mut info = format!("  {}\n", orch.ox.status_line());
+            if let Some(wt) = &orch.worktree {
+                let _ = writeln!(
+                    info,
+                    "  Worktree branch  : {} ({} commits ahead · {})",
+                    wt.branch_name,
+                    wt.commit_count_ahead(),
+                    wt.worktree_path.display()
+                );
+            }
             let _ = writeln!(
                 info,
                 "  Context budget   : ~{:.1}k / {:.1}k tok ({ctx_pct}%) · {} messages · {} files read",

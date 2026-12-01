@@ -136,5 +136,8 @@ pub fn resolve_cloud_provider(cfg: &DevcodeConfig) -> Option<Box<dyn ModelProvid
 
 #[must_use]
 pub fn build_local_ollama_provider(cfg: &DevcodeConfig) -> OllamaProvider {
-    OllamaProvider::new(&cfg.ollama_base_url, &cfg.local_model, cfg.local_num_ctx)
+    OllamaProvider::new(&cfg.ollama_base_url, &cfg.local_model, cfg.local_num_ctx).with_guards(
+        std::time::Duration::from_secs(cfg.local_step_timeout_secs),
+        cfg.local_max_thinking_chars,
+    )
 }

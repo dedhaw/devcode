@@ -154,6 +154,25 @@ impl OxRuntime {
     }
 
     #[must_use]
+    pub fn session_url(&self) -> Option<&str> {
+        self.active_state()
+            .and_then(|s| s.prime.as_ref())
+            .and_then(|p| p.session_url.as_deref())
+    }
+
+    /// Generates the SageOx PR credit header (`ox pr header`) when `OxMode::Active`.
+    pub async fn pr_header(&self) -> Option<String> {
+        let state = self.active_state()?;
+        let args = vec!["pr".to_string(), "header".to_string()];
+        let out = self
+            .exec_ox(&state.ox_bin, &state.repo_root, &args)
+            .await
+            .ok()?;
+        let trimmed = out.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+
+    #[must_use]
     pub fn worker_digest(&self) -> Option<String> {
         self.active_state()
             .and_then(|s| s.prime.as_ref())

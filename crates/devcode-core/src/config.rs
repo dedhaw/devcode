@@ -28,8 +28,18 @@ pub struct DevcodeConfig {
     pub scout_max_steps: usize,
     #[serde(default = "default_builder_max_steps")]
     pub builder_max_steps: usize,
+    #[serde(default = "default_local_step_timeout_secs")]
+    pub local_step_timeout_secs: u64,
+    #[serde(default = "default_local_max_thinking_chars")]
+    pub local_max_thinking_chars: usize,
     #[serde(default = "default_sandbox_bash")]
     pub sandbox_bash: bool,
+    /// Isolate agent edits onto a clean `devcode/<session>` git worktree when in a git repo
+    #[serde(default = "default_auto_worktree")]
+    pub auto_worktree: bool,
+    /// Automatically create checkpoint commits on the isolated session branch after Builder edits
+    #[serde(default = "default_auto_commit")]
+    pub auto_commit: bool,
 }
 
 fn default_ollama_url() -> String {
@@ -68,8 +78,24 @@ fn default_builder_max_steps() -> usize {
     28
 }
 
+fn default_local_step_timeout_secs() -> u64 {
+    120
+}
+
+fn default_local_max_thinking_chars() -> usize {
+    16_000
+}
+
 fn default_sandbox_bash() -> bool {
     cfg!(target_os = "macos")
+}
+
+fn default_auto_worktree() -> bool {
+    true
+}
+
+fn default_auto_commit() -> bool {
+    true
 }
 
 impl Default for DevcodeConfig {
@@ -85,7 +111,11 @@ impl Default for DevcodeConfig {
             max_local_retries: default_max_local_retries(),
             scout_max_steps: default_scout_max_steps(),
             builder_max_steps: default_builder_max_steps(),
+            local_step_timeout_secs: default_local_step_timeout_secs(),
+            local_max_thinking_chars: default_local_max_thinking_chars(),
             sandbox_bash: default_sandbox_bash(),
+            auto_worktree: default_auto_worktree(),
+            auto_commit: default_auto_commit(),
         }
     }
 }

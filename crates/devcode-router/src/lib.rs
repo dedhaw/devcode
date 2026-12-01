@@ -9,6 +9,7 @@ use devcode_core::{
     session::{
         compact_messages, compact_stale_tool_outputs, estimate_history_tokens, LocalSessionRecorder,
     },
+    worktree::SessionWorktree,
     EventSink, Message, NoopEventSink, Role, ThinkLevel, TokenUsage, ToolCall, TurnEvent,
 };
 use devcode_ox::{
@@ -196,6 +197,7 @@ pub struct HybridOrchestrator {
     pub tools: ToolExecutor,
     pub prompt_ctx: PromptContext,
     pub session_recorder: LocalSessionRecorder,
+    pub worktree: Option<SessionWorktree>,
     pub history: Vec<Message>,
     tool_step_counter: usize,
     seen_whisper_ids: HashSet<String>,
@@ -211,6 +213,7 @@ pub struct TurnReport {
     pub elapsed_ms: u64,
     pub usage: TokenUsage,
     pub streamed_answer: bool,
+    pub auto_commit_sha: Option<String>,
 }
 
 struct ThinkingOnlySink<'a>(&'a dyn EventSink);
@@ -254,13 +257,22 @@ impl EventSink for ContentTrackingSink<'_> {
 
 impl HybridOrchestrator {
     pub async fn initialize(config: DevcodeConfig, ox: OxRuntime) -> Result<Self> {
-        let repo_root = ox.repo_root().to_path_buf();
-        let mut repo_cache = RepoExplorationCache::load_or_refresh(&repo_root);
+        let origin_root = ox.repo_root().to_path_buf();
+        let session_recorder = LocalSessionRecorder::create()?;
+        let worktree = if config.auto_worktree {
+            SessionWorktree::create_isolated(&origin_root, &session_recorder.session_id).ok()
+        } else {
+            None
+        };
+        let active_root = worktree
+            .as_ref()
+            .map_or_else(|| origin_root.clone(), |wt| wt.worktree_path.clone());
+        let mut repo_cache = RepoExplorationCache::load_or_refresh(&active_root);
         let local = build_local_ollama_provider(&config);
         let cloud = resolve_cloud_provider(&config);
-        let tools = ToolExecutor::new(repo_root.clone(), ox.clone(), config.sandbox_bash);
+        let tools = ToolExecutor::new(active_root.clone(), ox.clone(), config.sandbox_bash);
 
-        let head_sha = read_git_head_sha(&repo_root);
+        let head_sha = read_git_head_sha(&active_root);
         let ox_insights = if let Some(ref sha) = head_sha {
             if let Some(cached) = repo_cache.cached_insights_for_head(sha) {
                 Some(cached)
@@ -280,16 +292,15 @@ impl HybridOrchestrator {
         };
 
         let prompt_ctx = PromptContext {
-            cwd: repo_root.display().to_string(),
+            cwd: active_root.display().to_string(),
             ox_active: ox.is_active(),
             ox_worker_digest: ox.worker_digest(),
             ox_full_context: ox.full_architect_context(),
-            repo_agents_md: PromptContext::load_standalone_agents_md(&repo_root),
+            repo_agents_md: PromptContext::load_standalone_agents_md(&active_root),
             repo_map: Some(repo_cache.render_compact_repo_map(3_800)),
             ox_insights,
         };
 
-        let session_recorder = LocalSessionRecorder::create()?;
         let builder_sys = build_system_prompt(AgentRoleProfile::Builder, &prompt_ctx);
 
         Ok(Self {
@@ -301,6 +312,7 @@ impl HybridOrchestrator {
             tools,
             prompt_ctx,
             session_recorder,
+            worktree,
             history: vec![Message::system(builder_sys)],
             tool_step_counter: 0,
             seen_whisper_ids: HashSet::new(),
@@ -724,6 +736,7 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                 elapsed_ms: u64::try_from(turn_start.elapsed().as_millis()).unwrap_or(u64::MAX),
                 usage: total_usage,
                 streamed_answer: false,
+                auto_commit_sha: None,
             });
         }
 
@@ -756,6 +769,7 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                 elapsed_ms: u64::try_from(turn_start.elapsed().as_millis()).unwrap_or(u64::MAX),
                 usage,
                 streamed_answer,
+                auto_commit_sha: None,
             });
         }
 
@@ -876,6 +890,13 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                 } else {
                     resp.content
                 };
+                let auto_commit_sha = if self.config.auto_commit {
+                    self.worktree
+                        .as_ref()
+                        .and_then(|wt| wt.auto_commit_turn(user_input).ok().flatten())
+                } else {
+                    None
+                };
                 return Ok(TurnReport {
                     answer,
                     route,
@@ -885,6 +906,7 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                     elapsed_ms: u64::try_from(turn_start.elapsed().as_millis()).unwrap_or(u64::MAX),
                     usage: total_usage,
                     streamed_answer: streamed,
+                    auto_commit_sha,
                 });
             }
 
@@ -1060,6 +1082,14 @@ Respond ONLY with a valid JSON object matching this schema:\n\
             .append(&final_assistant, Some(&final_resp.model));
         self.history.push(final_assistant);
 
+        let auto_commit_sha = if self.config.auto_commit {
+            self.worktree
+                .as_ref()
+                .and_then(|wt| wt.auto_commit_turn(user_input).ok().flatten())
+        } else {
+            None
+        };
+
         Ok(TurnReport {
             answer,
             route,
@@ -1073,6 +1103,7 @@ Respond ONLY with a valid JSON object matching this schema:\n\
             elapsed_ms: u64::try_from(turn_start.elapsed().as_millis()).unwrap_or(u64::MAX),
             usage: total_usage,
             streamed_answer: streamed,
+            auto_commit_sha,
         })
     }
 
