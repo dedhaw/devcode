@@ -111,3 +111,111 @@ pub fn compact_messages(messages: &[Message], keep_recent: usize) -> Vec<Message
     result.extend_from_slice(&messages[split_at..]);
     result
 }
+
+/// Fast heuristic token estimate (~3.5 chars/token + per-message framing overhead)
+/// for live context telemetry and auto-compaction triggers.
+#[must_use]
+pub fn estimate_history_tokens(messages: &[Message]) -> u64 {
+    let mut total_chars = 0usize;
+    for msg in messages {
+        total_chars += msg.content.len() + 24;
+        for tc in &msg.tool_calls {
+            total_chars += tc.name.len() + tc.arguments.to_string().len() + 16;
+        }
+    }
+    u64::try_from((total_chars * 2) / 7).unwrap_or(u64::MAX)
+}
+
+/// Compacts bulky `Role::Tool` outputs older than the `keep_recent_tools` most recent tool
+/// messages while keeping `messages[0]` (system prompt) and all recent turns verbatim.
+/// Returns `(compacted_messages, count_of_compacted_tool_outputs)`.
+#[must_use]
+pub fn compact_stale_tool_outputs(
+    messages: &[Message],
+    keep_recent_tools: usize,
+) -> (Vec<Message>, usize) {
+    let tool_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| (m.role == Role::Tool).then_some(i))
+        .collect();
+
+    if tool_indices.len() <= keep_recent_tools {
+        return (messages.to_vec(), 0);
+    }
+
+    let compact_cutoff = tool_indices.len() - keep_recent_tools;
+    let compact_set: std::collections::HashSet<usize> =
+        tool_indices[..compact_cutoff].iter().copied().collect();
+
+    let mut out = Vec::with_capacity(messages.len());
+    let mut compacted = 0usize;
+
+    for (idx, msg) in messages.iter().enumerate() {
+        if compact_set.contains(&idx)
+            && msg.content.len() > 600
+            && !msg.content.contains("[compacted stale tool output")
+        {
+            let first_line = msg
+                .content
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("(tool output)")
+                .chars()
+                .take(160)
+                .collect::<String>();
+            let line_count = msg.content.lines().count();
+            let orig_bytes = msg.content.len();
+            let mut shrunk = msg.clone();
+            shrunk.content = format!(
+                "{first_line}\n[compacted stale tool output: {line_count} lines / {orig_bytes} bytes — re-read targeted line range if needed]"
+            );
+            out.push(shrunk);
+            compacted += 1;
+        } else {
+            out.push(msg.clone());
+        }
+    }
+
+    (out, compacted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compacts_stale_tool_outputs_preserving_system_and_recent_tools() {
+        let big = format!(
+            "File: src/lib.rs (lines 1-200 of 500)\n{}",
+            "x\n".repeat(500)
+        );
+        let msgs = vec![
+            Message::system("static system prompt"),
+            Message::user("implement feature"),
+            Message::tool_result("c1", "read_file", big.clone()),
+            Message::tool_result("c2", "read_file", big.clone()),
+            Message::tool_result("c3", "read_file", big.clone()),
+            Message::tool_result("c4", "read_file", big.clone()),
+            Message::tool_result("c5", "read_file", big.clone()),
+        ];
+
+        let before = estimate_history_tokens(&msgs);
+        let (compacted, count) = compact_stale_tool_outputs(&msgs, 3);
+        let after = estimate_history_tokens(&compacted);
+
+        assert_eq!(count, 2);
+        assert_eq!(compacted[0].role, Role::System);
+        assert_eq!(compacted[0].content, "static system prompt");
+        assert!(compacted[2]
+            .content
+            .contains("[compacted stale tool output"));
+        assert!(compacted[3]
+            .content
+            .contains("[compacted stale tool output"));
+        assert_eq!(compacted[4].content, big);
+        assert_eq!(compacted[5].content, big);
+        assert_eq!(compacted[6].content, big);
+        assert!(after < before);
+    }
+}

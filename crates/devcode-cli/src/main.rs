@@ -1,5 +1,11 @@
+mod composer;
+mod dock;
+mod ui;
+
+use std::fmt::Write as FmtWrite;
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
@@ -13,11 +19,13 @@ use devcode_providers::{
     },
     build_local_ollama_provider,
     cli_bridge::discover_cli_bridges,
-    instantiate_provider, resolve_cloud_provider,
+    instantiate_provider, resolve_cloud_provider, ModelProvider,
 };
 use devcode_router::HybridOrchestrator;
-use rustyline::error::ReadlineError;
-use rustyline::DefaultEditor;
+
+use crate::composer::ComposerAction;
+use crate::dock::ReplDock;
+use crate::ui::{print_repl_banner, SpinnerTask, TurnUiSession};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -158,7 +166,20 @@ async fn main() -> Result<()> {
     }
 
     let run_prime = !cli.no_prime;
+    let prime_spinner = if run_prime && cwd.join(".sageox").is_dir() {
+        Some(SpinnerTask::start("Priming SageOx team context…"))
+    } else {
+        None
+    };
     let ox = OxRuntime::detect(&cwd, run_prime).await;
+    if let Some(sp) = prime_spinner {
+        if ox.is_active() {
+            sp.finish_receipt("SageOx team context primed");
+        } else {
+            sp.finish_clear();
+        }
+    }
+
     let mut cfg = DevcodeConfig::load(Some(ox.repo_root()))?;
     if let Some(m) = cli.local_model {
         cfg.local_model = m;
@@ -178,14 +199,25 @@ async fn main() -> Result<()> {
     match cli.command {
         Some(Commands::Plan { topic }) => {
             let joined = topic.join(" ");
-            let report = orchestrator.run_turn(&format!("/plan {joined}")).await?;
-            println!("{}", report.answer);
+            let ui = TurnUiSession::start();
+            let report = orchestrator
+                .run_turn_with_sink(&format!("/plan {joined}"), &ui)
+                .await?;
+            ui.finish_turn(&report);
             return Ok(());
         }
         Some(Commands::Scout { question }) => {
             let joined = question.join(" ");
-            let ans = orchestrator.run_scout(&joined).await?;
-            println!("{ans}");
+            let started = Instant::now();
+            let ui = TurnUiSession::start();
+            let ans = orchestrator.run_scout_with_sink(&joined, &ui).await?;
+            let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+            ui.finish_scout_only(
+                &ans,
+                ms,
+                orchestrator.local.model_id(),
+                orchestrator.config.scout_think,
+            );
             return Ok(());
         }
         Some(
@@ -195,8 +227,9 @@ async fn main() -> Result<()> {
     }
 
     if let Some(one_shot) = cli.prompt {
-        let report = orchestrator.run_turn(&one_shot).await?;
-        println!("{}", report.answer);
+        let ui = TurnUiSession::start();
+        let report = orchestrator.run_turn_with_sink(&one_shot, &ui).await?;
+        ui.finish_turn(&report);
         return Ok(());
     }
 
@@ -328,19 +361,25 @@ fn prompt_provider_selection() -> Result<ProviderId> {
 }
 
 fn print_auth_status_table(rows: &[devcode_providers::auth::ProviderAuthStatus]) {
+    println!("{}", format_auth_status_table(rows));
+}
+
+fn format_auth_status_table(rows: &[devcode_providers::auth::ProviderAuthStatus]) -> String {
     let vault_note = match CredentialVault::load() {
         Ok(v) if v.backend == StorageBackend::Keychain => {
             "macOS Keychain (ai.sageox.devcode)".to_string()
         }
         _ => CredentialVault::file_path().display().to_string(),
     };
-    println!("=== devcode auth status ===");
-    println!("Vault storage: {vault_note}\n");
-    println!(
+    let mut out = String::new();
+    let _ = writeln!(out, "=== devcode auth status ===");
+    let _ = writeln!(out, "Vault storage: {vault_note}\n");
+    let _ = writeln!(
+        out,
         "{:<15} {:<15} {:<18} {:<24} DESCRIPTION",
         "PROVIDER", "STATUS", "SOURCE", "CREDENTIAL / PATH"
     );
-    println!("{}", "-".repeat(106));
+    let _ = writeln!(out, "{}", "-".repeat(106));
     for r in rows {
         let status_label = match r.state {
             ReadinessState::Ready => "ready",
@@ -348,197 +387,350 @@ fn print_auth_status_table(rows: &[devcode_providers::auth::ProviderAuthStatus])
             ReadinessState::ExpiredOrInvalid => "expired",
         };
         let detail_short: String = r.detail.chars().take(22).collect();
-        println!(
+        let _ = writeln!(
+            out,
             "{:<15} {:<15} {:<18} {:<24} {}",
             r.provider, status_label, r.source, detail_short, r.display_name
         );
     }
+    out
 }
 
 async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
-    println!(
-        "devcode v{} — Ox-First Hybrid Rust Harness",
-        env!("CARGO_PKG_VERSION")
-    );
-    println!("  {}", orch.ox.status_line());
-    println!(
-        "  Local : {} (scout={}, builder={})",
-        orch.config.local_model,
-        orch.config.scout_think.as_ollama_str(),
-        orch.config.builder_think.as_ollama_str()
-    );
-    if let Some(cloud) = &orch.cloud {
-        println!("  Cloud : {} ({})", cloud.name(), cloud.model_id());
-    } else {
-        println!(
-            "  Cloud : (none detected — running 100% local on Ollama; type `/login` to add one)"
-        );
-    }
-    println!("  Type `/help` for commands or ask anything.\n");
+    print_repl_banner(orch);
 
-    let mut rl = DefaultEditor::new()?;
+    let mut dock = ReplDock::enter(orch.config.builder_think)?;
+    let mut idle_tick = tokio::time::interval(Duration::from_millis(250));
+
     loop {
-        let readline = rl.readline("devcode> ");
-        match readline {
-            Ok(line) => {
-                let input = line.trim();
-                if input.is_empty() {
+        let next_input = if let Some(queued) = dock.pop_next_queued() {
+            queued
+        } else {
+            tokio::select! {
+                _ = idle_tick.tick() => {
+                    dock.tick_animation();
                     continue;
                 }
-                let _ = rl.add_history_entry(input);
-
-                if input == "/quit" || input == "/exit" {
-                    break;
-                }
-                if input == "/help" {
-                    print_repl_help();
-                    continue;
-                }
-                if input == "/status" || input == "/ox" {
-                    println!("{}", orch.ox.status_line());
-                    if let Some(wt) = &orch.worktree {
-                        println!(
-                            "Worktree branch: {} ({} commits ahead · {})",
-                            wt.branch_name,
-                            wt.commit_count_ahead(),
-                            wt.worktree_path.display()
-                        );
-                    }
-                    if let Some(cloud) = &orch.cloud {
-                        println!("Active Cloud Lead: {} ({})", cloud.name(), cloud.model_id());
-                    }
-                    println!(
-                        "Session transcript: {}",
-                        orch.session_recorder.path().display()
-                    );
-                    continue;
-                }
-                if input == "/auth" {
-                    let rows = inspect_all_providers(false).await;
-                    print_auth_status_table(&rows);
-                    continue;
-                }
-                if input == "/login" || input.starts_with("/login ") {
-                    let arg = input.strip_prefix("/login").unwrap_or("").trim();
-                    let args = LoginArgs {
-                        provider: (!arg.is_empty()).then(|| arg.to_string()),
-                        api_key: None,
-                        no_browser: false,
-                        device_code: false,
-                        keychain: false,
-                        domain: None,
-                    };
-                    match execute_login(&args).await {
-                        Ok(()) => {
-                            orch.cloud = resolve_cloud_provider(&orch.config);
-                            if let Some(c) = &orch.cloud {
-                                println!(
-                                    "Active Cloud Lead is now `{}` ({}).",
-                                    c.name(),
-                                    c.model_id()
-                                );
-                            }
-                        }
-                        Err(e) => eprintln!("Login error: {e:#}"),
-                    }
-                    continue;
-                }
-                if let Some(rest) = input.strip_prefix("/logout ") {
-                    if let Err(e) = execute_logout(rest.trim()) {
-                        eprintln!("Logout error: {e:#}");
-                    } else {
-                        orch.cloud = resolve_cloud_provider(&orch.config);
-                    }
-                    continue;
-                }
-                if let Some(rest) = input.strip_prefix("/provider ") {
-                    match parse_provider_or_bail(rest.trim()) {
-                        Ok(pid) => {
-                            if let Some(p) =
-                                instantiate_provider(pid, orch.config.cloud_model.clone())
-                            {
-                                println!(
-                                    "Switched Cloud Lead to `{}` ({}).",
-                                    p.name(),
-                                    p.model_id()
-                                );
-                                orch.cloud = Some(p);
-                            } else {
-                                println!("Provider `{}` is not currently available.", pid.as_str());
-                            }
-                        }
-                        Err(e) => eprintln!("{e}"),
-                    }
-                    continue;
-                }
-                if input == "/compact" {
-                    orch.compact_history();
-                    println!("Compacted conversation history (system prompt prefix preserved).");
-                    continue;
-                }
-                if let Some(rest) = input.strip_prefix("/think ") {
-                    if let Some(lvl) = ThinkLevel::from_label(rest) {
-                        orch.config.builder_think = lvl;
-                        println!("Builder thinking level set to `{}`.", lvl.as_ollama_str());
-                    } else {
-                        println!(
-                            "Unknown think level. Valid: none | minimal | low | medium | high | xhigh | max"
-                        );
-                    }
-                    continue;
-                }
-                if let Some(rest) = input.strip_prefix("/scout ") {
-                    match orch.run_scout(rest.trim()).await {
-                        Ok(ans) => println!("\n{ans}\n"),
-                        Err(e) => eprintln!("Scout error: {e:#}"),
-                    }
-                    continue;
-                }
-
-                match orch.run_turn(input).await {
-                    Ok(report) => {
-                        for w in &report.whispers {
-                            println!("[SageOx whisper] {w}");
-                        }
-                        let commit_note = report
-                            .auto_commit_sha
-                            .as_deref()
-                            .map(|sha| format!(" · commit={sha}"))
-                            .unwrap_or_default();
-                        println!(
-                            "\n{}\n\n[route={:?} · model={}{}{}]",
-                            report.answer,
-                            report.route,
-                            report.model_used,
-                            if report.escalated_to_cloud {
-                                " · escalated"
-                            } else {
-                                ""
-                            },
-                            commit_note
-                        );
-                    }
-                    Err(err) => {
-                        eprintln!("Error: {err:#}");
+                maybe_ev = dock.next_event() => {
+                    let Some(ev) = maybe_ev else { break; };
+                    match dock.handle_term_event(ev, false) {
+                        ComposerAction::Submit(line) => line,
+                        ComposerAction::Exit => break,
+                        _ => continue,
                     }
                 }
             }
-            Err(ReadlineError::Interrupted) => {
-                println!("^C (type /quit to exit)");
+        };
+
+        let input = next_input.trim();
+        if input.is_empty() {
+            continue;
+        }
+
+        if input == "/quit" || input == "/exit" {
+            break;
+        }
+        if input == "/help" {
+            dock.print_block(&format!("{}\n", repl_help_text()));
+            continue;
+        }
+        if input == "/status" || input == "/stats" || input == "/ox" {
+            let est_ctx = orch.estimated_context_tokens();
+            let max_ctx = u64::try_from(orch.config.local_num_ctx).unwrap_or(98_304);
+            let ctx_pct = ((est_ctx * 100) / max_ctx.max(1)).min(100);
+            let mut info = format!("  {}\n", orch.ox.status_line());
+            if let Some(wt) = &orch.worktree {
+                let _ = writeln!(
+                    info,
+                    "  Worktree branch  : {} ({} commits ahead · {})",
+                    wt.branch_name,
+                    wt.commit_count_ahead(),
+                    wt.worktree_path.display()
+                );
             }
-            Err(ReadlineError::Eof) => break,
-            Err(err) => {
-                eprintln!("Readline error: {err}");
+            let _ = writeln!(
+                info,
+                "  Context budget   : ~{:.1}k / {:.1}k tok ({ctx_pct}%) · {} messages · {} files read",
+                est_ctx as f64 / 1_000.0,
+                max_ctx as f64 / 1_000.0,
+                orch.history.len(),
+                orch.tools.read_tracker.read_count()
+            );
+            let _ = writeln!(
+                info,
+                "  Local model      : {} (scout={} · build={} · steps={}/{})",
+                orch.config.local_model,
+                orch.config.scout_think.as_ollama_str(),
+                orch.config.builder_think.as_ollama_str(),
+                orch.config.scout_max_steps,
+                orch.config.builder_max_steps
+            );
+            if let Some(cloud) = &orch.cloud {
+                let _ = writeln!(
+                    info,
+                    "  Active Cloud Lead: {} ({})",
+                    cloud.name(),
+                    cloud.model_id()
+                );
+            }
+            let _ = writeln!(
+                info,
+                "  Session transcript: {}",
+                orch.session_recorder.path().display()
+            );
+            dock.print_block(&info);
+            continue;
+        }
+        if input == "/auth" {
+            let rows = inspect_all_providers(false).await;
+            dock.print_block(&format_auth_status_table(&rows));
+            continue;
+        }
+        if input == "/login" || input.starts_with("/login ") {
+            let arg = input
+                .strip_prefix("/login")
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let args = LoginArgs {
+                provider: (!arg.is_empty()).then_some(arg),
+                api_key: None,
+                no_browser: false,
+                device_code: false,
+                keychain: false,
+                domain: None,
+            };
+            let login_res = dock.run_suspended(|| execute_login(&args)).await;
+            match login_res {
+                Ok(()) => {
+                    orch.cloud = resolve_cloud_provider(&orch.config);
+                    if let Some(c) = &orch.cloud {
+                        dock.print_block(&format!(
+                            "  Active Cloud Lead is now `{}` ({}).\n",
+                            c.name(),
+                            c.model_id()
+                        ));
+                    }
+                }
+                Err(e) => dock.print_error(&format!("Login error: {e:#}")),
+            }
+            continue;
+        }
+        if let Some(rest) = input.strip_prefix("/logout ") {
+            match execute_logout(rest.trim()) {
+                Ok(()) => {
+                    orch.cloud = resolve_cloud_provider(&orch.config);
+                }
+                Err(e) => dock.print_error(&format!("Logout error: {e:#}")),
+            }
+            continue;
+        }
+        if let Some(rest) = input.strip_prefix("/provider ") {
+            match parse_provider_or_bail(rest.trim()) {
+                Ok(pid) => {
+                    if let Some(p) = instantiate_provider(pid, orch.config.cloud_model.clone()) {
+                        let msg = format!(
+                            "  Switched Cloud Lead to `{}` ({}).\n",
+                            p.name(),
+                            p.model_id()
+                        );
+                        orch.cloud = Some(p);
+                        dock.print_block(&msg);
+                    } else {
+                        dock.print_error(&format!(
+                            "Provider `{}` is not currently available.",
+                            pid.as_str()
+                        ));
+                    }
+                }
+                Err(e) => dock.print_error(&format!("{e}")),
+            }
+            continue;
+        }
+        if input == "/compact" {
+            orch.compact_history();
+            dock.print_block(
+                "  Compacted conversation history (system prompt prefix preserved).\n",
+            );
+            continue;
+        }
+        if input == "/clear" {
+            orch.clear_history();
+            dock.print_block("  Cleared conversation history (system prompt preserved).\n");
+            continue;
+        }
+        if input == "/map" || input.starts_with("/map ") {
+            let sub = input.strip_prefix("/map").unwrap_or("").trim();
+            if sub == "refresh" {
+                orch.refresh_repo_map();
+            }
+            let mut report = orch.repo_cache.status_report();
+            if let Some(notes) = orch.repo_cache.render_valid_notes(600) {
+                let _ = writeln!(report, "\n  Cached Exploration Notes:\n{notes}");
+            }
+            dock.print_block(&report);
+            continue;
+        }
+        if let Some(rest) = input.strip_prefix("/think ") {
+            if let Some(lvl) = ThinkLevel::from_label(rest) {
+                orch.config.builder_think = lvl;
+                dock.set_think_level(lvl);
+                dock.print_block(&format!(
+                    "  Builder thinking level set to `{}`.\n",
+                    lvl.as_ollama_str()
+                ));
+            } else {
+                dock.print_error(
+                    "Unknown think level. Valid: none | minimal | low | medium | high | xhigh | max",
+                );
+            }
+            continue;
+        }
+
+        if let Some(rest) = input.strip_prefix("/scout ") {
+            let query = rest.trim().to_string();
+            dock.begin_turn(input);
+            let started = Instant::now();
+            let sink = dock.sink();
+            let model_name = orch.local.model_id().to_string();
+            let scout_think = orch.config.scout_think;
+            let mut should_exit = false;
+
+            let mut scout_ans_for_cache: Option<String> = None;
+            {
+                let scout_fut = orch.run_scout_with_sink(&query, &sink);
+                tokio::pin!(scout_fut);
+                let mut anim_tick = tokio::time::interval(Duration::from_millis(80));
+
+                loop {
+                    tokio::select! {
+                        res = &mut scout_fut => {
+                            match res {
+                                Ok(ans) => {
+                                    let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+                                    dock.finish_scout(&ans, ms, &model_name, scout_think);
+                                    scout_ans_for_cache = Some(ans);
+                                }
+                                Err(e) => dock.print_error(&format!("Scout error: {e:#}")),
+                            }
+                            break;
+                        }
+                        _ = anim_tick.tick() => {
+                            dock.tick_animation();
+                        }
+                        maybe_ev = dock.next_event() => {
+                            let Some(ev) = maybe_ev else {
+                                should_exit = true;
+                                break;
+                            };
+                            match dock.handle_term_event(ev, true) {
+                                ComposerAction::Submit(queued_line) => {
+                                    if queued_line == "/quit" || queued_line == "/exit" {
+                                        should_exit = true;
+                                        break;
+                                    }
+                                    dock.enqueue_prompt(queued_line);
+                                }
+                                ComposerAction::PopQueuedToEditor => {
+                                    dock.pop_queued_to_editor();
+                                }
+                                ComposerAction::InterruptTurn => {
+                                    dock.mark_interrupted();
+                                    break;
+                                }
+                                ComposerAction::Exit => {
+                                    should_exit = true;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(ans) = scout_ans_for_cache {
+                orch.repo_cache.record_exploration_note(&query, &ans);
+            }
+            if should_exit {
                 break;
             }
+            continue;
+        }
+
+        dock.begin_turn(input);
+        let checkpoint = orch.history_checkpoint();
+        let sink = dock.sink();
+        let mut interrupted = false;
+        let mut should_exit = false;
+
+        {
+            let turn_fut = orch.run_turn_with_sink(input, &sink);
+            tokio::pin!(turn_fut);
+            let mut anim_tick = tokio::time::interval(Duration::from_millis(80));
+
+            loop {
+                tokio::select! {
+                    res = &mut turn_fut => {
+                        match res {
+                            Ok(report) => dock.finish_turn(&report),
+                            Err(err) => dock.print_error(&format!("{err:#}")),
+                        }
+                        break;
+                    }
+                    _ = anim_tick.tick() => {
+                        dock.tick_animation();
+                    }
+                    maybe_ev = dock.next_event() => {
+                        let Some(ev) = maybe_ev else {
+                            interrupted = true;
+                            should_exit = true;
+                            break;
+                        };
+                        match dock.handle_term_event(ev, true) {
+                            ComposerAction::Submit(queued_line) => {
+                                if queued_line == "/quit" || queued_line == "/exit" {
+                                    interrupted = true;
+                                    should_exit = true;
+                                    break;
+                                }
+                                dock.enqueue_prompt(queued_line);
+                            }
+                            ComposerAction::PopQueuedToEditor => {
+                                dock.pop_queued_to_editor();
+                            }
+                            ComposerAction::InterruptTurn => {
+                                interrupted = true;
+                                break;
+                            }
+                            ComposerAction::Exit => {
+                                interrupted = true;
+                                should_exit = true;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        if interrupted {
+            orch.rollback_interrupted_turn(checkpoint);
+            if !should_exit {
+                dock.mark_interrupted();
+            }
+        }
+        if should_exit {
+            break;
         }
     }
+
     Ok(())
 }
 
-fn print_repl_help() {
-    println!(
-        "Slash commands:\n\
+fn repl_help_text() -> &'static str {
+    "Slash commands:\n\
   /plan <topic>       Create an `ox plan` (when `.sageox/` active) or `.devcode/plans/<slug>.md` (standalone)\n\
   /scout <query>      Run a fast read-only local Scout (`inkling-2-mini-64k` @ `think: low`)\n\
   /think <level>      Adjust Builder thinking (`none|minimal|low|medium|high|xhigh|max`)\n\
@@ -547,9 +739,14 @@ fn print_repl_help() {
   /logout <provider>  Remove stored credentials for a provider\n\
   /provider <id>      Hot-swap active Cloud Lead (`openai-codex`, `copilot`, `claude-cli`, etc.)\n\
   /ox | /status       Show current `OxMode`, SageOx agent ID, and session path\n\
+  /map [refresh]      Inspect or refresh the persistent file/symbol & exploration cache\n\
   /compact            Compact older turns while keeping Ollama KV-cache prefix intact\n\
-  /quit               Exit devcode"
-    );
+  /clear              Clear conversation history (system prompt preserved)\n\
+  /quit               Exit devcode\n\n\
+Live Controls:\n\
+  Enter (while busy)  Queue follow-up prompt (auto-runs when current turn completes)\n\
+  Up / Alt+Up         Edit or pop queued follow-up prompt\n\
+  Esc / Ctrl+C        Interrupt active turn immediately"
 }
 
 async fn run_doctor(cwd: &std::path::Path) -> Result<()> {

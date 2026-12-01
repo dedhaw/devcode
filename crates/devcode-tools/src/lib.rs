@@ -37,16 +37,17 @@ impl ToolExecutor {
         }
     }
 
-    /// Minimal (<500 tokens) read-only schema set for Scout (`inkling-2-mini-64k` @ `think: low`).
+    /// Minimal (<600 tokens) read-only schema set for Scout (`inkling-2-mini-64k` @ `think: low`).
     #[must_use]
     pub fn scout_definitions() -> Vec<ToolDefinition> {
-        vec![def_search_code(), def_read_file()]
+        vec![def_list_files(), def_search_code(), def_read_file()]
     }
 
     /// Lean 6-tool schema set (<1.4k tokens) for Builder (`inkling-2-mini-64k` @ `think: high`).
     #[must_use]
     pub fn builder_definitions() -> Vec<ToolDefinition> {
         vec![
+            def_list_files(),
             def_search_code(),
             def_read_file(),
             def_edit_file(),
@@ -58,6 +59,7 @@ impl ToolExecutor {
 
     pub async fn execute(&self, call: &ToolCall) -> ToolOutcome {
         let res = match call.name.as_str() {
+            "list_files" => self.exec_list_files(&call.arguments).map(|s| (s, false)),
             "read_file" => self.exec_read_file(&call.arguments).map(|s| (s, false)),
             "write_file" => self.exec_write_file(&call.arguments).map(|s| (s, false)),
             "edit_file" => self.exec_edit_file(&call.arguments).map(|s| (s, false)),
@@ -107,44 +109,151 @@ impl ToolExecutor {
         Ok(normalized)
     }
 
+    fn exec_list_files(&self, args: &Value) -> Result<String> {
+        let raw_path = args.get("path").and_then(Value::as_str).unwrap_or(".");
+        let path_str = if raw_path.trim().is_empty() {
+            "."
+        } else {
+            raw_path.trim()
+        };
+        let target = self.resolve_scoped_path(path_str)?;
+        if target.is_file() {
+            return self.exec_read_file(&json!({ "path": path_str }));
+        }
+        if !target.exists() {
+            anyhow::bail!("directory `{path_str}` does not exist");
+        }
+
+        let max_depth = args
+            .get("max_depth")
+            .and_then(Value::as_u64)
+            .and_then(|d| usize::try_from(d).ok())
+            .unwrap_or(3)
+            .clamp(1, 6);
+
+        let mut items = Vec::new();
+        let walker = WalkBuilder::new(&target)
+            .hidden(false)
+            .git_ignore(true)
+            .max_depth(Some(max_depth))
+            .filter_entry(|e| {
+                let name = e.file_name().to_string_lossy();
+                name != ".git" && name != "target" && name != ".refs" && name != "node_modules"
+            })
+            .build();
+
+        for entry in walker.flatten() {
+            if entry.path() == target {
+                continue;
+            }
+            let rel = entry
+                .path()
+                .strip_prefix(&self.repo_root)
+                .unwrap_or_else(|_| entry.path());
+            let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+            if is_dir {
+                items.push(format!("{}/", rel.display()));
+            } else {
+                items.push(rel.display().to_string());
+            }
+        }
+
+        items.sort();
+        let total = items.len();
+        let cap = 200usize;
+        let shown: Vec<String> = items.into_iter().take(cap).collect();
+        if shown.is_empty() {
+            return Ok(format!("Directory `{path_str}` is empty."));
+        }
+        let header = if total > cap {
+            format!(
+                "Directory `{path_str}` (showing {cap} of {total} entries, max_depth={max_depth}):"
+            )
+        } else {
+            format!("Directory `{path_str}` ({total} entries, max_depth={max_depth}):")
+        };
+        Ok(format!("{header}\n{}", shown.join("\n")))
+    }
+
     fn exec_read_file(&self, args: &Value) -> Result<String> {
+        const MAX_READ_LINES: usize = 220;
+        const MAX_READ_CHARS: usize = 9_500;
+
         let path_str = args
             .get("path")
             .and_then(Value::as_str)
             .context("missing `path`")?;
         let path = self.resolve_scoped_path(path_str)?;
+        if path.is_dir() {
+            return self.exec_list_files(&json!({ "path": path_str, "max_depth": 2 }));
+        }
+        let meta =
+            fs::metadata(&path).with_context(|| format!("failed stating `{}`", path.display()))?;
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         let raw = fs::read_to_string(&path)
             .with_context(|| format!("failed reading `{}`", path.display()))?;
 
         self.read_tracker.record_read(&path);
 
         let lines: Vec<&str> = raw.lines().collect();
+        if lines.is_empty() {
+            return Ok("(empty file)".to_string());
+        }
         let start = args
             .get("start_line")
             .and_then(Value::as_u64)
             .map(|n| usize::try_from(n).unwrap_or(1).max(1))
             .unwrap_or(1);
-        let end = args
-            .get("end_line")
-            .and_then(Value::as_u64)
-            .map(|n| usize::try_from(n).unwrap_or(lines.len()))
-            .unwrap_or_else(|| (start + 249).min(lines.len()))
-            .min(lines.len());
-
-        if lines.is_empty() {
-            return Ok("(empty file)".to_string());
-        }
         if start > lines.len() {
             return Ok(format!("File has only {} lines.", lines.len()));
         }
 
+        let requested_end = args
+            .get("end_line")
+            .and_then(Value::as_u64)
+            .map(|n| usize::try_from(n).unwrap_or(lines.len()))
+            .unwrap_or_else(|| (start + MAX_READ_LINES - 1).min(lines.len()))
+            .clamp(start, lines.len());
+        let line_capped_end = requested_end.min(start + MAX_READ_LINES - 1);
+
+        if self
+            .read_tracker
+            .check_and_record_turn_slice(&path, start, line_capped_end, mtime_ms)
+        {
+            return Ok(format!(
+                "File: {} (lines {start}-{line_capped_end} of {}) — already in context above and unchanged.",
+                path_str,
+                lines.len()
+            ));
+        }
+
+        let mut body = String::new();
+        let mut actual_end = start - 1;
+        let mut hit_char_cap = false;
+        for (idx, line) in lines[(start - 1)..line_capped_end].iter().enumerate() {
+            let formatted = format!("{:>4} | {}\n", start + idx, line);
+            if body.len() + formatted.len() > MAX_READ_CHARS && actual_end >= start {
+                hit_char_cap = true;
+                break;
+            }
+            body.push_str(&formatted);
+            actual_end = start + idx;
+        }
+
         let mut out = format!(
-            "File: {} (lines {start}-{end} of {})\n",
+            "File: {} (lines {start}-{actual_end} of {})\n{body}",
             path_str,
             lines.len()
         );
-        for (idx, line) in lines[(start - 1)..end].iter().enumerate() {
-            out.push_str(&format!("{:>4} | {}\n", start + idx, line));
+        if actual_end < lines.len() && (actual_end < requested_end || hit_char_cap) {
+            out.push_str(&format!(
+                "[capped to preserve context budget — pass start_line={} if more lines are needed]\n",
+                actual_end + 1
+            ));
         }
         Ok(out)
     }
@@ -226,19 +335,66 @@ impl ToolExecutor {
             _ => CodeQueryKind::Search,
         };
 
-        // 1. Try SageOx CodeDB first when `OxMode::Active`.
+        // 1. For exact text/definition queries, collect live working-tree matches first (<5ms)
+        //    so uncommitted edits and exact multi-word signatures always have exact line numbers.
+        let live_hits =
+            if !query.is_empty() && matches!(kind, CodeQueryKind::Search | CodeQueryKind::Defs) {
+                ripgrep_collect_hits(&self.repo_root, query, 25).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
+        // 2. Try SageOx CodeDB when `OxMode::Active` and fuse with live working-tree hits.
         if self.ox.is_active() {
             match self.ox.code_query(kind, query).await {
                 OxCodeOutcome::Hits(hits) => {
-                    return Ok(format!("[source: SageOx CodeDB ({mode_str})]\n{hits}"));
+                    if !live_hits.is_empty() {
+                        let seen: std::collections::HashSet<&str> =
+                            live_hits.iter().map(String::as_str).collect();
+                        let extra: Vec<&str> = hits
+                            .lines()
+                            .filter(|l| !l.trim().is_empty() && !seen.contains(*l))
+                            .take(20)
+                            .collect();
+                        let mut combined = format!(
+                            "[source: working-tree exact ({} matches)]\n{}",
+                            live_hits.len(),
+                            live_hits.join("\n")
+                        );
+                        if !extra.is_empty() {
+                            combined.push_str(&format!(
+                                "\n[source: SageOx CodeDB ({mode_str})]\n{}",
+                                extra.join("\n")
+                            ));
+                        }
+                        return Ok(combined);
+                    }
+
+                    let mut combined = format!("[source: SageOx CodeDB ({mode_str})]\n{hits}");
+                    if !query.is_empty() && kind != CodeQueryKind::Insights {
+                        if let Some(untracked) =
+                            search_untracked_files(&self.repo_root, query).await
+                        {
+                            combined.push_str("\n[untracked working-tree matches]\n");
+                            combined.push_str(&untracked);
+                        }
+                    }
+                    return Ok(combined);
                 }
                 OxCodeOutcome::FallbackNeeded { .. } => {}
             }
         }
 
-        // 2. Clean in-process ripgrep-style fallback via `ignore` + `regex`.
+        // 3. Clean in-process ripgrep-style fallback via `ignore` + `regex`.
         if query.is_empty() {
             return Ok("No query provided.".to_string());
+        }
+        if !live_hits.is_empty() {
+            return Ok(format!(
+                "[source: local-search ({} matches)]\n{}",
+                live_hits.len(),
+                live_hits.join("\n")
+            ));
         }
         ripgrep_fallback(&self.repo_root, query)
     }
@@ -271,6 +427,7 @@ impl ToolExecutor {
 
         let child_fut = command
             .current_dir(&self.repo_root)
+            .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -287,12 +444,12 @@ impl ToolExecutor {
         let mut combined = format!("exit_code: {code}\n");
         if !stdout.trim().is_empty() {
             combined.push_str("stdout:\n");
-            combined.push_str(&truncate_middle(&stdout, 6_000));
+            combined.push_str(&truncate_middle(&stdout, 12_000));
             combined.push('\n');
         }
         if !stderr.trim().is_empty() {
             combined.push_str("stderr:\n");
-            combined.push_str(&truncate_middle(&stderr, 6_000));
+            combined.push_str(&truncate_middle(&stderr, 8_000));
             combined.push('\n');
         }
 
@@ -422,6 +579,20 @@ impl ToolExecutor {
         Ok(format!(
             "{commit_note}Created PR ({branch} -> {base}): {pr_url}"
         ))
+    }
+}
+
+fn def_list_files() -> ToolDefinition {
+    ToolDefinition {
+        name: "list_files".to_string(),
+        description: "List files and directories inside the repository (respects .gitignore). Prefer this over `ls` or `find` in bash.".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "description": "Repo-relative directory path (default: \".\")." },
+                "max_depth": { "type": "integer", "description": "Maximum directory traversal depth 1-6 (default: 3)." }
+            }
+        }),
     }
 }
 
@@ -591,7 +762,7 @@ pub fn slugify_branch_name(raw: &str) -> String {
     }
 }
 
-fn ripgrep_fallback(repo_root: &Path, query: &str) -> Result<String> {
+fn ripgrep_collect_hits(repo_root: &Path, query: &str, max_hits: usize) -> Result<Vec<String>> {
     let re = RegexBuilder::new(query)
         .case_insensitive(true)
         .build()
@@ -607,12 +778,16 @@ fn ripgrep_fallback(repo_root: &Path, query: &str) -> Result<String> {
         .git_ignore(true)
         .filter_entry(|e| {
             let name = e.file_name().to_string_lossy();
-            name != ".git" && name != "target" && name != ".refs" && name != "node_modules"
+            name != ".git"
+                && name != "target"
+                && name != ".refs"
+                && name != "node_modules"
+                && name != ".claw"
         })
         .build();
 
     for entry in walker.flatten() {
-        if hits.len() >= 60 {
+        if hits.len() >= max_hits {
             break;
         }
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
@@ -629,13 +804,18 @@ fn ripgrep_fallback(repo_root: &Path, query: &str) -> Result<String> {
             if re.is_match(line) {
                 let snippet: String = line.chars().take(160).collect();
                 hits.push(format!("{}:{}: {}", rel.display(), idx + 1, snippet));
-                if hits.len() >= 60 {
+                if hits.len() >= max_hits {
                     break;
                 }
             }
         }
     }
 
+    Ok(hits)
+}
+
+fn ripgrep_fallback(repo_root: &Path, query: &str) -> Result<String> {
+    let hits = ripgrep_collect_hits(repo_root, query, 60)?;
     if hits.is_empty() {
         Ok(format!("[source: local-search] 0 matches for `{query}`."))
     } else {
@@ -645,6 +825,63 @@ fn ripgrep_fallback(repo_root: &Path, query: &str) -> Result<String> {
             hits.join("\n")
         ))
     }
+}
+
+async fn search_untracked_files(repo_root: &Path, query: &str) -> Option<String> {
+    let output = Command::new("git")
+        .args(["ls-files", "--others", "--exclude-standard"])
+        .current_dir(repo_root)
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+
+    let raw_paths = String::from_utf8_lossy(&output.stdout);
+    let untracked: Vec<&str> = raw_paths
+        .lines()
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && !p.starts_with(".claw/") && !p.starts_with(".refs/"))
+        .collect();
+    if untracked.is_empty() {
+        return None;
+    }
+
+    let re = RegexBuilder::new(query)
+        .case_insensitive(true)
+        .build()
+        .or_else(|_| {
+            RegexBuilder::new(&regex::escape(query))
+                .case_insensitive(true)
+                .build()
+        })
+        .ok()?;
+
+    let mut hits = Vec::new();
+    for rel in untracked {
+        if hits.len() >= 25 {
+            break;
+        }
+        let Ok(content) = fs::read_to_string(repo_root.join(rel)) else {
+            continue;
+        };
+        for (idx, line) in content.lines().enumerate() {
+            if re.is_match(line) {
+                let snippet: String = line.chars().take(160).collect();
+                hits.push(format!("{rel}:{}: {snippet}", idx + 1));
+                if hits.len() >= 25 {
+                    break;
+                }
+            }
+        }
+    }
+
+    (!hits.is_empty()).then(|| hits.join("\n"))
 }
 
 fn validate_safe_shell_command(cmd: &str) -> Result<()> {
@@ -719,10 +956,12 @@ fn normalize_lexically(path: &Path) -> PathBuf {
 }
 
 fn truncate_middle(s: &str, max_chars: usize) -> String {
-    if s.len() <= max_chars {
+    let total_chars = s.chars().count();
+    if total_chars <= max_chars {
         return s.to_string();
     }
     let half = max_chars / 2;
+    let omitted = total_chars.saturating_sub(half * 2);
     let head: String = s.chars().take(half).collect();
     let tail: String = s
         .chars()
@@ -732,7 +971,7 @@ fn truncate_middle(s: &str, max_chars: usize) -> String {
         .into_iter()
         .rev()
         .collect();
-    format!("{head}\n...[truncated]...\n{tail}")
+    format!("{head}\n...[truncated {omitted} chars]...\n{tail}")
 }
 
 #[cfg(test)]
@@ -774,6 +1013,60 @@ mod tests {
         let res2 = exec.execute(&bad_edit).await;
         assert!(!res2.is_error);
         assert_eq!(fs::read_to_string(&sample).unwrap(), "hello rust\n");
+
+        // `list_files` and `read_file` on a directory list entries cleanly
+        let list_res = exec
+            .execute(&ToolCall {
+                id: "3".to_string(),
+                name: "list_files".to_string(),
+                arguments: json!({ "path": "." }),
+            })
+            .await;
+        assert!(!list_res.is_error);
+        assert!(list_res.output.contains("hello.txt"));
+
+        let dir_read = exec
+            .execute(&ToolCall {
+                id: "4".to_string(),
+                name: "read_file".to_string(),
+                arguments: json!({ "path": "." }),
+            })
+            .await;
+        assert!(!dir_read.is_error);
+        assert!(dir_read.output.contains("hello.txt"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn clamps_large_reads_and_deduplicates_unchanged_rereads() {
+        let tmp =
+            std::env::temp_dir().join(format!("devcode-tools-cap-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+        let big = tmp.join("big.rs");
+        let content: String = (1..=400)
+            .map(|i| format!("let line_{i} = {i};\n"))
+            .collect();
+        fs::write(&big, content).unwrap();
+
+        let ox = OxRuntime::detect(&tmp, false).await;
+        let exec = ToolExecutor::new(tmp.clone(), ox, false);
+
+        let call = ToolCall {
+            id: "1".to_string(),
+            name: "read_file".to_string(),
+            arguments: json!({ "path": "big.rs", "start_line": 1, "end_line": 400 }),
+        };
+        let first = exec.execute(&call).await;
+        assert!(!first.is_error);
+        assert!(first.output.contains("lines 1-220 of 400"));
+        assert!(first.output.contains("capped to preserve context budget"));
+
+        let second = exec.execute(&call).await;
+        assert!(!second.is_error);
+        assert!(second
+            .output
+            .contains("already in context above and unchanged"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

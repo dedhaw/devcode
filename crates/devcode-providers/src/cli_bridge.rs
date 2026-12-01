@@ -118,6 +118,7 @@ impl ModelProvider for CliBridgeProvider {
         }
 
         let output = cmd
+            .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

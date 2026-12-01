@@ -40,8 +40,16 @@ pub fn parse_ox_prime_xml(raw: &str) -> OxPrimeData {
     }
     let clean_memory = strip_html_comments(&memory);
     if !clean_memory.trim().is_empty() {
-        let snippet: String = clean_memory.trim().chars().take(650).collect();
+        let snippet: String = clean_memory.trim().chars().take(1_600).collect();
         worker_lines.push(format!("Team Memory:\n{snippet}"));
+    }
+
+    if let Some(team_instr) = extract_tag_body(raw, "team-instructions") {
+        let clean_instr = strip_html_comments(&team_instr);
+        if !clean_instr.trim().is_empty() {
+            let capped: String = clean_instr.trim().chars().take(900).collect();
+            worker_lines.push(format!("Team Instructions:\n{capped}"));
+        }
     }
 
     let mut architect_parts = Vec::new();
@@ -92,6 +100,64 @@ fn strip_html_comments(input: &str) -> String {
             .to_string()
     } else {
         input.to_string()
+    }
+}
+
+/// Condenses `ox code insights --json` into a compact (<350 token) summary of active hotspot files
+/// and recent commits so local LLM workers immediately see recent repo activity.
+#[must_use]
+pub fn format_code_insights_digest(raw: &str) -> Option<String> {
+    let start = raw.find('{')?;
+    let val: serde_json::Value = serde_json::from_str(&raw[start..]).ok()?;
+    let mut lines = Vec::new();
+
+    if let Some(hotspots) = val.get("hotspots").and_then(serde_json::Value::as_array) {
+        let items: Vec<String> = hotspots
+            .iter()
+            .filter_map(|h| {
+                let path = h.get("path")?.as_str()?;
+                let changes = h
+                    .get("changes")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                Some(format!("{path} ({changes}x)"))
+            })
+            .take(6)
+            .collect();
+        if !items.is_empty() {
+            lines.push(format!("Hotspots: {}", items.join(", ")));
+        }
+    }
+
+    for key in ["recent_commits", "commits"] {
+        if let Some(commits) = val.get(key).and_then(serde_json::Value::as_array) {
+            let mut commit_lines = Vec::new();
+            for c in commits.iter().take(4) {
+                if let Some(msg) = c.get("message").and_then(serde_json::Value::as_str) {
+                    let hash = c
+                        .get("hash")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let first_line = msg.lines().next().unwrap_or(msg).trim();
+                    if hash.is_empty() {
+                        commit_lines.push(format!("  - {first_line}"));
+                    } else {
+                        commit_lines.push(format!("  - {hash}: {first_line}"));
+                    }
+                }
+            }
+            if !commit_lines.is_empty() {
+                lines.push("Recent Commits:".to_string());
+                lines.extend(commit_lines);
+                break;
+            }
+        }
+    }
+
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join("\n"))
     }
 }
 

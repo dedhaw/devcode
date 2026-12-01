@@ -9,7 +9,8 @@ pub mod ollama;
 use anyhow::Result;
 use async_trait::async_trait;
 use devcode_core::{
-    config::DevcodeConfig, CompletionResponse, Message, ThinkLevel, ToolDefinition,
+    config::DevcodeConfig, CompletionResponse, EventSink, Message, ThinkLevel, ToolDefinition,
+    TurnEvent,
 };
 
 use crate::{
@@ -36,6 +37,23 @@ pub trait ModelProvider: Send + Sync {
     fn model_id(&self) -> &str;
     fn is_cloud(&self) -> bool;
     async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse>;
+
+    async fn complete_streaming(
+        &self,
+        req: CompletionRequest,
+        sink: &dyn EventSink,
+    ) -> Result<CompletionResponse> {
+        let resp = self.complete(req).await?;
+        if let Some(thinking) = &resp.thinking {
+            if !thinking.is_empty() {
+                sink.on_event(TurnEvent::ThinkingDelta(thinking.clone()));
+            }
+        }
+        if !resp.content.is_empty() && resp.tool_calls.is_empty() {
+            sink.on_event(TurnEvent::ContentDelta(resp.content.clone()));
+        }
+        Ok(resp)
+    }
 }
 
 /// Instantiates a specific `ProviderId` when explicitly requested via `--cloud` or `/provider`.

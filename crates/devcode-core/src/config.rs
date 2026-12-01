@@ -24,6 +24,10 @@ pub struct DevcodeConfig {
     pub cloud_model: Option<String>,
     #[serde(default = "default_max_local_retries")]
     pub max_local_retries: usize,
+    #[serde(default = "default_scout_max_steps")]
+    pub scout_max_steps: usize,
+    #[serde(default = "default_builder_max_steps")]
+    pub builder_max_steps: usize,
     #[serde(default = "default_local_step_timeout_secs")]
     pub local_step_timeout_secs: u64,
     #[serde(default = "default_local_max_thinking_chars")]
@@ -66,6 +70,14 @@ fn default_max_local_retries() -> usize {
     2
 }
 
+fn default_scout_max_steps() -> usize {
+    8
+}
+
+fn default_builder_max_steps() -> usize {
+    28
+}
+
 fn default_local_step_timeout_secs() -> u64 {
     120
 }
@@ -97,6 +109,8 @@ impl Default for DevcodeConfig {
             cloud_backend: default_cloud_backend(),
             cloud_model: None,
             max_local_retries: default_max_local_retries(),
+            scout_max_steps: default_scout_max_steps(),
+            builder_max_steps: default_builder_max_steps(),
             local_step_timeout_secs: default_local_step_timeout_secs(),
             local_max_thinking_chars: default_local_max_thinking_chars(),
             sandbox_bash: default_sandbox_bash(),

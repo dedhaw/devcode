@@ -1,7 +1,10 @@
 pub mod config;
+pub mod events;
 pub mod prompt;
 pub mod session;
 pub mod worktree;
+
+pub use events::{EventSink, NoopEventSink, TurnEvent};
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -164,10 +167,14 @@ pub struct CompletionResponse {
     pub provider: String,
 }
 
-/// Enforces Claude-Code / Claw-Code style read-before-edit discipline across tools.
+type ReadSliceKey = (PathBuf, usize, usize, u64);
+
+/// Enforces Claude-Code / Claw-Code style read-before-edit discipline across tools
+/// and tracks per-turn read slices to avoid duplicating unchanged file reads into context.
 #[derive(Debug, Clone, Default)]
 pub struct ReadTracker {
     read_paths: Arc<RwLock<HashSet<PathBuf>>>,
+    turn_slices: Arc<RwLock<HashSet<ReadSliceKey>>>,
 }
 
 impl ReadTracker {
@@ -193,6 +200,36 @@ impl ReadTracker {
             .read()
             .map(|guard| guard.contains(&canonical))
             .unwrap_or(false)
+    }
+
+    /// Returns `true` if this exact `(path, start_line, end_line, mtime_ms)` slice was
+    /// already returned in the current turn; otherwise records it and returns `false`.
+    #[must_use]
+    pub fn check_and_record_turn_slice(
+        &self,
+        path: &Path,
+        start_line: usize,
+        end_line: usize,
+        mtime_ms: u64,
+    ) -> bool {
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let key = (canonical, start_line, end_line, mtime_ms);
+        if let Ok(mut guard) = self.turn_slices.write() {
+            !guard.insert(key)
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_turn_slices(&self) {
+        if let Ok(mut guard) = self.turn_slices.write() {
+            guard.clear();
+        }
+    }
+
+    #[must_use]
+    pub fn read_count(&self) -> usize {
+        self.read_paths.read().map(|g| g.len()).unwrap_or(0)
     }
 }
 
