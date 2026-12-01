@@ -124,15 +124,6 @@ impl LineComposer {
                     ComposerAction::ShowCtrlCHint
                 }
             }
-            KeyCode::Char('d') if ctrl => {
-                if self.buf.is_empty() {
-                    ComposerAction::Exit
-                } else if self.delete_forward() {
-                    ComposerAction::Redraw
-                } else {
-                    ComposerAction::None
-                }
-            }
             KeyCode::Char('j') if ctrl => {
                 self.insert_char('\n');
                 ComposerAction::Redraw
