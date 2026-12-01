@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::{CompletionRequest, ModelProvider};
 
-const DEFAULT_MAX_STEP_DURATION: Duration = Duration::from_secs(120);
+const DEFAULT_MAX_STEP_DURATION: Duration = Duration::from_secs(180);
 const DEFAULT_MAX_THINKING_CHARS: usize = 16_000;
 
 /// First-class native Ollama `/api/chat` provider built specifically around

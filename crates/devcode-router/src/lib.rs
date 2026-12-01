@@ -819,6 +819,14 @@ Respond ONLY with a valid JSON object matching this schema:\n\
             })
             .map(|m| m.content.clone());
 
+        let user_confirmed_approach =
+            is_user_confirmation_reply(user_input, prev_assistant_reply.as_deref());
+        if user_confirmed_approach {
+            enriched_input.push_str(
+                "\n\n[Execution directive: The user has confirmed the approach. Do NOT re-summarize findings or ask for confirmation again — proceed directly to implementing the changes with `edit_file`/`write_file` and verifying them.]",
+            );
+        }
+
         let user_msg = Message::user(enriched_input);
         let _ = self.session_recorder.append(&user_msg, None);
         self.ox.log_session_entry("user", user_input).await;
@@ -833,6 +841,8 @@ Respond ONLY with a valid JSON object matching this schema:\n\
         let mut unproductive_steps = 0usize;
         let mut duplicate_tool_calls = 0usize;
         let mut retried_verbatim_repeat = false;
+        let mut retried_timeout_guard = false;
+        let mut force_low_think = false;
         let mut seen_tool_signatures: HashSet<String> = HashSet::new();
         let mut stuck_reason: Option<&'static str> = None;
         let mut has_edited = false;
@@ -841,7 +851,7 @@ Respond ONLY with a valid JSON object matching this schema:\n\
         let mut last_step_think = self.config.builder_think;
         let max_steps = self.config.builder_max_steps.max(4);
         let max_ctx_tokens = u64::try_from(self.config.local_num_ctx).unwrap_or(98_304);
-        let soft_compact_threshold = 42_000u64.min((max_ctx_tokens * 60) / 100);
+        let soft_compact_threshold = 24_000u64.min((max_ctx_tokens * 60) / 100);
 
         for step in 0..max_steps {
             let mut est_tokens = estimate_history_tokens(&self.history);
@@ -859,13 +869,17 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                 }
             }
 
-            let step_think = select_builder_step_think(
-                self.config.builder_think,
-                step,
-                has_edited,
-                consecutive_verif_failures,
-                est_tokens,
-            );
+            let step_think = if force_low_think {
+                ThinkLevel::Low
+            } else {
+                select_builder_step_think(
+                    self.config.builder_think,
+                    step,
+                    has_edited,
+                    consecutive_verif_failures,
+                    est_tokens,
+                )
+            };
             last_step_think = step_think;
 
             sink.on_event(TurnEvent::ModelTurnStarted {
@@ -897,6 +911,27 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                 Err(err) => {
                     let msg = format!("{err:#}");
                     if msg.contains("thinking guard") || msg.contains("step guard timeout") {
+                        if !retried_timeout_guard {
+                            retried_timeout_guard = true;
+                            force_low_think = true;
+                            let before = estimate_history_tokens(&self.history);
+                            let (compacted, compacted_count) =
+                                compact_stale_tool_outputs(&self.history, 2);
+                            if compacted_count > 0 {
+                                let after = estimate_history_tokens(&compacted);
+                                self.history = compacted;
+                                sink.on_event(TurnEvent::ContextCompacted {
+                                    before_tokens: before,
+                                    after_tokens: after,
+                                    compacted_count,
+                                });
+                            }
+                            sink.on_event(TurnEvent::PhaseStarted {
+                                label: "Hit step timeout/thinking guard — compacting context and retrying at low think"
+                                    .to_string(),
+                            });
+                            continue;
+                        }
                         stuck_reason =
                             Some("local model hit the thinking/timeout guard while reasoning");
                         break;
@@ -930,26 +965,40 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                 };
 
                 // Detect small-model in-context repetition lock-in where the model copy-pastes
-                // its previous question/check-in verbatim instead of acting on the user's answer.
-                if !has_edited
-                    && prev_assistant_reply
-                        .as_deref()
-                        .is_some_and(|prev| is_near_verbatim_repeat(prev, &answer))
-                {
+                // its previous question/check-in verbatim, OR re-asks for confirmation after
+                // the user already confirmed the approach.
+                let repeated_prev_reply = prev_assistant_reply
+                    .as_deref()
+                    .is_some_and(|prev| is_near_verbatim_repeat(prev, &answer));
+                let reasked_confirmation =
+                    user_confirmed_approach && looks_like_confirmation_request(&answer);
+                if !has_edited && (repeated_prev_reply || reasked_confirmation) {
                     let _ = self.history.pop();
                     if !retried_verbatim_repeat {
                         retried_verbatim_repeat = true;
+                        let phase_label = if reasked_confirmation {
+                            "Builder asked to confirm again — nudging to start implementing"
+                        } else {
+                            "Detected repeated reply — nudging Builder to act on your answer"
+                        };
                         sink.on_event(TurnEvent::PhaseStarted {
-                            label:
-                                "Detected repeated reply — nudging Builder to act on your answer"
-                                    .to_string(),
+                            label: phase_label.to_string(),
                         });
-                        self.history.push(Message::user(
-                            "[System correction: Your reply repeated your previous message verbatim without taking action. The user ALREADY answered your questions above. Do NOT repeat those questions — immediately apply the requested code edits with `edit_file` now.]",
-                        ));
+                        let correction = if reasked_confirmation {
+                            "[System correction: The user ALREADY confirmed the approach. Do NOT re-summarize findings or ask for confirmation again — immediately call `edit_file`/`write_file` to implement the changes now.]"
+                        } else {
+                            "[System correction: Your reply repeated your previous message verbatim without taking action. The user ALREADY answered your questions above. Do NOT repeat those questions — immediately apply the requested code edits with `edit_file` now.]"
+                        };
+                        self.history.push(Message::user(correction));
                         continue;
                     }
-                    let msg = "Paused: the local model repeated its previous reply verbatim instead of acting on your answer. Try `/clear` to reset repetition context, or switch to a cloud backend with `/cloud`.".to_string();
+                    let msg = if reasked_confirmation {
+                        "Paused: the local model kept asking for confirmation instead of applying edits. Try `/compact` or `/clear`, or switch to a cloud backend with `/cloud`."
+                            .to_string()
+                    } else {
+                        "Paused: the local model repeated its previous reply verbatim instead of acting on your answer. Try `/clear` to reset repetition context, or switch to a cloud backend with `/cloud`."
+                            .to_string()
+                    };
                     let notice = Message::assistant(msg.clone(), Vec::new());
                     let _ = self.session_recorder.append(&notice, Some(&resp.model));
                     self.ox.log_session_entry("assistant", &msg).await;
@@ -1164,14 +1213,25 @@ Respond ONLY with a valid JSON object matching this schema:\n\
             }
         }
 
-        // Graceful tool-free check-in (if stuck) or final synthesis (if `max_steps` reached)
-        let mut synth_msgs = self.history.clone();
+        // Graceful tool-free status summary (if stuck) or final synthesis (if `max_steps` reached).
+        // Compact stale tool outputs first so synthesis never re-hits the same prompt-prefill timeout.
+        let (mut synth_msgs, synth_compacted) = compact_stale_tool_outputs(&self.history, 2);
+        if synth_compacted > 0 {
+            let before = estimate_history_tokens(&self.history);
+            let after = estimate_history_tokens(&synth_msgs);
+            self.history = synth_msgs.clone();
+            sink.on_event(TurnEvent::ContextCompacted {
+                before_tokens: before,
+                after_tokens: after,
+                compacted_count: synth_compacted,
+            });
+        }
         if let Some(reason) = stuck_reason {
             sink.on_event(TurnEvent::PhaseStarted {
-                label: format!("Agent looks stuck ({reason}) — pausing to ask for guidance"),
+                label: format!("Agent paused ({reason}) — summarizing progress"),
             });
             synth_msgs.push(Message::user(format!(
-                "Pause and check in with the user ({reason}). Do NOT call any more tools. Briefly state (1) what you found with file paths and (2) what blocked you from editing. Do NOT re-ask questions the user already answered."
+                "Execution paused automatically because: {reason}. Do NOT call any more tools. Do NOT ask the user to confirm an approach they already approved. In 3–5 concise bullets, state only (1) which files you inspected or modified so far and (2) the exact next edit you will make when resumed."
             )));
         } else {
             synth_msgs.push(Message::user(
@@ -1191,7 +1251,7 @@ Respond ONLY with a valid JSON object matching this schema:\n\
         });
         let step_start = Instant::now();
         let tracker = ContentTrackingSink::new(sink);
-        let final_resp = self
+        let (answer, model_name, streamed) = match self
             .local
             .complete_streaming(
                 CompletionRequest {
@@ -1202,27 +1262,55 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                 },
                 &tracker,
             )
-            .await?;
-        let step_ms = u64::try_from(step_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        total_usage.input_tokens += final_resp.usage.input_tokens;
-        total_usage.output_tokens += final_resp.usage.output_tokens;
-        sink.on_event(TurnEvent::ModelTurnFinished {
-            thinking_chars: final_resp.thinking.as_ref().map_or(0, String::len),
-            elapsed_ms: step_ms,
-            has_tool_calls: false,
-            usage: final_resp.usage,
-        });
+            .await
+        {
+            Ok(final_resp) => {
+                let step_ms = u64::try_from(step_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                total_usage.input_tokens += final_resp.usage.input_tokens;
+                total_usage.output_tokens += final_resp.usage.output_tokens;
+                sink.on_event(TurnEvent::ModelTurnFinished {
+                    thinking_chars: final_resp.thinking.as_ref().map_or(0, String::len),
+                    elapsed_ms: step_ms,
+                    has_tool_calls: false,
+                    usage: final_resp.usage,
+                });
 
-        let streamed = tracker.did_emit_content();
-        let answer = if final_resp.content.trim().is_empty() {
-            final_resp.thinking.unwrap_or_default()
-        } else {
-            final_resp.content
+                let streamed = tracker.did_emit_content();
+                let mut answer = if final_resp.content.trim().is_empty() {
+                    final_resp.thinking.unwrap_or_default()
+                } else {
+                    final_resp.content
+                };
+                // Guard against the synthesis call parroting a prior check-in / confirmation prompt.
+                let synth_repeated = prev_assistant_reply
+                    .as_deref()
+                    .is_some_and(|prev| is_near_verbatim_repeat(prev, &answer))
+                    || (user_confirmed_approach && looks_like_confirmation_request(&answer));
+                if !has_edited && synth_repeated {
+                    let reason_str = stuck_reason.unwrap_or("tool step limit reached");
+                    answer = format!(
+                        "Paused automatically ({reason_str}). Your confirmation is already recorded — run `/compact` to trim context or reply `continue` to resume editing without re-confirming."
+                    );
+                }
+                (answer, final_resp.model, streamed)
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                if msg.contains("thinking guard") || msg.contains("step guard timeout") {
+                    let reason_str = stuck_reason.unwrap_or("local model step guard timeout");
+                    let fallback = format!(
+                        "Paused: local Ollama timed out ({reason_str}). Context has been compacted — try `/compact`, lower `/think`, close competing local Ollama sessions, or switch to `/cloud` and reply `continue`."
+                    );
+                    (fallback, self.local.model_id().to_string(), false)
+                } else {
+                    return Err(err);
+                }
+            }
         };
         let final_assistant = Message::assistant(answer.clone(), Vec::new());
         let _ = self
             .session_recorder
-            .append(&final_assistant, Some(&final_resp.model));
+            .append(&final_assistant, Some(&model_name));
         self.ox.log_session_entry("assistant", &answer).await;
         self.history.push(final_assistant);
 
@@ -1237,11 +1325,7 @@ Respond ONLY with a valid JSON object matching this schema:\n\
         Ok(TurnReport {
             answer,
             route,
-            model_used: format!(
-                "{} (think={})",
-                final_resp.model,
-                last_step_think.as_ollama_str()
-            ),
+            model_used: format!("{model_name} (think={})", last_step_think.as_ollama_str()),
             escalated_to_cloud: escalated,
             whispers,
             elapsed_ms: u64::try_from(turn_start.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -1652,6 +1736,81 @@ fn is_near_verbatim_repeat(prev: &str, current: &str) -> bool {
     intersection * 3 >= union * 2
 }
 
+/// Returns `true` when an assistant reply (typically produced before any edits) is asking
+/// the user to confirm or approve a proposed approach rather than executing it.
+#[must_use]
+fn looks_like_confirmation_request(reply: &str) -> bool {
+    let lower = reply.to_ascii_lowercase();
+    let patterns = [
+        "once you confirm",
+        "confirm that's the intended",
+        "confirm the ux",
+        "confirm the ui",
+        "confirm this approach",
+        "confirm the approach",
+        "please confirm",
+        "before i proceed",
+        "before proceeding",
+        "before i implement",
+        "ready to implement once",
+        "would you like me to proceed",
+        "want me to proceed",
+        "tell me to proceed",
+        "does this look good",
+        "does that look good",
+        "let me know if this looks good",
+        "let me know if that looks good",
+        "checking in before continuing",
+        "**what blocked me**",
+    ];
+    patterns.iter().any(|p| lower.contains(p))
+}
+
+/// Returns `true` when `user_input` is an affirmative confirmation/proceed reply following
+/// an assistant message that proposed an approach or asked for confirmation.
+#[must_use]
+fn is_user_confirmation_reply(user_input: &str, prev_assistant: Option<&str>) -> bool {
+    let Some(prev) = prev_assistant else {
+        return false;
+    };
+    if !looks_like_confirmation_request(prev) {
+        return false;
+    }
+    let trimmed = user_input.trim();
+    if trimmed.is_empty() || trimmed.contains('?') {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rejections = [
+        "don't", "do not", "hold on", "wait,", "instead", "cancel", "stop",
+    ];
+    if rejections.iter().any(|r| lower.contains(r)) {
+        return false;
+    }
+    let confirmations = [
+        "yes",
+        "yeah",
+        "yep",
+        "looks good",
+        "looks great",
+        "sounds good",
+        "makes sense",
+        "go ahead",
+        "proceed",
+        "implement",
+        "confirmed",
+        "confirm",
+        "approved",
+        "approve",
+        "do it",
+        "ship it",
+        "lgtm",
+        "continue",
+        "keep going",
+    ];
+    confirmations.iter().any(|c| lower.contains(c))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1796,5 +1955,38 @@ mod tests {
         ));
         assert!(!is_near_verbatim_repeat(prev, "Done! I updated composer.rs and dock.rs so double-press Ctrl+C exits and Ctrl+D is removed."));
         assert!(!is_near_verbatim_repeat("ok", "ok"));
+    }
+
+    #[test]
+    fn detects_user_confirmation_and_repeated_confirmation_requests() {
+        let prev = "**What I found**\n- local sessions\n**What blocked me**\n- No edits made yet.\n\nI'm ready to implement once you confirm the UX approach.";
+        assert!(looks_like_confirmation_request(prev));
+        assert!(is_user_confirmation_reply(
+            "Yes it looks great! implement",
+            Some(prev)
+        ));
+        assert!(is_user_confirmation_reply(
+            "UI approach looks good.",
+            Some(prev)
+        ));
+        assert!(is_user_confirmation_reply(
+            "Yeah your idea makes sense. Also add ox sessions.",
+            Some(prev)
+        ));
+        assert!(!is_user_confirmation_reply(
+            "Wait, can you change the tabs first?",
+            Some(prev)
+        ));
+        assert!(!is_user_confirmation_reply(
+            "Don't implement yet",
+            Some(prev)
+        ));
+        assert!(!is_user_confirmation_reply(
+            "Yes it looks great!",
+            Some("Done! I edited crates/devcode-cli/src/main.rs and tests pass.")
+        ));
+        assert!(!looks_like_confirmation_request(
+            "Done! I implemented `/resume` and verified `cargo test`."
+        ));
     }
 }
