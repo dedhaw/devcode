@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -268,14 +268,19 @@ impl ModelProvider for OllamaProvider {
     ) -> Result<CompletionResponse> {
         let url = format!("{}/api/chat", self.base_url);
         let body = self.build_wire_payload_with_stream(&req, true);
+        let started = Instant::now();
+        let deadline = self.max_step_duration;
 
-        let mut raw_resp = self
-            .client
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .with_context(|| format!("failed calling Ollama /api/chat at {url}"))?;
+        let mut raw_resp =
+            tokio::time::timeout(deadline, self.client.post(&url).json(&body).send())
+                .await
+                .with_context(|| {
+                    format!(
+                        "Ollama stream exceeded step guard timeout ({}s)",
+                        deadline.as_secs()
+                    )
+                })?
+                .with_context(|| format!("failed calling Ollama /api/chat at {url}"))?;
 
         if !raw_resp.status().is_success() {
             let status = raw_resp.status();
@@ -283,11 +288,27 @@ impl ModelProvider for OllamaProvider {
             anyhow::bail!("Ollama returned {status}: {err_text}");
         }
 
-        let mut assembler = NdjsonStreamAssembler::new(&self.model, !req.tools.is_empty());
+        let mut assembler = NdjsonStreamAssembler::with_thinking_limit(
+            &self.model,
+            !req.tools.is_empty(),
+            self.max_thinking_chars,
+        );
         loop {
-            let next_chunk = tokio::time::timeout(Duration::from_secs(180), raw_resp.chunk())
+            let remaining = deadline.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                anyhow::bail!(
+                    "Ollama stream exceeded step guard timeout ({}s) — local model may be stuck reasoning",
+                    deadline.as_secs()
+                );
+            }
+            let next_chunk = tokio::time::timeout(remaining, raw_resp.chunk())
                 .await
-                .context("Ollama stream stalled (no bytes received for 180s)")?
+                .with_context(|| {
+                    format!(
+                        "Ollama stream exceeded step guard timeout ({}s)",
+                        deadline.as_secs()
+                    )
+                })?
                 .context("failed reading Ollama NDJSON stream chunk")?;
             let Some(chunk) = next_chunk else {
                 break;
@@ -322,6 +343,8 @@ struct NdjsonStreamAssembler {
     buf: Vec<u8>,
     model: String,
     has_declared_tools: bool,
+    max_thinking_chars: usize,
+    last_loop_check_len: usize,
     full_content: String,
     full_thinking: String,
     pending_content: String,
@@ -332,11 +355,26 @@ struct NdjsonStreamAssembler {
 }
 
 impl NdjsonStreamAssembler {
+    #[cfg(test)]
     fn new(default_model: &str, has_declared_tools: bool) -> Self {
+        Self::with_thinking_limit(
+            default_model,
+            has_declared_tools,
+            DEFAULT_MAX_THINKING_CHARS,
+        )
+    }
+
+    fn with_thinking_limit(
+        default_model: &str,
+        has_declared_tools: bool,
+        max_thinking_chars: usize,
+    ) -> Self {
         Self {
             buf: Vec::new(),
             model: default_model.to_string(),
             has_declared_tools,
+            max_thinking_chars,
+            last_loop_check_len: 0,
             full_content: String::new(),
             full_thinking: String::new(),
             pending_content: String::new(),
@@ -379,6 +417,23 @@ impl NdjsonStreamAssembler {
                 if !t_delta.is_empty() {
                     self.full_thinking.push_str(&t_delta);
                     sink.on_event(TurnEvent::ThinkingDelta(t_delta));
+                    if self.tool_calls.is_empty()
+                        && self.full_content.trim().is_empty()
+                        && self
+                            .full_thinking
+                            .len()
+                            .saturating_sub(self.last_loop_check_len)
+                            >= 256
+                    {
+                        self.last_loop_check_len = self.full_thinking.len();
+                        if let Some(reason) =
+                            detect_thinking_loop(&self.full_thinking, self.max_thinking_chars)
+                        {
+                            anyhow::bail!(
+                                "local model aborted mid-stream by thinking guard ({reason})"
+                            );
+                        }
+                    }
                 }
             }
             if !msg.tool_calls.is_empty() {
@@ -681,5 +736,21 @@ mod tests {
             detect_thinking_loop(&repeated, 16_000),
             Some("repetitive thinking loop detected")
         );
+    }
+
+    #[test]
+    fn streaming_assembler_aborts_mid_stream_on_thinking_ceiling() {
+        use devcode_core::NoopEventSink;
+
+        let mut assembler =
+            NdjsonStreamAssembler::with_thinking_limit("inkling-2-mini-64k:latest", true, 300);
+        let chunk = format!(
+            "{{\"model\":\"inkling-2-mini-64k:latest\",\"message\":{{\"role\":\"assistant\",\"content\":\"\",\"thinking\":\"{}\"}}}}\n",
+            "x".repeat(350)
+        );
+        let err = assembler
+            .push_bytes(chunk.as_bytes(), &NoopEventSink)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("thinking guard"));
     }
 }
