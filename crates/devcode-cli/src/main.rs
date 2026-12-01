@@ -59,6 +59,10 @@ struct Cli {
     #[arg(long)]
     no_auto_commit: bool,
 
+    /// Disable automatic SageOx session recording (enabled by default in `.sageox/` repos)
+    #[arg(long)]
+    no_ox_record: bool,
+
     /// Working directory
     #[arg(short = 'C', long)]
     cwd: Option<PathBuf>,
@@ -171,7 +175,7 @@ async fn main() -> Result<()> {
     } else {
         None
     };
-    let ox = OxRuntime::detect(&cwd, run_prime).await;
+    let mut ox = OxRuntime::detect(&cwd, run_prime).await;
     if let Some(sp) = prime_spinner {
         if ox.is_active() {
             sp.finish_receipt("SageOx team context primed");
@@ -192,6 +196,13 @@ async fn main() -> Result<()> {
     }
     if cli.no_auto_commit {
         cfg.auto_commit = false;
+    }
+    if cli.no_ox_record {
+        cfg.ox_record = false;
+    }
+    ox.set_recording_enabled(cfg.ox_record);
+    if ox.is_recording() {
+        ox.ensure_recording_started().await;
     }
 
     let mut orchestrator = HybridOrchestrator::initialize(cfg, ox).await?;
