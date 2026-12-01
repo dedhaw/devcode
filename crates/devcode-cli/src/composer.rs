@@ -1,31 +1,117 @@
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use devcode_core::skills::SkillMeta;
 use devcode_core::ThinkLevel;
 use devcode_providers::auth::store::ProviderId;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const DOUBLE_CTRL_C_WINDOW: Duration = Duration::from_secs(2);
 
-const SLASH_COMMANDS: [&str; 15] = [
-    "/plan ",
-    "/scout ",
-    "/skills",
-    "/think ",
-    "/map",
-    "/auth",
-    "/login ",
-    "/logout ",
-    "/provider ",
-    "/status",
-    "/ox",
-    "/compact",
-    "/clear",
-    "/help",
-    "/quit",
-];
-
 const THINK_ARGS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// An item displayed in the live `/` slash-command & Agent Skill autocomplete menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlashMenuEntry {
+    /// Primary slash command shown in the menu (e.g. `/ox-plan` or `/skills`).
+    pub command: String,
+    /// Optional canonical name when `command` is an alias (e.g. `ox-cli-plan`).
+    pub secondary: Option<String>,
+    /// Concise 1-line description.
+    pub description: String,
+    /// Append a trailing space on Tab completion so arguments can be typed immediately.
+    pub takes_args: bool,
+    /// Pressing Enter fills the command with a trailing space instead of submitting bare.
+    pub requires_args: bool,
+    /// Distinguishes Agent Skills from built-in REPL commands.
+    pub is_skill: bool,
+}
+
+fn builtin_slash_menu() -> Vec<SlashMenuEntry> {
+    let items: [(&str, &str, bool, bool); 15] = [
+        (
+            "/plan",
+            "Create a structured plan (`ox plan` or local markdown)",
+            true,
+            true,
+        ),
+        (
+            "/scout",
+            "Run a fast read-only local Scout query",
+            true,
+            true,
+        ),
+        (
+            "/skills",
+            "List (or refresh) discovered Agent Skills",
+            false,
+            false,
+        ),
+        (
+            "/think",
+            "Set Builder thinking level (none..max)",
+            true,
+            true,
+        ),
+        (
+            "/map",
+            "Inspect or refresh the repo exploration cache",
+            false,
+            false,
+        ),
+        (
+            "/auth",
+            "Show OAuth subscriptions, API keys, and CLI bridges",
+            false,
+            false,
+        ),
+        ("/login", "Sign in to a cloud provider", true, false),
+        (
+            "/logout",
+            "Remove stored credentials for a provider",
+            true,
+            true,
+        ),
+        (
+            "/provider",
+            "Hot-swap the active Cloud Lead provider",
+            true,
+            true,
+        ),
+        (
+            "/status",
+            "Show session, context budget, and model status",
+            false,
+            false,
+        ),
+        (
+            "/ox",
+            "Show SageOx runtime status and session path",
+            false,
+            false,
+        ),
+        ("/compact", "Compact older conversation turns", false, false),
+        (
+            "/clear",
+            "Clear conversation history (keep system prompt)",
+            false,
+            false,
+        ),
+        ("/help", "Show all commands and live controls", false, false),
+        ("/quit", "Exit devcode", false, false),
+    ];
+    items
+        .into_iter()
+        .map(|(cmd, desc, takes_args, requires_args)| SlashMenuEntry {
+            command: cmd.to_string(),
+            secondary: None,
+            description: desc.to_string(),
+            takes_args,
+            requires_args,
+            is_skill: false,
+        })
+        .collect()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComposerAction {
@@ -46,7 +132,9 @@ pub struct LineComposer {
     history_idx: Option<usize>,
     saved_draft: String,
     last_ctrl_c: Option<Instant>,
-    skill_commands: Vec<String>,
+    skill_entries: Vec<SlashMenuEntry>,
+    menu_selected: usize,
+    menu_dismissed: bool,
 }
 
 impl LineComposer {
@@ -55,8 +143,74 @@ impl LineComposer {
         Self::default()
     }
 
-    pub fn set_skill_commands(&mut self, commands: Vec<String>) {
-        self.skill_commands = commands;
+    pub fn set_skills(&mut self, skills: &[SkillMeta]) {
+        self.skill_entries = skills
+            .iter()
+            .map(|s| {
+                let (command, secondary) = match s.primary_alias() {
+                    Some(alias) => (format!("/{alias}"), Some(s.name.clone())),
+                    None => (format!("/{}", s.name), None),
+                };
+                SlashMenuEntry {
+                    command,
+                    secondary,
+                    description: s.description.clone(),
+                    takes_args: true,
+                    requires_args: false,
+                    is_skill: true,
+                }
+            })
+            .collect();
+        self.skill_entries.sort_by(|a, b| a.command.cmp(&b.command));
+        self.menu_selected = 0;
+    }
+
+    /// Returns the filtered slash-command menu items and currently selected index whenever
+    /// the composer holds a single-token `/` prefix and the menu has not been dismissed.
+    #[must_use]
+    pub fn active_slash_menu(&self) -> Option<(Vec<SlashMenuEntry>, usize)> {
+        if self.menu_dismissed
+            || !self.buf.starts_with('/')
+            || self.buf.contains('\n')
+            || self.buf.contains(' ')
+        {
+            return None;
+        }
+        let query = self.buf.to_ascii_lowercase();
+        let query_no_slash = query.trim_start_matches('/');
+        let all = builtin_slash_menu()
+            .into_iter()
+            .chain(self.skill_entries.iter().cloned());
+
+        let mut prefix_hits = Vec::new();
+        let mut sub_hits = Vec::new();
+        for entry in all {
+            let cmd_lower = entry.command.to_ascii_lowercase();
+            let sec_lower = entry
+                .secondary
+                .as_deref()
+                .map(|s| format!("/{}", s.to_ascii_lowercase()));
+
+            let is_prefix = cmd_lower.starts_with(&query)
+                || sec_lower.as_deref().is_some_and(|s| s.starts_with(&query));
+            if is_prefix {
+                prefix_hits.push(entry);
+            } else if !query_no_slash.is_empty()
+                && (cmd_lower.contains(query_no_slash)
+                    || sec_lower
+                        .as_deref()
+                        .is_some_and(|s| s.contains(query_no_slash)))
+            {
+                sub_hits.push(entry);
+            }
+        }
+
+        prefix_hits.extend(sub_hits);
+        if prefix_hits.is_empty() {
+            return None;
+        }
+        let selected = self.menu_selected.min(prefix_hits.len() - 1);
+        Some((prefix_hits, selected))
     }
 
     #[must_use]
@@ -78,12 +232,16 @@ impl LineComposer {
         self.buf.clear();
         self.cursor = 0;
         self.history_idx = None;
+        self.menu_selected = 0;
+        self.menu_dismissed = false;
     }
 
     pub fn set_text(&mut self, text: impl Into<String>) {
         self.buf = text.into();
         self.cursor = self.buf.len();
         self.history_idx = None;
+        self.menu_selected = 0;
+        self.menu_dismissed = false;
     }
 
     pub fn insert_str(&mut self, s: &str) {
@@ -93,11 +251,15 @@ impl LineComposer {
         }
         self.buf.insert_str(self.cursor, &normalized);
         self.cursor += normalized.len();
+        self.menu_selected = 0;
+        self.menu_dismissed = false;
     }
 
     pub fn insert_char(&mut self, ch: char) {
         self.buf.insert(self.cursor, ch);
         self.cursor += ch.len_utf8();
+        self.menu_selected = 0;
+        self.menu_dismissed = false;
     }
 
     pub fn handle_key(
@@ -122,6 +284,9 @@ impl LineComposer {
             KeyCode::Esc => {
                 if agent_busy {
                     ComposerAction::InterruptTurn
+                } else if self.active_slash_menu().is_some() {
+                    self.menu_dismissed = true;
+                    ComposerAction::Redraw
                 } else if !self.buf.is_empty() {
                     self.clear();
                     ComposerAction::Redraw
@@ -157,6 +322,24 @@ impl LineComposer {
                 ComposerAction::Redraw
             }
             KeyCode::Enter => {
+                if !agent_busy {
+                    if let Some((matches, sel)) = self.active_slash_menu() {
+                        let entry = &matches[sel];
+                        if entry.requires_args {
+                            self.buf = format!("{} ", entry.command);
+                            self.cursor = self.buf.len();
+                            self.menu_selected = 0;
+                            self.menu_dismissed = false;
+                            return ComposerAction::Redraw;
+                        }
+                        let submitted = entry.command.clone();
+                        self.clear();
+                        if self.history.last().map(String::as_str) != Some(submitted.as_str()) {
+                            self.history.push(submitted.clone());
+                        }
+                        return ComposerAction::Submit(submitted);
+                    }
+                }
                 let trimmed = self.buf.trim().to_string();
                 self.clear();
                 if trimmed.is_empty() {
@@ -172,6 +355,12 @@ impl LineComposer {
                 ComposerAction::PopQueuedToEditor
             }
             KeyCode::Up => {
+                if !agent_busy {
+                    if let Some((matches, sel)) = self.active_slash_menu() {
+                        self.menu_selected = if sel == 0 { matches.len() - 1 } else { sel - 1 };
+                        return ComposerAction::Redraw;
+                    }
+                }
                 if self.history_prev() {
                     ComposerAction::Redraw
                 } else {
@@ -179,6 +368,12 @@ impl LineComposer {
                 }
             }
             KeyCode::Char('p') if ctrl => {
+                if !agent_busy {
+                    if let Some((matches, sel)) = self.active_slash_menu() {
+                        self.menu_selected = if sel == 0 { matches.len() - 1 } else { sel - 1 };
+                        return ComposerAction::Redraw;
+                    }
+                }
                 if self.history_prev() {
                     ComposerAction::Redraw
                 } else {
@@ -186,6 +381,12 @@ impl LineComposer {
                 }
             }
             KeyCode::Down => {
+                if !agent_busy {
+                    if let Some((matches, sel)) = self.active_slash_menu() {
+                        self.menu_selected = (sel + 1) % matches.len();
+                        return ComposerAction::Redraw;
+                    }
+                }
                 if self.history_next() {
                     ComposerAction::Redraw
                 } else {
@@ -193,6 +394,12 @@ impl LineComposer {
                 }
             }
             KeyCode::Char('n') if ctrl => {
+                if !agent_busy {
+                    if let Some((matches, sel)) = self.active_slash_menu() {
+                        self.menu_selected = (sel + 1) % matches.len();
+                        return ComposerAction::Redraw;
+                    }
+                }
                 if self.history_next() {
                     ComposerAction::Redraw
                 } else {
@@ -424,6 +631,8 @@ impl LineComposer {
         if let Some((idx, _)) = self.buf[..self.cursor].char_indices().next_back() {
             self.buf.remove(idx);
             self.cursor = idx;
+            self.menu_selected = 0;
+            self.menu_dismissed = false;
             return true;
         }
         false
@@ -434,6 +643,8 @@ impl LineComposer {
             return false;
         }
         self.buf.remove(self.cursor);
+        self.menu_selected = 0;
+        self.menu_dismissed = false;
         true
     }
 
@@ -442,6 +653,8 @@ impl LineComposer {
         self.move_word_left();
         if self.cursor < end {
             self.buf.drain(self.cursor..end);
+            self.menu_selected = 0;
+            self.menu_dismissed = false;
         }
     }
 
@@ -504,19 +717,16 @@ impl LineComposer {
             }
         }
 
-        if let Some(found) = SLASH_COMMANDS.iter().find(|c| c.starts_with(&self.buf)) {
-            self.buf = (*found).to_string();
+        self.menu_dismissed = false;
+        if let Some((matches, sel)) = self.active_slash_menu() {
+            let entry = &matches[sel];
+            self.buf = if entry.takes_args {
+                format!("{} ", entry.command)
+            } else {
+                entry.command.clone()
+            };
             self.cursor = self.buf.len();
-            return true;
-        }
-
-        if let Some(found) = self
-            .skill_commands
-            .iter()
-            .find(|c| c.starts_with(&self.buf))
-        {
-            self.buf = found.clone();
-            self.cursor = self.buf.len();
+            self.menu_selected = 0;
             return true;
         }
 
@@ -765,11 +975,41 @@ mod tests {
     #[test]
     fn tab_completes_registered_skill_slash_commands() {
         let mut comp = LineComposer::new();
-        comp.set_skill_commands(vec![
-            "/ox-cli-plan ".to_string(),
-            "/ox-plan ".to_string(),
-            "/pr-monitor-and-update ".to_string(),
+        comp.set_skills(&[
+            SkillMeta {
+                name: "ox-cli-plan".to_string(),
+                aliases: vec!["ox-plan".to_string()],
+                description: "Author rich HTML plans.".to_string(),
+                path: std::path::PathBuf::from(".agents/skills/ox-cli-plan/SKILL.md"),
+                display_path: ".agents/skills/ox-cli-plan/SKILL.md".to_string(),
+            },
+            SkillMeta {
+                name: "ox-cli-recap".to_string(),
+                aliases: vec!["ox-recap".to_string()],
+                description: "Summarize SageOx value.".to_string(),
+                path: std::path::PathBuf::from(".agents/skills/ox-cli-recap/SKILL.md"),
+                display_path: ".agents/skills/ox-cli-recap/SKILL.md".to_string(),
+            },
         ]);
+
+        // Typing `/ox` opens the live menu with `/ox`, `/ox-plan`, and `/ox-recap`
+        comp.set_text("/ox");
+        let (matches, sel) = comp.active_slash_menu().expect("menu should be open");
+        assert_eq!(sel, 0);
+        let cmds: Vec<&str> = matches.iter().map(|m| m.command.as_str()).collect();
+        assert!(cmds.contains(&"/ox"));
+        assert!(cmds.contains(&"/ox-plan"));
+        assert!(cmds.contains(&"/ox-recap"));
+
+        // Down arrow moves highlight, Tab fills with trailing space for skill args
+        let _ = comp.handle_key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            false,
+            false,
+        );
+        let (_, sel2) = comp.active_slash_menu().unwrap();
+        assert_eq!(sel2, 1);
+
         comp.set_text("/ox-p");
         let _ = comp.handle_key(
             KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
@@ -778,12 +1018,34 @@ mod tests {
         );
         assert_eq!(comp.text(), "/ox-plan ");
 
-        comp.set_text("/sk");
-        let _ = comp.handle_key(
-            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+        // Enter on highlighted skill submits directly
+        comp.set_text("/ox-r");
+        let act = comp.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             false,
             false,
         );
-        assert_eq!(comp.text(), "/skills");
+        assert_eq!(act, ComposerAction::Submit("/ox-recap".to_string()));
+
+        // Enter on required-arg built-in fills with trailing space instead of submitting bare
+        comp.set_text("/th");
+        let act = comp.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            false,
+            false,
+        );
+        assert_eq!(act, ComposerAction::Redraw);
+        assert_eq!(comp.text(), "/think ");
+
+        // Esc dismisses menu without wiping text; second Esc clears text
+        comp.set_text("/ox");
+        assert!(comp.active_slash_menu().is_some());
+        let _ = comp.handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            false,
+            false,
+        );
+        assert!(comp.active_slash_menu().is_none());
+        assert_eq!(comp.text(), "/ox");
     }
 }

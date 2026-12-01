@@ -512,11 +512,26 @@ impl DockShared {
             let target_cursor_row = pre_composer_count + comp_cursor_row;
             let target_cursor_col = comp_cursor_col;
 
-            // 6. Subtle bottom helper bar
-            if let Some((ref msg, _)) = self.transient_notice {
+            // 6. Live `/` slash-command & skill autocomplete dropdown OR subtle bottom helper bar
+            if !self.agent_busy {
+                if let Some((matches, selected)) = self.composer.active_slash_menu() {
+                    let menu_rows = self.format_slash_menu_rows(&matches, selected, cols);
+                    dock_rows.extend(menu_rows);
+                } else if let Some((ref msg, _)) = self.transient_notice {
+                    let clipped = truncate_visible(msg, cols.saturating_sub(4));
+                    dock_rows.push(format!("  {}", self.paint("33", &clipped)));
+                } else if self.composer.is_empty() {
+                    let hint =
+                        "/ commands & skills · Tab complete · Ctrl+J newline · Ctrl+C ×2 quit";
+                    dock_rows.push(format!(
+                        "  {}",
+                        self.paint("2", &truncate_visible(hint, cols.saturating_sub(4)))
+                    ));
+                }
+            } else if let Some((ref msg, _)) = self.transient_notice {
                 let clipped = truncate_visible(msg, cols.saturating_sub(4));
                 dock_rows.push(format!("  {}", self.paint("33", &clipped)));
-            } else if self.agent_busy {
+            } else {
                 let counts = if self.turn_reads > 0 || self.turn_edits > 0 {
                     format!("Reads: {} · Edits: {} · ", self.turn_reads, self.turn_edits)
                 } else {
@@ -530,12 +545,6 @@ impl DockShared {
                 dock_rows.push(format!(
                     "  {}",
                     self.paint("2", &truncate_visible(&hint, cols.saturating_sub(4)))
-                ));
-            } else if self.composer.is_empty() {
-                let hint = "/help commands · Tab complete · Ctrl+J newline · Ctrl+C ×2 quit";
-                dock_rows.push(format!(
-                    "  {}",
-                    self.paint("2", &truncate_visible(hint, cols.saturating_sub(4)))
                 ));
             }
             (target_cursor_row, target_cursor_col)
@@ -560,6 +569,80 @@ impl DockShared {
 
         self.dock_drawn = true;
         self.cursor_row_in_dock = target_cursor_row;
+    }
+
+    fn format_slash_menu_rows(
+        &self,
+        matches: &[crate::composer::SlashMenuEntry],
+        selected: usize,
+        cols: usize,
+    ) -> Vec<String> {
+        const MAX_VISIBLE: usize = 8;
+        let total = matches.len();
+        let window_start = if total <= MAX_VISIBLE {
+            0
+        } else {
+            let half = MAX_VISIBLE / 2;
+            selected
+                .saturating_sub(half)
+                .min(total.saturating_sub(MAX_VISIBLE))
+        };
+        let window_end = (window_start + MAX_VISIBLE).min(total);
+
+        let cmd_col_w = matches[window_start..window_end]
+            .iter()
+            .map(|e| e.command.len())
+            .max()
+            .unwrap_or(10)
+            .clamp(12, 26);
+        let desc_max = cols.saturating_sub(cmd_col_w + 8).max(16);
+
+        let mut rows = Vec::with_capacity((window_end - window_start) + 1);
+        for (idx, entry) in matches
+            .iter()
+            .enumerate()
+            .skip(window_start)
+            .take(window_end - window_start)
+        {
+            let is_sel = idx == selected;
+            let padded_cmd = format!("{:<width$}", entry.command, width = cmd_col_w);
+            let desc_text = truncate_visible(
+                &entry
+                    .description
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                desc_max,
+            );
+            let row = if is_sel {
+                format!(
+                    "  {} {}  {}",
+                    self.paint("1;36", "▸"),
+                    self.paint("1;36", &padded_cmd),
+                    self.paint("0", &desc_text)
+                )
+            } else {
+                let cmd_color = if entry.is_skill { "36" } else { "2" };
+                format!(
+                    "    {}  {}",
+                    self.paint(cmd_color, &padded_cmd),
+                    self.paint("2", &desc_text)
+                )
+            };
+            rows.push(row);
+        }
+
+        let pos_note = if total > MAX_VISIBLE {
+            format!("  ({}/{total})", selected + 1)
+        } else {
+            String::new()
+        };
+        let footer = format!("↑↓ navigate · Tab insert · Enter run · Esc dismiss{pos_note}");
+        rows.push(format!(
+            "  {}",
+            self.paint("2", &truncate_visible(&footer, cols.saturating_sub(4)))
+        ));
+        rows
     }
 
     fn format_question_selector_rows(&self, qp: &ActiveQuestionPrompt, cols: usize) -> Vec<String> {
@@ -1077,9 +1160,9 @@ impl ReplDock {
         }
     }
 
-    pub fn set_skill_commands(&self, commands: Vec<String>) {
+    pub fn set_skills(&self, skills: &[devcode_core::skills::SkillMeta]) {
         if let Ok(mut g) = self.shared.lock() {
-            g.composer.set_skill_commands(commands);
+            g.composer.set_skills(skills);
         }
     }
 

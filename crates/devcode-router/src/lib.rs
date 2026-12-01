@@ -304,7 +304,7 @@ impl HybridOrchestrator {
             repo_agents_md: PromptContext::load_standalone_agents_md(&active_root),
             repo_map: Some(repo_cache.render_compact_repo_map(3_800)),
             ox_insights,
-            available_skills: skills.render_catalog(3_500),
+            available_skills: skills.render_catalog(5_000),
         };
 
         let builder_sys = build_system_prompt(AgentRoleProfile::Builder, &prompt_ctx);
@@ -333,7 +333,7 @@ impl HybridOrchestrator {
             |wt| wt.worktree_path.clone(),
         );
         self.skills = SkillRegistry::discover(&active_root);
-        self.prompt_ctx.available_skills = self.skills.render_catalog(3_500);
+        self.prompt_ctx.available_skills = self.skills.render_catalog(5_000);
         if !self.history.is_empty() {
             self.history[0] = Message::system(build_system_prompt(
                 AgentRoleProfile::Builder,

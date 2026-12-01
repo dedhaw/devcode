@@ -37,7 +37,9 @@ pub struct SkillRegistry {
 
 impl SkillRegistry {
     /// Discovers skills from repo-local directories (`.agents/skills`, `.claude/skills`,
-    /// `.codex/skills`) and user-global directories (`~/.agents/skills`, `~/.claude/skills`,
+    /// `.codex/skills`), the parent main checkout when running inside a linked git worktree
+    /// (so gitignored `ox-cli-*` skills are always visible), and user-global directories
+    /// (`~/.agents/skills`, `~/.claude/skills`, `~/.gemini/antigravity-cli/skills`,
     /// `~/.config/devcode/skills`). Repo-local skills take precedence on name collisions.
     #[must_use]
     pub fn discover(repo_root: &Path) -> Self {
@@ -56,9 +58,21 @@ impl SkillRegistry {
             ),
         ];
 
+        // Linked git worktrees (such as `.devcode/worktrees/...`) do not check out gitignored
+        // directories like `.agents/skills/ox-cli-*/`. Fall back to the main checkout's skill
+        // directories so all ox-managed and local team skills remain available in worktrees.
+        if let Some(main_root) = resolve_worktree_main_checkout(repo_root) {
+            if main_root != repo_root {
+                search_dirs.push((main_root.join(".agents/skills"), Some(main_root.clone())));
+                search_dirs.push((main_root.join(".claude/skills"), Some(main_root.clone())));
+                search_dirs.push((main_root.join(".codex/skills"), Some(main_root)));
+            }
+        }
+
         if let Some(home) = dirs::home_dir() {
             search_dirs.push((home.join(".agents/skills"), None));
             search_dirs.push((home.join(".claude/skills"), None));
+            search_dirs.push((home.join(".gemini/antigravity-cli/skills"), None));
         }
         search_dirs.push((
             crate::config::DevcodeConfig::config_dir().join("skills"),
@@ -323,6 +337,29 @@ fn derive_aliases(name: &str) -> Vec<String> {
     aliases
 }
 
+fn resolve_worktree_main_checkout(repo_root: &Path) -> Option<PathBuf> {
+    let dot_git = repo_root.join(".git");
+    if !dot_git.is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(&dot_git).ok()?;
+    let gitdir_str = raw.trim().strip_prefix("gitdir:")?.trim();
+    let gitdir = if Path::new(gitdir_str).is_absolute() {
+        PathBuf::from(gitdir_str)
+    } else {
+        repo_root.join(gitdir_str)
+    };
+    let commondir_raw = fs::read_to_string(gitdir.join("commondir")).ok()?;
+    let commondir_str = commondir_raw.trim();
+    let common_git = if Path::new(commondir_str).is_absolute() {
+        PathBuf::from(commondir_str)
+    } else {
+        gitdir.join(commondir_str)
+    };
+    let canonical_git = common_git.canonicalize().unwrap_or(common_git);
+    canonical_git.parent().map(Path::to_path_buf)
+}
+
 fn format_display_path(path: &Path, repo_root: Option<&Path>) -> String {
     if let Some(root) = repo_root {
         if let Ok(rel) = path.strip_prefix(root) {
@@ -483,5 +520,43 @@ mod tests {
         assert!(catalog.contains("`ox-cli-plan` (alias: `/ox-plan`)"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn linked_worktree_discovers_gitignored_ox_skills_from_main_checkout() {
+        let base =
+            std::env::temp_dir().join(format!("devcode-wt-skills-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let main_root = base.join("main");
+        let common_git = main_root.join(".git");
+        let wt_git = common_git.join("worktrees/wt1");
+        let wt_root = base.join("wt1");
+        fs::create_dir_all(&wt_git).unwrap();
+        fs::create_dir_all(&wt_root).unwrap();
+        fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            wt_root.join(".git"),
+            format!("gitdir: {}\n", wt_git.display()),
+        )
+        .unwrap();
+
+        let ox_skill = main_root.join(".agents/skills/ox-cli-recap");
+        fs::create_dir_all(&ox_skill).unwrap();
+        fs::write(
+            ox_skill.join("SKILL.md"),
+            "---\nname: ox-cli-recap\ndescription: Recap SageOx value.\n---\n\nRun `ox recap --json`.\n",
+        )
+        .unwrap();
+
+        let resolved = resolve_worktree_main_checkout(&wt_root).expect("should resolve main root");
+        assert_eq!(resolved, main_root.canonicalize().unwrap_or(main_root));
+
+        let reg = SkillRegistry::discover(&wt_root);
+        let recap = reg
+            .resolve("ox-recap")
+            .expect("ox-recap from main checkout should be discovered inside linked worktree");
+        assert_eq!(recap.name, "ox-cli-recap");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
