@@ -40,10 +40,15 @@ impl ToolExecutor {
     /// Minimal (<600 tokens) read-only schema set for Scout (`inkling-2-mini-64k` @ `think: low`).
     #[must_use]
     pub fn scout_definitions() -> Vec<ToolDefinition> {
-        vec![def_list_files(), def_search_code(), def_read_file()]
+        vec![
+            def_list_files(),
+            def_search_code(),
+            def_read_file(),
+            def_load_skill(),
+        ]
     }
 
-    /// Lean 6-tool schema set (<1.4k tokens) for Builder (`inkling-2-mini-64k` @ `think: high`).
+    /// Lean tool schema set for Builder (`inkling-2-mini-64k` @ `think: high`).
     #[must_use]
     pub fn builder_definitions() -> Vec<ToolDefinition> {
         vec![
@@ -57,6 +62,7 @@ impl ToolExecutor {
             def_update_pr(),
             def_pr_checks(),
             def_ask_user(),
+            def_load_skill(),
         ]
     }
 
@@ -83,6 +89,7 @@ impl ToolExecutor {
                 .exec_pr_checks(&call.arguments)
                 .await
                 .map(|s| (s, false)),
+            "load_skill" => self.exec_load_skill(&call.arguments).map(|s| (s, false)),
             "ask_user" => Ok((
                 "Interactive prompting is unavailable in non-interactive mode — make a reasonable default choice and proceed."
                     .to_string(),
@@ -123,6 +130,34 @@ impl ToolExecutor {
             );
         }
         Ok(normalized)
+    }
+
+    fn exec_load_skill(&self, args: &Value) -> Result<String> {
+        let name = args
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let registry = devcode_core::skills::SkillRegistry::discover(&self.repo_root);
+        if name.is_empty() {
+            return Ok(registry.format_list_table());
+        }
+        let Some(skill) = registry.resolve(name) else {
+            let names: Vec<&str> = registry.list().iter().map(|s| s.name.as_str()).collect();
+            anyhow::bail!(
+                "skill `{name}` not found. Available skills: {}",
+                if names.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    names.join(", ")
+                }
+            );
+        };
+        let body = registry.load_body(skill)?;
+        Ok(format!(
+            "Skill `{}` ({})\n\n{}",
+            skill.name, skill.display_path, body
+        ))
     }
 
     fn exec_list_files(&self, args: &Value) -> Result<String> {
@@ -990,6 +1025,22 @@ fn def_ask_user() -> ToolDefinition {
     }
 }
 
+fn def_load_skill() -> ToolDefinition {
+    ToolDefinition {
+        name: "load_skill".to_string(),
+        description: "Load the full SKILL.md instructions for an installed Agent Skill by canonical name or alias (e.g., `ox-cli-plan`, `ox-plan`, `pr-monitor-and-update`). Pass an empty name to list all available skills.".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Skill name or alias (e.g. \"ox-plan\", \"ox-cli-plan\", \"pr-monitor-and-update\"). Omit or leave empty to list installed skills."
+                }
+            }
+        }),
+    }
+}
+
 async fn run_cmd_capture(cwd: &Path, program: &str, args: &[&str]) -> Result<String> {
     let output = tokio::time::timeout(
         Duration::from_secs(60),
@@ -1487,5 +1538,45 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn load_skill_tool_resolves_canonical_names_and_aliases() {
+        let tmp =
+            std::env::temp_dir().join(format!("devcode-load-skill-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let skill_dir = tmp.join(".agents/skills/ox-cli-plan");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: ox-cli-plan\ndescription: Author rich HTML plans.\n---\n\nRun `ox plan enrich` first.\n",
+        )
+        .unwrap();
+
+        let ox = OxRuntime::detect(&tmp, false).await;
+        let exec = ToolExecutor::new(tmp.clone(), ox, false);
+
+        let res = exec
+            .execute(&ToolCall {
+                id: "s1".to_string(),
+                name: "load_skill".to_string(),
+                arguments: json!({ "name": "ox-plan" }),
+            })
+            .await;
+        assert!(!res.is_error, "unexpected error: {}", res.output);
+        assert!(res.output.contains("Skill `ox-cli-plan`"));
+        assert!(res.output.contains("Run `ox plan enrich` first."));
+
+        let missing = exec
+            .execute(&ToolCall {
+                id: "s2".to_string(),
+                name: "load_skill".to_string(),
+                arguments: json!({ "name": "nonexistent-skill-xyz" }),
+            })
+            .await;
+        assert!(missing.is_error);
+        assert!(missing.output.contains("not found"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

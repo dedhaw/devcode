@@ -7,9 +7,10 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const DOUBLE_CTRL_C_WINDOW: Duration = Duration::from_secs(2);
 
-const SLASH_COMMANDS: [&str; 14] = [
+const SLASH_COMMANDS: [&str; 15] = [
     "/plan ",
     "/scout ",
+    "/skills",
     "/think ",
     "/map",
     "/auth",
@@ -45,12 +46,17 @@ pub struct LineComposer {
     history_idx: Option<usize>,
     saved_draft: String,
     last_ctrl_c: Option<Instant>,
+    skill_commands: Vec<String>,
 }
 
 impl LineComposer {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_skill_commands(&mut self, commands: Vec<String>) {
+        self.skill_commands = commands;
     }
 
     #[must_use]
@@ -504,6 +510,16 @@ impl LineComposer {
             return true;
         }
 
+        if let Some(found) = self
+            .skill_commands
+            .iter()
+            .find(|c| c.starts_with(&self.buf))
+        {
+            self.buf = found.clone();
+            self.cursor = self.buf.len();
+            return true;
+        }
+
         false
     }
 }
@@ -744,5 +760,30 @@ mod tests {
             comp.handle_key(ctrl_c, false, false),
             ComposerAction::ShowCtrlCHint
         );
+    }
+
+    #[test]
+    fn tab_completes_registered_skill_slash_commands() {
+        let mut comp = LineComposer::new();
+        comp.set_skill_commands(vec![
+            "/ox-cli-plan ".to_string(),
+            "/ox-plan ".to_string(),
+            "/pr-monitor-and-update ".to_string(),
+        ]);
+        comp.set_text("/ox-p");
+        let _ = comp.handle_key(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            false,
+            false,
+        );
+        assert_eq!(comp.text(), "/ox-plan ");
+
+        comp.set_text("/sk");
+        let _ = comp.handle_key(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            false,
+            false,
+        );
+        assert_eq!(comp.text(), "/skills");
     }
 }

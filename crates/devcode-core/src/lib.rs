@@ -2,6 +2,7 @@ pub mod config;
 pub mod events;
 pub mod prompt;
 pub mod session;
+pub mod skills;
 pub mod worktree;
 
 pub use events::{EventSink, NoopEventSink, TurnEvent};

@@ -418,6 +418,7 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
     print_repl_banner(orch);
 
     let mut dock = ReplDock::enter(orch.config.builder_think)?;
+    dock.set_skill_commands(orch.skills.slash_completions());
     let mut idle_tick = tokio::time::interval(Duration::from_millis(250));
 
     loop {
@@ -577,10 +578,20 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
             dock.print_block("  Cleared conversation history (system prompt preserved).\n");
             continue;
         }
+        if input == "/skills" || input.starts_with("/skills ") {
+            let sub = input.strip_prefix("/skills").unwrap_or("").trim();
+            if sub == "refresh" {
+                orch.refresh_skills();
+                dock.set_skill_commands(orch.skills.slash_completions());
+            }
+            dock.print_block(&orch.skills.format_list_table());
+            continue;
+        }
         if input == "/map" || input.starts_with("/map ") {
             let sub = input.strip_prefix("/map").unwrap_or("").trim();
             if sub == "refresh" {
                 orch.refresh_repo_map();
+                dock.set_skill_commands(orch.skills.slash_completions());
             }
             let mut report = orch.repo_cache.status_report();
             if let Some(notes) = orch.repo_cache.render_valid_notes(600) {
@@ -751,6 +762,8 @@ fn repl_help_text() -> &'static str {
     "Slash commands:\n\
   /plan <topic>       Create an `ox plan` (when `.sageox/` active) or `.devcode/plans/<slug>.md` (standalone)\n\
   /scout <query>      Run a fast read-only local Scout (`inkling-2-mini-64k` @ `think: low`)\n\
+  /skills [refresh]   List (or reload) discovered Agent Skills from `.agents/skills/`, `.claude/skills/`, etc.\n\
+  /<skill> [prompt]   Invoke an Agent Skill directly (e.g., `/ox-plan`, `/ox-recap`, `/pr-monitor-and-update`)\n\
   /think <level>      Adjust Builder thinking (`none|minimal|low|medium|high|xhigh|max`)\n\
   /auth               Display status of all OAuth subscriptions, API keys, and CLI bridges\n\
   /login [provider]   Sign in to `openai-codex`, `copilot`, `openrouter`, `meta`, or save API keys\n\
