@@ -1349,6 +1349,9 @@ fn build_macos_seatbelt_profile(repo_root: &Path) -> String {
   (subpath "{home}/.cargo")
   (subpath "{home}/.rustup")
   (subpath "{home}/.cache")
+  (subpath "{home}/.local/share/sageox")
+  (subpath "{home}/.config/sageox")
+  (subpath "{home}/Library/Application Support/sageox")
   (literal "/dev/null")
   (literal "/dev/tty"))"#,
         root = root.display(),
@@ -1535,6 +1538,14 @@ mod tests {
         assert!(
             profile.contains(&canonical_common.display().to_string()),
             "expected seatbelt profile to include common .git dir: {profile}"
+        );
+        assert!(
+            profile.contains("/.local/share/sageox"),
+            "expected seatbelt profile to allow SageOx ledger writes: {profile}"
+        );
+        assert!(
+            profile.contains("/.config/sageox"),
+            "expected seatbelt profile to allow SageOx config writes: {profile}"
         );
 
         let _ = fs::remove_dir_all(&base);
