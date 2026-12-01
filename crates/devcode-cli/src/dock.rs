@@ -180,9 +180,7 @@ impl ActiveQuestionPrompt {
                     slide.editing_custom = false;
                     if !slide.custom_text.trim().is_empty() {
                         if !multi {
-                            for v in &mut slide.selected {
-                                *v = false;
-                            }
+                            slide.selected.fill(false);
                         }
                         slide.answered = true;
                         return self.advance_or_finish();
@@ -238,9 +236,7 @@ impl ActiveQuestionPrompt {
                     if multi {
                         *slot = !*slot;
                     } else {
-                        for v in &mut slide.selected {
-                            *v = false;
-                        }
+                        slide.selected.fill(false);
                         slide.selected[slide.cursor] = true;
                     }
                     slide.answered = true;
@@ -260,9 +256,7 @@ impl ActiveQuestionPrompt {
                         slide.answered = true;
                         return QuestionAction::Redraw;
                     }
-                    for v in &mut slide.selected {
-                        *v = false;
-                    }
+                    slide.selected.fill(false);
                     slide.selected[idx] = true;
                     slide.custom_text.clear();
                     slide.answered = true;
@@ -280,9 +274,7 @@ impl ActiveQuestionPrompt {
                     return self.advance_or_finish();
                 }
                 if !multi {
-                    for v in &mut slide.selected {
-                        *v = false;
-                    }
+                    slide.selected.fill(false);
                     if let Some(slot) = slide.selected.get_mut(slide.cursor) {
                         *slot = true;
                     }
