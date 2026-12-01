@@ -2,7 +2,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use devcode_core::{CompletionResponse, Role, TokenUsage, ToolCall, ToolDefinition};
+use devcode_core::{
+    CompletionResponse, EventSink, NoopEventSink, Role, TokenUsage, ToolCall, ToolDefinition,
+    TurnEvent,
+};
 use reqwest::Client;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -54,6 +57,14 @@ impl ModelProvider for OpenAiCodexProvider {
     }
 
     async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse> {
+        self.complete_streaming(req, &NoopEventSink).await
+    }
+
+    async fn complete_streaming(
+        &self,
+        req: CompletionRequest,
+        sink: &dyn EventSink,
+    ) -> Result<CompletionResponse> {
         let (cred, _) = resolve_fresh_credential(ProviderId::OpenaiCodex, true)
             .await?
             .context("OpenAI Codex OAuth not configured; run `devcode auth login openai-codex`")?;
@@ -116,7 +127,7 @@ impl ModelProvider for OpenAiCodexProvider {
         }
 
         let session_id = Uuid::new_v4().to_string();
-        let resp = self
+        let mut resp = self
             .client
             .post(CODEX_RESPONSES_URL)
             .bearer_auth(&access_token)
@@ -136,13 +147,47 @@ impl ModelProvider for OpenAiCodexProvider {
             anyhow::bail!("OpenAI Codex API returned {status}: {err_body}");
         }
 
-        let sse_raw = resp.text().await?;
-        let (content, tool_calls, usage) = parse_codex_sse_stream(&sse_raw);
+        let mut buf = Vec::new();
+        let mut text = String::new();
+        let mut thinking = String::new();
+        let mut calls = Vec::new();
+        let mut usage = TokenUsage::default();
+
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .context("failed reading OpenAI Codex SSE chunk")?
+        {
+            buf.extend_from_slice(&chunk);
+            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
+                let line = String::from_utf8_lossy(&line_bytes);
+                process_codex_sse_line(
+                    line.trim_end_matches(['\r', '\n']),
+                    &mut text,
+                    &mut thinking,
+                    &mut calls,
+                    &mut usage,
+                    sink,
+                );
+            }
+        }
+        if !buf.is_empty() {
+            let tail = String::from_utf8_lossy(&buf);
+            process_codex_sse_line(
+                tail.trim_end_matches(['\r', '\n']),
+                &mut text,
+                &mut thinking,
+                &mut calls,
+                &mut usage,
+                sink,
+            );
+        }
 
         Ok(CompletionResponse {
-            content,
-            thinking: None,
-            tool_calls,
+            content: text,
+            thinking: (!thinking.is_empty()).then_some(thinking),
+            tool_calls: calls,
             usage,
             model: self.model.clone(),
             provider: self.name().to_string(),
@@ -159,64 +204,73 @@ fn to_responses_tool(def: &ToolDefinition) -> Value {
     })
 }
 
-fn parse_codex_sse_stream(raw: &str) -> (String, Vec<ToolCall>, TokenUsage) {
-    let mut text = String::new();
-    let mut calls = Vec::new();
-    let mut usage = TokenUsage::default();
+fn process_codex_sse_line(
+    line: &str,
+    text: &mut String,
+    thinking: &mut String,
+    calls: &mut Vec<ToolCall>,
+    usage: &mut TokenUsage,
+    sink: &dyn EventSink,
+) {
+    let Some(data) = line.strip_prefix("data: ") else {
+        return;
+    };
+    if data.trim() == "[DONE]" {
+        return;
+    }
+    let Ok(ev) = serde_json::from_str::<Value>(data) else {
+        return;
+    };
 
-    for line in raw.lines() {
-        let Some(data) = line.strip_prefix("data: ") else {
-            continue;
-        };
-        if data.trim() == "[DONE]" {
-            break;
-        }
-        let Ok(ev) = serde_json::from_str::<Value>(data) else {
-            continue;
-        };
-
-        match ev.get("type").and_then(Value::as_str) {
-            Some("response.output_text.delta") => {
-                if let Some(delta) = ev.get("delta").and_then(Value::as_str) {
-                    text.push_str(delta);
+    match ev.get("type").and_then(Value::as_str) {
+        Some("response.reasoning_summary_text.delta" | "response.reasoning_text.delta") => {
+            if let Some(delta) = ev.get("delta").and_then(Value::as_str) {
+                if !delta.is_empty() {
+                    thinking.push_str(delta);
+                    sink.on_event(TurnEvent::ThinkingDelta(delta.to_string()));
                 }
             }
-            Some("response.output_item.done") => {
-                if let Some(item) = ev.get("item") {
-                    if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                        if let Some(name) = item.get("name").and_then(Value::as_str) {
-                            let args_str = item
-                                .get("arguments")
-                                .and_then(Value::as_str)
-                                .unwrap_or("{}");
-                            let arguments =
-                                serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
-                            let id = item
-                                .get("call_id")
-                                .and_then(Value::as_str)
-                                .map(ToString::to_string)
-                                .unwrap_or_else(|| {
-                                    format!("call_{}", &Uuid::new_v4().to_string()[..8])
-                                });
-                            calls.push(ToolCall {
-                                id,
-                                name: name.to_string(),
-                                arguments,
+        }
+        Some("response.output_text.delta") => {
+            if let Some(delta) = ev.get("delta").and_then(Value::as_str) {
+                if !delta.is_empty() {
+                    text.push_str(delta);
+                    sink.on_event(TurnEvent::ContentDelta(delta.to_string()));
+                }
+            }
+        }
+        Some("response.output_item.done") => {
+            if let Some(item) = ev.get("item") {
+                if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                    if let Some(name) = item.get("name").and_then(Value::as_str) {
+                        let args_str = item
+                            .get("arguments")
+                            .and_then(Value::as_str)
+                            .unwrap_or("{}");
+                        let arguments =
+                            serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
+                        let id = item
+                            .get("call_id")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| {
+                                format!("call_{}", &Uuid::new_v4().to_string()[..8])
                             });
-                        }
+                        calls.push(ToolCall {
+                            id,
+                            name: name.to_string(),
+                            arguments,
+                        });
                     }
                 }
             }
-            Some("response.completed") => {
-                if let Some(u) = ev.get("response").and_then(|r| r.get("usage")) {
-                    usage.input_tokens = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-                    usage.output_tokens =
-                        u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-                }
-            }
-            _ => {}
         }
+        Some("response.completed") => {
+            if let Some(u) = ev.get("response").and_then(|r| r.get("usage")) {
+                usage.input_tokens = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                usage.output_tokens = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+            }
+        }
+        _ => {}
     }
-
-    (text, calls, usage)
 }

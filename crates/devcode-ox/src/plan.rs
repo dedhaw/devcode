@@ -8,6 +8,8 @@ use serde_json::Value;
 
 use crate::{exec_ox_cmd, OxMode, OxRuntime};
 
+pub const REPO_MAP_PLAN_SLUG: &str = "repo-architecture-map";
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlanEnrichSignals {
     #[serde(default)]

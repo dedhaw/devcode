@@ -1,12 +1,19 @@
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
 use anyhow::{Context, Result};
 use devcode_core::{
     config::DevcodeConfig,
     prompt::{build_system_prompt, AgentRoleProfile, PromptContext},
-    session::{compact_messages, LocalSessionRecorder},
-    Message, ThinkLevel,
+    session::{
+        compact_messages, compact_stale_tool_outputs, estimate_history_tokens, LocalSessionRecorder,
+    },
+    EventSink, Message, NoopEventSink, Role, ThinkLevel, TokenUsage, ToolCall, TurnEvent,
 };
 use devcode_ox::{
     plan::{slugify, PlanSpec, SavedPlanReceipt},
+    repo_cache::{read_git_head_sha, RepoExplorationCache},
     OxRuntime,
 };
 use devcode_providers::{
@@ -33,25 +40,135 @@ pub fn classify_prompt(prompt: &str) -> TaskRouteKind {
         || lower.contains("design an architecture")
         || lower.contains("write a plan")
         || lower.contains("create a plan")
+        || lower.contains("architectural plan")
     {
         return TaskRouteKind::PlanFirst;
     }
 
-    let is_question = (lower.starts_with("where ")
-        || lower.starts_with("how does ")
-        || lower.starts_with("what is ")
-        || lower.starts_with("find ")
-        || lower.starts_with("explain "))
-        && !lower.contains("edit")
-        && !lower.contains("fix")
-        && !lower.contains("implement")
-        && !lower.contains("add ");
+    if has_builder_action_cue(&lower) {
+        return TaskRouteKind::LocalBuilderWithEscalation;
+    }
 
-    if is_question {
+    if is_conversational_greeting(&lower) || has_scout_exploration_cue(&lower) {
         TaskRouteKind::ScoutOnly
     } else {
         TaskRouteKind::LocalBuilderWithEscalation
     }
+}
+
+fn has_builder_action_cue(lower: &str) -> bool {
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .filter(|w| !w.is_empty())
+        .collect();
+
+    let action_verbs = [
+        "edit",
+        "fix",
+        "fixes",
+        "fixing",
+        "implement",
+        "add",
+        "create",
+        "write",
+        "update",
+        "modify",
+        "refactor",
+        "change",
+        "remove",
+        "delete",
+        "rename",
+        "replace",
+        "patch",
+        "port",
+        "migrate",
+        "install",
+        "upgrade",
+        "commit",
+        "build",
+        "compile",
+        "debug",
+        "resolve",
+    ];
+    if words.iter().any(|w| action_verbs.contains(w)) {
+        return true;
+    }
+
+    [
+        "cargo test",
+        "cargo check",
+        "cargo clippy",
+        "run test",
+        "run tests",
+        "run cargo",
+        "wire up",
+        "clean up",
+        "make a change",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
+fn is_conversational_greeting(lower: &str) -> bool {
+    let clean = lower.trim_matches(|c: char| !c.is_ascii_alphanumeric() && !c.is_whitespace());
+    matches!(
+        clean,
+        "hi" | "hello"
+            | "hey"
+            | "yo"
+            | "sup"
+            | "thanks"
+            | "thank you"
+            | "good morning"
+            | "good afternoon"
+            | "good evening"
+    )
+}
+
+fn has_scout_exploration_cue(lower: &str) -> bool {
+    if lower.ends_with('?') {
+        return true;
+    }
+
+    let prefixes = [
+        "where ",
+        "how ",
+        "what ",
+        "what's ",
+        "whats ",
+        "why ",
+        "which ",
+        "who ",
+        "find ",
+        "explain",
+        "describe",
+        "summarize",
+        "explore",
+        "inspect",
+        "list ",
+        "show me",
+        "tell me",
+        "walk me through",
+        "review",
+    ];
+    if prefixes.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+
+    [
+        "take a look",
+        "look at",
+        "overview of",
+        "give me an overview",
+        "tell me about",
+        "walk me through",
+        "explain how",
+        "what is in",
+        "whats in",
+        "what's in",
+    ]
+    .iter()
+    .any(|cue| lower.contains(cue))
 }
 
 #[must_use]
@@ -73,6 +190,7 @@ pub fn has_consult_cue(prompt: &str) -> bool {
 pub struct HybridOrchestrator {
     pub config: DevcodeConfig,
     pub ox: OxRuntime,
+    pub repo_cache: RepoExplorationCache,
     pub local: OllamaProvider,
     pub cloud: Option<Box<dyn ModelProvider>>,
     pub tools: ToolExecutor,
@@ -80,6 +198,7 @@ pub struct HybridOrchestrator {
     pub session_recorder: LocalSessionRecorder,
     pub history: Vec<Message>,
     tool_step_counter: usize,
+    seen_whisper_ids: HashSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -89,25 +208,85 @@ pub struct TurnReport {
     pub model_used: String,
     pub escalated_to_cloud: bool,
     pub whispers: Vec<String>,
+    pub elapsed_ms: u64,
+    pub usage: TokenUsage,
+    pub streamed_answer: bool,
+}
+
+struct ThinkingOnlySink<'a>(&'a dyn EventSink);
+
+impl EventSink for ThinkingOnlySink<'_> {
+    fn on_event(&self, event: TurnEvent) {
+        if !matches!(event, TurnEvent::ContentDelta(_)) {
+            self.0.on_event(event);
+        }
+    }
+}
+
+struct ContentTrackingSink<'a> {
+    inner: &'a dyn EventSink,
+    emitted_content: AtomicBool,
+}
+
+impl<'a> ContentTrackingSink<'a> {
+    fn new(inner: &'a dyn EventSink) -> Self {
+        Self {
+            inner,
+            emitted_content: AtomicBool::new(false),
+        }
+    }
+
+    fn did_emit_content(&self) -> bool {
+        self.emitted_content.load(Ordering::Relaxed)
+    }
+}
+
+impl EventSink for ContentTrackingSink<'_> {
+    fn on_event(&self, event: TurnEvent) {
+        if let TurnEvent::ContentDelta(ref s) = event {
+            if !s.is_empty() {
+                self.emitted_content.store(true, Ordering::Relaxed);
+            }
+        }
+        self.inner.on_event(event);
+    }
 }
 
 impl HybridOrchestrator {
     pub async fn initialize(config: DevcodeConfig, ox: OxRuntime) -> Result<Self> {
         let repo_root = ox.repo_root().to_path_buf();
+        let mut repo_cache = RepoExplorationCache::load_or_refresh(&repo_root);
         let local = build_local_ollama_provider(&config);
         let cloud = resolve_cloud_provider(&config);
         let tools = ToolExecutor::new(repo_root.clone(), ox.clone(), config.sandbox_bash);
+
+        let head_sha = read_git_head_sha(&repo_root);
+        let ox_insights = if let Some(ref sha) = head_sha {
+            if let Some(cached) = repo_cache.cached_insights_for_head(sha) {
+                Some(cached)
+            } else if ox.is_active() {
+                let fresh = ox.fetch_insights_digest().await;
+                if let Some(ref digest) = fresh {
+                    repo_cache.store_insights_for_head(sha.clone(), digest.clone());
+                }
+                fresh
+            } else {
+                None
+            }
+        } else if ox.is_active() {
+            ox.fetch_insights_digest().await
+        } else {
+            None
+        };
 
         let prompt_ctx = PromptContext {
             cwd: repo_root.display().to_string(),
             ox_active: ox.is_active(),
             ox_worker_digest: ox.worker_digest(),
             ox_full_context: ox.full_architect_context(),
-            repo_agents_md: if ox.is_active() {
-                None
-            } else {
-                PromptContext::load_standalone_agents_md(&repo_root)
-            },
+            repo_agents_md: PromptContext::load_standalone_agents_md(&repo_root),
+            repo_map: Some(repo_cache.render_compact_repo_map(3_800)),
+            ox_insights,
         };
 
         let session_recorder = LocalSessionRecorder::create()?;
@@ -116,6 +295,7 @@ impl HybridOrchestrator {
         Ok(Self {
             config,
             ox,
+            repo_cache,
             local,
             cloud,
             tools,
@@ -123,56 +303,242 @@ impl HybridOrchestrator {
             session_recorder,
             history: vec![Message::system(builder_sys)],
             tool_step_counter: 0,
+            seen_whisper_ids: HashSet::new(),
         })
+    }
+
+    /// Explicitly refreshes the structural exploration cache and updates the pinned system map.
+    pub fn refresh_repo_map(&mut self) {
+        let _ = self.repo_cache.refresh_incremental();
+        self.prompt_ctx.repo_map = Some(self.repo_cache.render_compact_repo_map(3_800));
+        if !self.history.is_empty() {
+            self.history[0] = Message::system(build_system_prompt(
+                AgentRoleProfile::Builder,
+                &self.prompt_ctx,
+            ));
+        }
     }
 
     pub fn compact_history(&mut self) {
         self.history = compact_messages(&self.history, 8);
     }
 
+    /// Clears conversation history while preserving the system prompt at index 0.
+    pub fn clear_history(&mut self) {
+        let system = self
+            .history
+            .first()
+            .filter(|m| m.role == Role::System)
+            .cloned();
+        self.history.clear();
+        if let Some(sys) = system {
+            self.history.push(sys);
+        }
+    }
+
+    #[must_use]
+    pub fn estimated_context_tokens(&self) -> u64 {
+        estimate_history_tokens(&self.history)
+    }
+
+    #[must_use]
+    pub fn history_checkpoint(&self) -> usize {
+        self.history.len()
+    }
+
+    /// Rolls back any uncommitted or unpaired messages pushed after `checkpoint`
+    /// when an in-flight turn is cancelled via `Esc` or `Ctrl+C`.
+    pub fn rollback_interrupted_turn(&mut self, checkpoint: usize) {
+        let safe_len = checkpoint.max(1).min(self.history.len());
+        self.history.truncate(safe_len);
+    }
+
+    fn recent_dialogue_context(&self) -> Vec<Message> {
+        let mut pairs: Vec<Message> = self
+            .history
+            .iter()
+            .filter(|m| {
+                matches!(m.role, Role::User | Role::Assistant)
+                    && m.tool_calls.is_empty()
+                    && !m.content.trim().is_empty()
+            })
+            .cloned()
+            .collect();
+        if pairs.len() > 6 {
+            pairs = pairs.split_off(pairs.len() - 6);
+        }
+        pairs
+    }
+
     /// Runs an isolated, read-only Scout sub-loop on `inkling-2-mini-64k` (`think: low`)
     /// so cloud subscriptions never burn quota hunting through files.
     pub async fn run_scout(&self, question: &str) -> Result<String> {
-        let sys = build_system_prompt(AgentRoleProfile::Scout, &self.prompt_ctx);
-        let mut msgs = vec![Message::system(sys), Message::user(question)];
-        let defs = ToolExecutor::scout_definitions();
+        self.run_scout_with_sink(question, &NoopEventSink).await
+    }
 
-        for _ in 0..6 {
+    pub async fn run_scout_with_sink(
+        &self,
+        question: &str,
+        sink: &dyn EventSink,
+    ) -> Result<String> {
+        let (ans, _, _) = self.run_scout_tracked(question, &[], sink).await?;
+        Ok(ans)
+    }
+
+    async fn run_scout_tracked(
+        &self,
+        question: &str,
+        prior_dialogue: &[Message],
+        sink: &dyn EventSink,
+    ) -> Result<(String, TokenUsage, bool)> {
+        let sys = build_system_prompt(AgentRoleProfile::Scout, &self.prompt_ctx);
+        let mut enriched_q = question.to_string();
+        if let Some(targets) = self.repo_cache.match_relevant_targets(question, 5) {
+            enriched_q.push_str(&format!(
+                "\n\n<relevant_cached_symbols>\n{targets}\n</relevant_cached_symbols>"
+            ));
+        }
+        if let Some(notes) = self.repo_cache.render_valid_notes(800) {
+            enriched_q.push_str(&format!(
+                "\n\n<cached_exploration>\n{notes}\n</cached_exploration>"
+            ));
+        }
+
+        let mut msgs = Vec::with_capacity(prior_dialogue.len() + 2);
+        msgs.push(Message::system(sys));
+        msgs.extend_from_slice(prior_dialogue);
+        msgs.push(Message::user(enriched_q));
+        let defs = ToolExecutor::scout_definitions();
+        let mut total_usage = TokenUsage::default();
+        let max_steps = self.config.scout_max_steps.max(3);
+
+        let max_ctx_tokens = u64::try_from(self.config.local_num_ctx).unwrap_or(98_304);
+
+        for step in 0..max_steps {
+            let est_input_tokens = estimate_history_tokens(&msgs);
+            sink.on_event(TurnEvent::ModelTurnStarted {
+                role_label: "Scout".to_string(),
+                model: self.local.model_id().to_string(),
+                think: self.config.scout_think,
+                is_cloud: false,
+                step: step + 1,
+                max_steps,
+                est_input_tokens,
+                max_ctx_tokens,
+            });
+            let step_start = Instant::now();
+            let tracker = ContentTrackingSink::new(sink);
             let resp = self
                 .local
-                .complete(CompletionRequest {
-                    messages: msgs.clone(),
-                    tools: defs.clone(),
-                    think: self.config.scout_think,
-                    temperature: Some(0.1),
-                })
+                .complete_streaming(
+                    CompletionRequest {
+                        messages: msgs.clone(),
+                        tools: defs.clone(),
+                        think: self.config.scout_think,
+                        temperature: Some(0.1),
+                    },
+                    &tracker,
+                )
                 .await?;
+            let step_ms = u64::try_from(step_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            total_usage.input_tokens += resp.usage.input_tokens;
+            total_usage.output_tokens += resp.usage.output_tokens;
+
+            sink.on_event(TurnEvent::ModelTurnFinished {
+                thinking_chars: resp.thinking.as_ref().map_or(0, String::len),
+                elapsed_ms: step_ms,
+                has_tool_calls: !resp.tool_calls.is_empty(),
+                usage: resp.usage.clone(),
+            });
 
             if resp.tool_calls.is_empty() {
-                return Ok(resp.content);
+                if !resp.content.trim().is_empty() {
+                    return Ok((resp.content, total_usage, tracker.did_emit_content()));
+                }
+                msgs.push(Message::user(
+                    "Summarize your findings clearly and concisely.",
+                ));
+                break;
             }
 
             msgs.push(Message::assistant(
                 resp.content.clone(),
                 resp.tool_calls.clone(),
             ));
-            for tc in &resp.tool_calls {
+            for (idx, tc) in resp.tool_calls.iter().enumerate() {
+                let summary = summarize_tool_call(tc);
+                sink.on_event(TurnEvent::ToolStarted {
+                    call_id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    summary: summary.clone(),
+                });
+                let tool_start = Instant::now();
                 let out = self.tools.execute(tc).await;
-                msgs.push(Message::tool_result(&tc.id, &tc.name, out.output));
+                let tool_ms = u64::try_from(tool_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let out_bytes = out.output.len();
+                let out_lines = out.output.lines().count();
+                sink.on_event(TurnEvent::ToolFinished {
+                    call_id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    summary,
+                    elapsed_ms: tool_ms,
+                    is_error: out.is_error,
+                    is_verification_failure: out.is_verification_failure,
+                    output_bytes: out_bytes,
+                    output_lines: out_lines,
+                });
+                let mut tool_output = out.output;
+                if step + 2 == max_steps && idx + 1 == resp.tool_calls.len() {
+                    tool_output.push_str(
+                        "\n[Note: 1 exploration step left — gather only what is strictly needed or answer now.]",
+                    );
+                }
+                msgs.push(Message::tool_result(&tc.id, &tc.name, tool_output));
             }
         }
 
         // Request final synthesis without tools if step cap reached
+        let synth_est = estimate_history_tokens(&msgs);
+        sink.on_event(TurnEvent::ModelTurnStarted {
+            role_label: "Scout".to_string(),
+            model: self.local.model_id().to_string(),
+            think: ThinkLevel::Low,
+            is_cloud: false,
+            step: max_steps,
+            max_steps,
+            est_input_tokens: synth_est,
+            max_ctx_tokens,
+        });
+        let step_start = Instant::now();
+        let tracker = ContentTrackingSink::new(sink);
         let final_resp = self
             .local
-            .complete(CompletionRequest {
-                messages: msgs,
-                tools: Vec::new(),
-                think: ThinkLevel::Low,
-                temperature: Some(0.1),
-            })
+            .complete_streaming(
+                CompletionRequest {
+                    messages: msgs,
+                    tools: Vec::new(),
+                    think: ThinkLevel::Low,
+                    temperature: Some(0.1),
+                },
+                &tracker,
+            )
             .await?;
-        Ok(final_resp.content)
+        let step_ms = u64::try_from(step_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        total_usage.input_tokens += final_resp.usage.input_tokens;
+        total_usage.output_tokens += final_resp.usage.output_tokens;
+        sink.on_event(TurnEvent::ModelTurnFinished {
+            thinking_chars: final_resp.thinking.as_ref().map_or(0, String::len),
+            elapsed_ms: step_ms,
+            has_tool_calls: false,
+            usage: final_resp.usage,
+        });
+        let streamed = tracker.did_emit_content();
+        let final_text = if final_resp.content.trim().is_empty() {
+            final_resp.thinking.unwrap_or_default()
+        } else {
+            final_resp.content
+        };
+        Ok((final_text, total_usage, streamed))
     }
 
     /// Adaptive Ox-First Plan Creation:
@@ -183,11 +549,30 @@ impl HybridOrchestrator {
     /// 4. Persists to SageOx Ledger (`plan.html` / `plan.md`) when `OxMode::Active`,
     ///    or `.devcode/plans/<slug>.md` when `Standalone`!
     pub async fn create_adaptive_plan(&self, topic: &str) -> Result<(PlanSpec, SavedPlanReceipt)> {
+        self.create_adaptive_plan_with_sink(topic, &NoopEventSink)
+            .await
+    }
+
+    pub async fn create_adaptive_plan_with_sink(
+        &self,
+        topic: &str,
+        sink: &dyn EventSink,
+    ) -> Result<(PlanSpec, SavedPlanReceipt)> {
+        if self.ox.is_active() {
+            sink.on_event(TurnEvent::PhaseStarted {
+                label: "Enriching plan with SageOx team context".to_string(),
+            });
+        }
         let enrichment = self.ox.enrich_plan(topic, &[]).await;
+
+        let quiet_sink = ThinkingOnlySink(sink);
         let scout_brief = self
-            .run_scout(&format!(
-                "Identify files, key types, and architecture relevant to planning: {topic}"
-            ))
+            .run_scout_with_sink(
+                &format!(
+                    "Identify files, key types, and architecture relevant to planning: {topic}"
+                ),
+                &quiet_sink,
+            )
             .await
             .unwrap_or_else(|_| "(scout skipped — local model unavailable)".to_string());
 
@@ -206,29 +591,83 @@ Respond ONLY with a valid JSON object matching this schema:\n\
         );
 
         let raw_plan_json = if let Some(cloud) = &self.cloud {
+            if self.ox.is_active() {
+                sink.on_event(TurnEvent::PhaseStarted {
+                    label: "Redacting secrets before Cloud Architect synthesis".to_string(),
+                });
+            }
             let redacted_sys = self.ox.redact_before_cloud(&architect_sys).await;
             let redacted_user = self.ox.redact_before_cloud(&plan_prompt).await;
-            cloud
-                .complete(CompletionRequest {
-                    messages: vec![Message::system(redacted_sys), Message::user(redacted_user)],
-                    tools: Vec::new(),
-                    think: ThinkLevel::High,
-                    temperature: Some(0.2),
-                })
-                .await?
-                .content
+            let plan_msgs = vec![Message::system(redacted_sys), Message::user(redacted_user)];
+            let plan_est = estimate_history_tokens(&plan_msgs);
+            sink.on_event(TurnEvent::ModelTurnStarted {
+                role_label: "Architect".to_string(),
+                model: format!("{} ({})", cloud.name(), cloud.model_id()),
+                think: ThinkLevel::High,
+                is_cloud: true,
+                step: 1,
+                max_steps: 1,
+                est_input_tokens: plan_est,
+                max_ctx_tokens: 0,
+            });
+            let step_start = Instant::now();
+            let resp = cloud
+                .complete_streaming(
+                    CompletionRequest {
+                        messages: plan_msgs,
+                        tools: Vec::new(),
+                        think: ThinkLevel::High,
+                        temperature: Some(0.2),
+                    },
+                    &quiet_sink,
+                )
+                .await?;
+            sink.on_event(TurnEvent::ModelTurnFinished {
+                thinking_chars: resp.thinking.as_ref().map_or(0, String::len),
+                elapsed_ms: u64::try_from(step_start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                has_tool_calls: false,
+                usage: resp.usage,
+            });
+            resp.content
         } else {
-            self.local
-                .complete(CompletionRequest {
-                    messages: vec![Message::system(architect_sys), Message::user(plan_prompt)],
-                    tools: Vec::new(),
-                    think: ThinkLevel::XHigh,
-                    temperature: Some(0.2),
-                })
-                .await?
-                .content
+            let plan_msgs = vec![Message::system(architect_sys), Message::user(plan_prompt)];
+            let plan_est = estimate_history_tokens(&plan_msgs);
+            let max_ctx_tokens = u64::try_from(self.config.local_num_ctx).unwrap_or(98_304);
+            sink.on_event(TurnEvent::ModelTurnStarted {
+                role_label: "Architect".to_string(),
+                model: self.local.model_id().to_string(),
+                think: ThinkLevel::XHigh,
+                is_cloud: false,
+                step: 1,
+                max_steps: 1,
+                est_input_tokens: plan_est,
+                max_ctx_tokens,
+            });
+            let step_start = Instant::now();
+            let resp = self
+                .local
+                .complete_streaming(
+                    CompletionRequest {
+                        messages: plan_msgs,
+                        tools: Vec::new(),
+                        think: ThinkLevel::XHigh,
+                        temperature: Some(0.2),
+                    },
+                    &quiet_sink,
+                )
+                .await?;
+            sink.on_event(TurnEvent::ModelTurnFinished {
+                thinking_chars: resp.thinking.as_ref().map_or(0, String::len),
+                elapsed_ms: u64::try_from(step_start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                has_tool_calls: false,
+                usage: resp.usage,
+            });
+            resp.content
         };
 
+        sink.on_event(TurnEvent::PhaseStarted {
+            label: "Saving plan artifact".to_string(),
+        });
         let spec = parse_plan_spec(topic, &raw_plan_json);
         let receipt = self
             .ox
@@ -241,8 +680,18 @@ Respond ONLY with a valid JSON object matching this schema:\n\
 
     /// Executes a user turn through the 3-tier hybrid router with automatic 2-strike cloud escalation.
     pub async fn run_turn(&mut self, user_input: &str) -> Result<TurnReport> {
+        self.run_turn_with_sink(user_input, &NoopEventSink).await
+    }
+
+    pub async fn run_turn_with_sink(
+        &mut self,
+        user_input: &str,
+        sink: &dyn EventSink,
+    ) -> Result<TurnReport> {
+        let turn_start = Instant::now();
         let route = classify_prompt(user_input);
         let mut whispers = Vec::new();
+        let mut total_usage = TokenUsage::default();
 
         if route == TaskRouteKind::PlanFirst {
             let clean_topic = user_input.trim_start_matches("/plan").trim();
@@ -251,23 +700,49 @@ Respond ONLY with a valid JSON object matching this schema:\n\
             } else {
                 clean_topic
             };
-            let (spec, receipt) = self.create_adaptive_plan(topic).await?;
+            let (spec, receipt) = self.create_adaptive_plan_with_sink(topic, sink).await?;
             let formatted = format_plan_receipt(&spec, &receipt);
+            let model_used = self
+                .cloud
+                .as_ref()
+                .map(|c| format!("{} ({})", c.name(), c.model_id()))
+                .unwrap_or_else(|| format!("ollama-local ({})", self.local.model_id()));
+
+            let u_msg = Message::user(user_input);
+            let a_msg = Message::assistant(formatted.clone(), Vec::new());
+            let _ = self.session_recorder.append(&u_msg, None);
+            let _ = self.session_recorder.append(&a_msg, Some(&model_used));
+            self.history.push(u_msg);
+            self.history.push(a_msg);
+
             return Ok(TurnReport {
                 answer: formatted,
                 route,
-                model_used: self
-                    .cloud
-                    .as_ref()
-                    .map(|c| format!("{} ({})", c.name(), c.model_id()))
-                    .unwrap_or_else(|| format!("ollama-local ({})", self.local.model_id())),
+                model_used,
                 escalated_to_cloud: self.cloud.is_some(),
                 whispers,
+                elapsed_ms: u64::try_from(turn_start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                usage: total_usage,
+                streamed_answer: false,
             });
         }
 
         if route == TaskRouteKind::ScoutOnly {
-            let answer = self.run_scout(user_input).await?;
+            let _ = self.repo_cache.refresh_incremental();
+            let prior = self.recent_dialogue_context();
+            let (answer, usage, streamed_answer) =
+                self.run_scout_tracked(user_input, &prior, sink).await?;
+            self.repo_cache.record_exploration_note(user_input, &answer);
+
+            let u_msg = Message::user(user_input);
+            let a_msg = Message::assistant(answer.clone(), Vec::new());
+            let _ = self.session_recorder.append(&u_msg, None);
+            let _ = self
+                .session_recorder
+                .append(&a_msg, Some(self.local.model_id()));
+            self.history.push(u_msg);
+            self.history.push(a_msg);
+
             return Ok(TurnReport {
                 answer,
                 route,
@@ -278,12 +753,31 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                 ),
                 escalated_to_cloud: false,
                 whispers,
+                elapsed_ms: u64::try_from(turn_start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                usage,
+                streamed_answer,
             });
         }
 
-        // Consult-first pre-turn check when `OxMode::Active`
+        // Refresh incremental file/symbol cache (~2ms) and attach matched file+line targets
+        let _ = self.repo_cache.refresh_incremental();
         let mut enriched_input = user_input.to_string();
+        if let Some(targets) = self.repo_cache.match_relevant_targets(user_input, 6) {
+            enriched_input.push_str(&format!(
+                "\n\n<relevant_cached_symbols>\n{targets}\n</relevant_cached_symbols>"
+            ));
+        }
+        if let Some(notes) = self.repo_cache.render_valid_notes(800) {
+            enriched_input.push_str(&format!(
+                "\n\n<cached_exploration>\n{notes}\n</cached_exploration>"
+            ));
+        }
+
+        // Consult-first pre-turn check when `OxMode::Active`
         if self.ox.is_active() && has_consult_cue(user_input) {
+            sink.on_event(TurnEvent::PhaseStarted {
+                label: "Consulting SageOx team memory".to_string(),
+            });
             if let Some(mem_hits) = self.ox.consult_team_memory(user_input).await {
                 enriched_input.push_str(&format!(
                     "\n\n<sageox_consult_hits>\n{mem_hits}\n</sageox_consult_hits>"
@@ -291,34 +785,83 @@ Respond ONLY with a valid JSON object matching this schema:\n\
             }
         }
 
-        // Publish WIP murmur at start of builder work
-        if self.ox.is_active() {
-            let summary: String = user_input.chars().take(160).collect();
-            let _ = self
-                .ox
-                .publish_murmur("wip", &format!("devcode working on: {summary}"), &[])
-                .await;
-        }
-
         let user_msg = Message::user(enriched_input);
         let _ = self.session_recorder.append(&user_msg, None);
         self.history.push(user_msg);
 
+        // Reset per-turn duplicate-read slice tracker so new turns always read fresh content
+        self.tools.read_tracker.clear_turn_slices();
+
         let defs = ToolExecutor::builder_definitions();
         let mut consecutive_verif_failures = 0usize;
+        let mut consecutive_read_steps = 0usize;
+        let mut has_edited = false;
         let mut escalated = false;
-        let mut current_think = self.config.builder_think;
+        let mut published_wip_murmur = false;
+        let mut last_step_think = self.config.builder_think;
+        let max_steps = self.config.builder_max_steps.max(4);
+        let max_ctx_tokens = u64::try_from(self.config.local_num_ctx).unwrap_or(98_304);
+        let soft_compact_threshold = 42_000u64.min((max_ctx_tokens * 60) / 100);
 
-        for _step in 0..14 {
+        for step in 0..max_steps {
+            let mut est_tokens = estimate_history_tokens(&self.history);
+            if est_tokens > soft_compact_threshold {
+                let (compacted, compacted_count) = compact_stale_tool_outputs(&self.history, 4);
+                if compacted_count > 0 {
+                    let after_tokens = estimate_history_tokens(&compacted);
+                    self.history = compacted;
+                    sink.on_event(TurnEvent::ContextCompacted {
+                        before_tokens: est_tokens,
+                        after_tokens,
+                        compacted_count,
+                    });
+                    est_tokens = after_tokens;
+                }
+            }
+
+            let step_think = select_builder_step_think(
+                self.config.builder_think,
+                step,
+                has_edited,
+                consecutive_verif_failures,
+                est_tokens,
+            );
+            last_step_think = step_think;
+
+            sink.on_event(TurnEvent::ModelTurnStarted {
+                role_label: "Builder".to_string(),
+                model: self.local.model_id().to_string(),
+                think: step_think,
+                is_cloud: false,
+                step: step + 1,
+                max_steps,
+                est_input_tokens: est_tokens,
+                max_ctx_tokens,
+            });
+            let step_start = Instant::now();
+            let tracker = ContentTrackingSink::new(sink);
             let resp = self
                 .local
-                .complete(CompletionRequest {
-                    messages: self.history.clone(),
-                    tools: defs.clone(),
-                    think: current_think,
-                    temperature: Some(0.1),
-                })
+                .complete_streaming(
+                    CompletionRequest {
+                        messages: self.history.clone(),
+                        tools: defs.clone(),
+                        think: step_think,
+                        temperature: Some(0.1),
+                    },
+                    &tracker,
+                )
                 .await?;
+            let step_ms = u64::try_from(step_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            total_usage.input_tokens += resp.usage.input_tokens;
+            total_usage.output_tokens += resp.usage.output_tokens;
+
+            sink.on_event(TurnEvent::ModelTurnFinished {
+                thinking_chars: resp.thinking.as_ref().map_or(0, String::len),
+                elapsed_ms: step_ms,
+                has_tool_calls: !resp.tool_calls.is_empty(),
+                usage: resp.usage.clone(),
+            });
 
             let assistant_msg = Message::assistant(resp.content.clone(), resp.tool_calls.clone());
             let _ = self
@@ -327,40 +870,134 @@ Respond ONLY with a valid JSON object matching this schema:\n\
             self.history.push(assistant_msg);
 
             if resp.tool_calls.is_empty() {
+                let streamed = tracker.did_emit_content();
+                let answer = if resp.content.trim().is_empty() {
+                    resp.thinking.unwrap_or_default()
+                } else {
+                    resp.content
+                };
                 return Ok(TurnReport {
-                    answer: resp.content,
+                    answer,
                     route,
-                    model_used: format!("{} (think={})", resp.model, current_think.as_ollama_str()),
+                    model_used: format!("{} (think={})", resp.model, step_think.as_ollama_str()),
                     escalated_to_cloud: escalated,
                     whispers,
+                    elapsed_ms: u64::try_from(turn_start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    usage: total_usage,
+                    streamed_answer: streamed,
                 });
             }
 
-            for tc in &resp.tool_calls {
+            if !published_wip_murmur && self.ox.is_active() {
+                published_wip_murmur = true;
+                let summary: String = user_input.chars().take(160).collect();
+                let _ = self
+                    .ox
+                    .publish_murmur("wip", &format!("devcode working on: {summary}"), &[])
+                    .await;
+            }
+
+            let step_had_mutation = resp
+                .tool_calls
+                .iter()
+                .any(|tc| matches!(tc.name.as_str(), "edit_file" | "write_file"));
+            if step_had_mutation {
+                has_edited = true;
+                consecutive_read_steps = 0;
+            } else {
+                consecutive_read_steps += 1;
+            }
+
+            let call_count = resp.tool_calls.len();
+            for (tc_idx, tc) in resp.tool_calls.iter().enumerate() {
+                let summary = summarize_tool_call(tc);
+                sink.on_event(TurnEvent::ToolStarted {
+                    call_id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    summary: summary.clone(),
+                });
+                let tool_start = Instant::now();
                 let out = self.tools.execute(tc).await;
+                let tool_ms = u64::try_from(tool_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let out_bytes = out.output.len();
+                let out_lines = out.output.lines().count();
+                sink.on_event(TurnEvent::ToolFinished {
+                    call_id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    summary,
+                    elapsed_ms: tool_ms,
+                    is_error: out.is_error,
+                    is_verification_failure: out.is_verification_failure,
+                    output_bytes: out_bytes,
+                    output_lines: out_lines,
+                });
+
                 if out.is_verification_failure {
                     consecutive_verif_failures += 1;
                 } else if tc.name == "bash" && !out.is_error {
                     consecutive_verif_failures = 0;
                 }
+                if !out.is_error && matches!(tc.name.as_str(), "edit_file" | "write_file" | "bash")
+                {
+                    let _ = self.repo_cache.refresh_incremental();
+                }
 
-                let tool_msg = Message::tool_result(&tc.id, &tc.name, out.output);
-                let _ = self.session_recorder.append(&tool_msg, None);
-                self.history.push(tool_msg);
+                let mut tool_output = out.output;
 
                 self.tool_step_counter += 1;
                 if self.tool_step_counter.is_multiple_of(10) {
-                    if let Some(w) = self.ox.heartbeat().await {
-                        whispers.push(w);
+                    let entries = self.ox.heartbeat_entries().await;
+                    let mut coworker_notes = Vec::new();
+                    for entry in entries {
+                        if !entry.id.is_empty() && !self.seen_whisper_ids.insert(entry.id.clone()) {
+                            continue;
+                        }
+                        sink.on_event(TurnEvent::Whisper(entry.message.clone()));
+                        whispers.push(entry.message.clone());
+                        if entry.is_coworker {
+                            coworker_notes.push(entry.message);
+                        }
+                    }
+                    if !coworker_notes.is_empty() {
+                        tool_output.push_str(&format!(
+                            "\n[SageOx coworker whisper: {}]",
+                            coworker_notes.join(" | ")
+                        ));
                     }
                 }
+
+                if tc_idx + 1 == call_count {
+                    if !has_edited && consecutive_read_steps == 7 {
+                        let cur_k = estimate_history_tokens(&self.history) / 1000;
+                        tool_output.push_str(&format!(
+                            "\n[Builder pacing note: You have spent 7 consecutive steps reading (~{cur_k}k tokens in context). Start implementing with `edit_file`/`write_file` using the context gathered, or summarize blockers if you need clarification.]"
+                        ));
+                    }
+                    if step + 2 == max_steps {
+                        tool_output.push_str(
+                            "\n[Note: 1 tool step remaining in this turn — finish verification or prepare to summarize your progress.]",
+                        );
+                    }
+                }
+
+                let tool_msg = Message::tool_result(&tc.id, &tc.name, tool_output);
+                let _ = self.session_recorder.append(&tool_msg, None);
+                self.history.push(tool_msg);
             }
 
             // 2-Strike Escalation to Cloud Subscription Architect
             if consecutive_verif_failures >= self.config.max_local_retries && !escalated {
-                current_think = ThinkLevel::XHigh;
                 if let Some(cloud) = &self.cloud {
-                    if let Ok(guidance) = self.request_cloud_escalation(cloud.as_ref()).await {
+                    let cloud_label = format!("{} ({})", cloud.name(), cloud.model_id());
+                    sink.on_event(TurnEvent::Escalating {
+                        reason: format!(
+                            "{} consecutive verification failures",
+                            consecutive_verif_failures
+                        ),
+                        cloud_provider: cloud_label,
+                    });
+                    if let Ok(guidance) = self.request_cloud_escalation(cloud.as_ref(), sink).await
+                    {
                         escalated = true;
                         consecutive_verif_failures = 0;
                         self.history.push(Message::user(format!(
@@ -371,10 +1008,79 @@ Respond ONLY with a valid JSON object matching this schema:\n\
             }
         }
 
-        anyhow::bail!("reached maximum tool iterations (14) for this turn")
+        // Graceful tool-free synthesis if `max_steps` was reached without a final text turn
+        let mut synth_msgs = self.history.clone();
+        synth_msgs.push(Message::user(
+            "You have reached the tool step limit for this turn. Do not call any more tools. Clearly summarize what you found or completed so far, citing relevant file paths and any remaining next steps.",
+        ));
+        let synth_est = estimate_history_tokens(&synth_msgs);
+        sink.on_event(TurnEvent::ModelTurnStarted {
+            role_label: "Builder".to_string(),
+            model: self.local.model_id().to_string(),
+            think: ThinkLevel::Low,
+            is_cloud: false,
+            step: max_steps,
+            max_steps,
+            est_input_tokens: synth_est,
+            max_ctx_tokens,
+        });
+        let step_start = Instant::now();
+        let tracker = ContentTrackingSink::new(sink);
+        let final_resp = self
+            .local
+            .complete_streaming(
+                CompletionRequest {
+                    messages: synth_msgs,
+                    tools: Vec::new(),
+                    think: ThinkLevel::Low,
+                    temperature: Some(0.1),
+                },
+                &tracker,
+            )
+            .await?;
+        let step_ms = u64::try_from(step_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        total_usage.input_tokens += final_resp.usage.input_tokens;
+        total_usage.output_tokens += final_resp.usage.output_tokens;
+        sink.on_event(TurnEvent::ModelTurnFinished {
+            thinking_chars: final_resp.thinking.as_ref().map_or(0, String::len),
+            elapsed_ms: step_ms,
+            has_tool_calls: false,
+            usage: final_resp.usage,
+        });
+
+        let streamed = tracker.did_emit_content();
+        let answer = if final_resp.content.trim().is_empty() {
+            final_resp.thinking.unwrap_or_default()
+        } else {
+            final_resp.content
+        };
+        let final_assistant = Message::assistant(answer.clone(), Vec::new());
+        let _ = self
+            .session_recorder
+            .append(&final_assistant, Some(&final_resp.model));
+        self.history.push(final_assistant);
+
+        Ok(TurnReport {
+            answer,
+            route,
+            model_used: format!(
+                "{} (think={})",
+                final_resp.model,
+                last_step_think.as_ollama_str()
+            ),
+            escalated_to_cloud: escalated,
+            whispers,
+            elapsed_ms: u64::try_from(turn_start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            usage: total_usage,
+            streamed_answer: streamed,
+        })
     }
 
-    async fn request_cloud_escalation(&self, cloud: &dyn ModelProvider) -> Result<String> {
+    async fn request_cloud_escalation(
+        &self,
+        cloud: &dyn ModelProvider,
+        sink: &dyn EventSink,
+    ) -> Result<String> {
         let sys = build_system_prompt(AgentRoleProfile::Architect, &self.prompt_ctx);
         let recent_tail: String = self
             .history
@@ -386,24 +1092,119 @@ Respond ONLY with a valid JSON object matching this schema:\n\
             .collect::<Vec<_>>()
             .join("\n\n");
 
+        if self.ox.is_active() {
+            sink.on_event(TurnEvent::PhaseStarted {
+                label: "Redacting context before Cloud Lead escalation".to_string(),
+            });
+        }
         let redacted_sys = self.ox.redact_before_cloud(&sys).await;
         let redacted_tail = self.ox.redact_before_cloud(&recent_tail).await;
 
+        let esc_msgs = vec![
+            Message::system(redacted_sys),
+            Message::user(format!(
+                "Local Builder (`inkling-2-mini-64k`) failed verification twice. Diagnose the root cause and provide exact, minimal fix steps:\n\n{redacted_tail}"
+            )),
+        ];
+        let esc_est = estimate_history_tokens(&esc_msgs);
+        let quiet_sink = ThinkingOnlySink(sink);
+        sink.on_event(TurnEvent::ModelTurnStarted {
+            role_label: "Cloud Lead".to_string(),
+            model: format!("{} ({})", cloud.name(), cloud.model_id()),
+            think: ThinkLevel::High,
+            is_cloud: true,
+            step: 1,
+            max_steps: 1,
+            est_input_tokens: esc_est,
+            max_ctx_tokens: 0,
+        });
+        let step_start = Instant::now();
         let resp = cloud
-            .complete(CompletionRequest {
-                messages: vec![
-                    Message::system(redacted_sys),
-                    Message::user(format!(
-                        "Local Builder (`inkling-2-mini-64k`) failed verification twice. Diagnose the root cause and provide exact, minimal fix steps:\n\n{redacted_tail}"
-                    )),
-                ],
-                tools: Vec::new(),
-                think: ThinkLevel::High,
-                temperature: Some(0.1),
-            })
+            .complete_streaming(
+                CompletionRequest {
+                    messages: esc_msgs,
+                    tools: Vec::new(),
+                    think: ThinkLevel::High,
+                    temperature: Some(0.1),
+                },
+                &quiet_sink,
+            )
             .await?;
+        sink.on_event(TurnEvent::ModelTurnFinished {
+            thinking_chars: resp.thinking.as_ref().map_or(0, String::len),
+            elapsed_ms: u64::try_from(step_start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            has_tool_calls: false,
+            usage: resp.usage,
+        });
 
         Ok(resp.content)
+    }
+}
+
+fn summarize_tool_call(tc: &ToolCall) -> String {
+    let args = &tc.arguments;
+    match tc.name.as_str() {
+        "list_files" => args
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(".")
+            .to_string(),
+        "read_file" => {
+            let path = args
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("?");
+            let start = args.get("start_line").and_then(serde_json::Value::as_u64);
+            let end = args.get("end_line").and_then(serde_json::Value::as_u64);
+            match (start, end) {
+                (Some(s), Some(e)) => format!("{path}:{s}-{e}"),
+                (Some(s), None) => format!("{path}:{s}+"),
+                _ => path.to_string(),
+            }
+        }
+        "edit_file" | "write_file" => args
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("?")
+            .to_string(),
+        "search_code" => {
+            let q = args
+                .get("query")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let mode = args
+                .get("mode")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("search");
+            if mode == "search" {
+                format!("\"{}\"", collapse_inline(q, 42))
+            } else {
+                format!("{mode} \"{}\"", collapse_inline(q, 36))
+            }
+        }
+        "bash" => {
+            let cmd = args
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            format!("`{}`", collapse_inline(cmd, 54))
+        }
+        _ => String::new(),
+    }
+}
+
+fn collapse_inline(s: &str, max_chars: usize) -> String {
+    let collapsed: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = collapsed.chars().count();
+    if count <= max_chars {
+        collapsed
+    } else {
+        let head: String = collapsed
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
+        format!("{head}…")
     }
 }
 
@@ -501,6 +1302,55 @@ fn format_plan_receipt(spec: &PlanSpec, receipt: &SavedPlanReceipt) -> String {
     )
 }
 
+/// Selects per-step thinking effort for local `Builder` turns to avoid multi-minute
+/// reasoning monologues on routine read/search steps at high KV-cache depth while
+/// preserving full `High`/`XHigh` reasoning for initial planning, edits, and failure recovery.
+#[must_use]
+pub fn select_builder_step_think(
+    configured: ThinkLevel,
+    step: usize,
+    has_edited: bool,
+    consecutive_verif_failures: usize,
+    est_input_tokens: u64,
+) -> ThinkLevel {
+    if consecutive_verif_failures >= 2 {
+        return ThinkLevel::XHigh;
+    }
+    if consecutive_verif_failures == 1 {
+        return match configured {
+            ThinkLevel::XHigh | ThinkLevel::Max => configured,
+            _ => ThinkLevel::High,
+        };
+    }
+
+    if matches!(
+        configured,
+        ThinkLevel::None | ThinkLevel::Minimal | ThinkLevel::Low
+    ) {
+        return configured;
+    }
+
+    if est_input_tokens >= 32_000 {
+        return if !has_edited && step >= 1 {
+            ThinkLevel::Low
+        } else {
+            ThinkLevel::Medium
+        };
+    }
+
+    if !has_edited
+        && step >= 1
+        && matches!(
+            configured,
+            ThinkLevel::High | ThinkLevel::XHigh | ThinkLevel::Max
+        )
+    {
+        return ThinkLevel::Medium;
+    }
+
+    configured
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -516,8 +1366,108 @@ mod tests {
             TaskRouteKind::ScoutOnly
         );
         assert_eq!(
+            classify_prompt("Can you take a look at this repo?"),
+            TaskRouteKind::ScoutOnly
+        );
+        assert_eq!(classify_prompt("Hello!"), TaskRouteKind::ScoutOnly);
+        assert_eq!(
+            classify_prompt("Summarize the crates in this workspace"),
+            TaskRouteKind::ScoutOnly
+        );
+        assert_eq!(
             classify_prompt("Fix the failing test in plan.rs"),
             TaskRouteKind::LocalBuilderWithEscalation
+        );
+        assert_eq!(
+            classify_prompt("Can you take a look at router and fix the step cap?"),
+            TaskRouteKind::LocalBuilderWithEscalation
+        );
+    }
+
+    #[tokio::test]
+    async fn rollback_interrupted_turn_preserves_system_and_prior_history() {
+        let tmp = std::env::temp_dir().join(format!("devcode-router-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let ox = OxRuntime::detect(&tmp, false).await;
+        let mut orch = HybridOrchestrator::initialize(DevcodeConfig::default(), ox)
+            .await
+            .unwrap();
+
+        let cp = orch.history_checkpoint();
+        assert_eq!(cp, 1);
+
+        orch.history.push(Message::user("incomplete prompt"));
+        orch.history.push(Message::assistant(
+            String::new(),
+            vec![ToolCall {
+                id: "call_1".to_string(),
+                name: "read_file".to_string(),
+                arguments: serde_json::json!({"path": "Cargo.toml"}),
+            }],
+        ));
+        assert_eq!(orch.history.len(), 3);
+
+        orch.rollback_interrupted_turn(cp);
+        assert_eq!(orch.history.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn clear_history_preserves_system_prompt_at_index_zero() {
+        let tmp =
+            std::env::temp_dir().join(format!("devcode-router-clear-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let ox = OxRuntime::detect(&tmp, false).await;
+        let mut orch = HybridOrchestrator::initialize(DevcodeConfig::default(), ox)
+            .await
+            .unwrap();
+
+        assert_eq!(orch.history.len(), 1);
+        assert_eq!(orch.history[0].role, Role::System);
+
+        orch.history.push(Message::user("hello"));
+        orch.history.push(Message::assistant("hi there", vec![]));
+        orch.history.push(Message::user("another question"));
+        assert_eq!(orch.history.len(), 4);
+
+        orch.clear_history();
+        assert_eq!(orch.history.len(), 1);
+        assert_eq!(orch.history[0].role, Role::System);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn adaptive_builder_think_steps_down_on_reads_and_high_ctx_and_escalates_on_failures() {
+        // Step 0 uses configured High
+        assert_eq!(
+            select_builder_step_think(ThinkLevel::High, 0, false, 0, 4_000),
+            ThinkLevel::High
+        );
+        // Step 2 before first edit steps down High -> Medium
+        assert_eq!(
+            select_builder_step_think(ThinkLevel::High, 2, false, 0, 12_000),
+            ThinkLevel::Medium
+        );
+        // High context (>=32k) before edit steps down to Low
+        assert_eq!(
+            select_builder_step_think(ThinkLevel::High, 5, false, 0, 36_000),
+            ThinkLevel::Low
+        );
+        // Once editing at normal context, returns to High
+        assert_eq!(
+            select_builder_step_think(ThinkLevel::High, 6, true, 0, 18_000),
+            ThinkLevel::High
+        );
+        // Verification failures escalate to High then XHigh
+        assert_eq!(
+            select_builder_step_think(ThinkLevel::Medium, 7, true, 1, 35_000),
+            ThinkLevel::High
+        );
+        assert_eq!(
+            select_builder_step_think(ThinkLevel::High, 8, true, 2, 40_000),
+            ThinkLevel::XHigh
         );
     }
 }

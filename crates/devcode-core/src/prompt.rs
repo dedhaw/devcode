@@ -16,12 +16,16 @@ pub enum AgentRoleProfile {
 pub struct PromptContext {
     pub cwd: String,
     pub ox_active: bool,
-    /// Compact (<300 token) rules/conventions digest for local Inkling workers.
+    /// Compact rules/conventions digest for local Inkling workers.
     pub ox_worker_digest: Option<String>,
     /// Rich team knowledge + session guidance for the Subscription Architect.
     pub ox_full_context: Option<String>,
-    /// Standalone `AGENTS.md` / `CLAUDE.md` content when `ox` is not active.
+    /// Standalone `AGENTS.md` / `CLAUDE.md` content.
     pub repo_agents_md: Option<String>,
+    /// Disk-cached structural map of workspace directories, source files, key symbols, and skills.
+    pub repo_map: Option<String>,
+    /// `HEAD`-cached `ox code insights` summary (hotspots and recent commits).
+    pub ox_insights: Option<String>,
 }
 
 impl PromptContext {
@@ -50,11 +54,20 @@ pub fn build_system_prompt(profile: AgentRoleProfile, ctx: &PromptContext) -> St
             sections.push(format!(
                 "You are devcode Scout, a fast local codebase explorer running in `{cwd}`.\n\
 Rules:\n\
-- Prefer `search_code` (uses SageOx CodeDB when indexed, falling back to ripgrep) before reading full files.\n\
-- Read only targeted line ranges needed to answer the question.\n\
-- Never speculate about unread files. Return a tight brief (<25 lines) with exact file paths, line ranges, and key symbols.",
+- Consult `<repo_map>` and `<relevant_cached_symbols>` FIRST: jump directly to `read_file` on target files (batching multiple `read_file` calls in one turn) instead of calling `list_files` on directories already shown in `<repo_map>`.\n\
+- Use `search_code` only when a symbol or string is not already pinpointed in `<repo_map>` or `<relevant_cached_symbols>`.\n\
+- Stop exploring as soon as you have enough evidence — do not read every file in the repository.\n\
+- Never speculate about unread files. Return a crisp, well-structured answer with exact file paths and key symbols.",
                 cwd = ctx.cwd
             ));
+            if let Some(map) = &ctx.repo_map {
+                sections.push(format!("<repo_map>\n{map}\n</repo_map>"));
+            }
+            if let Some(insights) = &ctx.ox_insights {
+                sections.push(format!(
+                    "<ox_repo_insights>\n{insights}\n</ox_repo_insights>"
+                ));
+            }
             if let Some(digest) = &ctx.ox_worker_digest {
                 sections.push(format!("<ox_digest>\n{digest}\n</ox_digest>"));
             }
@@ -63,17 +76,27 @@ Rules:\n\
             sections.push(format!(
                 "You are devcode Builder, a precision software engineering agent running in `{cwd}`.\n\
 Core Discipline:\n\
+- Fast orientation: `<repo_map>` and `<relevant_cached_symbols>` already list the repository's crates, files, symbols, and line numbers. Jump DIRECTLY to `read_file` with targeted `start_line`/`end_line` windows around the symbols you need (batching independent `read_file` calls together) instead of reading entire large files from line 1 to EOF. Do NOT waste turns calling `list_files` on directories already listed in `<repo_map>`.\n\
 - Read before edit: ALWAYS call `read_file` on an existing file before `edit_file` or `write_file`.\n\
-- Prefer `search_code` over blind shell grepping.\n\
+- Prefer `read_file` and `search_code` over spawning shell `ls`/`find`/`cat`/`sed` commands.\n\
 - Make minimal, idiomatic edits matching surrounding style. Do not add unrelated refactors.\n\
 - Verify changes: run targeted checks/tests with `bash` after editing and fix any compiler/lint/test errors before finishing.\n\
 - Git safety: never run destructive git commands (`reset --hard`, `push --force`) unless explicitly asked.\n\
 - Be concise and reference modified file paths clearly.",
                 cwd = ctx.cwd
             ));
+            if let Some(map) = &ctx.repo_map {
+                sections.push(format!("<repo_map>\n{map}\n</repo_map>"));
+            }
+            if let Some(insights) = &ctx.ox_insights {
+                sections.push(format!(
+                    "<ox_repo_insights>\n{insights}\n</ox_repo_insights>"
+                ));
+            }
             if let Some(digest) = &ctx.ox_worker_digest {
                 sections.push(format!("<ox_team_rules>\n{digest}\n</ox_team_rules>"));
-            } else if let Some(agents_md) = &ctx.repo_agents_md {
+            }
+            if let Some(agents_md) = &ctx.repo_agents_md {
                 let compact: String = agents_md.chars().take(1_200).collect();
                 sections.push(format!("<project_rules>\n{compact}\n</project_rules>"));
             }
@@ -94,6 +117,14 @@ Responsibilities:\n\
 - Lead with the conclusion, trade-offs, and biggest risk. Cite prior decisions/ADRs accurately and never fabricate citations.",
                 cwd = ctx.cwd
             ));
+            if let Some(map) = &ctx.repo_map {
+                sections.push(format!("<repo_map>\n{map}\n</repo_map>"));
+            }
+            if let Some(insights) = &ctx.ox_insights {
+                sections.push(format!(
+                    "<ox_repo_insights>\n{insights}\n</ox_repo_insights>"
+                ));
+            }
             if let Some(full) = &ctx.ox_full_context {
                 sections.push(format!("<sageox_context>\n{full}\n</sageox_context>"));
             } else if let Some(agents_md) = &ctx.repo_agents_md {

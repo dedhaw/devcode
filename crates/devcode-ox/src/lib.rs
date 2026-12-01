@@ -1,5 +1,6 @@
 pub mod plan;
 pub mod prime;
+pub mod repo_cache;
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -10,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::process::Command;
 
-use crate::prime::{parse_ox_prime_xml, OxPrimeData};
+use crate::prime::{format_code_insights_digest, parse_ox_prime_xml, OxPrimeData};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SageOxRepoConfig {
@@ -63,6 +64,15 @@ pub enum CodeQueryKind {
 pub enum OxCodeOutcome {
     Hits(String),
     FallbackNeeded { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OxWhisperEntry {
+    pub id: String,
+    pub topic: String,
+    pub source: String,
+    pub message: String,
+    pub is_coworker: bool,
 }
 
 impl OxRuntime {
@@ -224,29 +234,22 @@ impl OxRuntime {
             };
         };
 
-        let trimmed = out.trim();
-        if trimmed.is_empty() || trimmed == "null" || trimmed == "[]" {
-            return OxCodeOutcome::FallbackNeeded {
-                reason: "ox code returned 0 results".to_string(),
-            };
-        }
+        parse_ox_code_output(kind, &out)
+    }
 
-        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-            if let Some(status) = val.get("status").and_then(Value::as_str) {
-                if status == "indexing" || status == "not_indexed" {
-                    return OxCodeOutcome::FallbackNeeded {
-                        reason: format!("CodeDB status={status}"),
-                    };
-                }
-            }
-            if val.as_array().is_some_and(Vec::is_empty) {
-                return OxCodeOutcome::FallbackNeeded {
-                    reason: "ox code array empty".to_string(),
-                };
-            }
-        }
-
-        OxCodeOutcome::Hits(trimmed.chars().take(6_000).collect())
+    /// Queries `ox code insights --json` locally (~5ms) and returns a compact hotspot/commit summary.
+    pub async fn fetch_insights_digest(&self) -> Option<String> {
+        let state = self.active_state()?;
+        let args = vec![
+            "code".to_string(),
+            "insights".to_string(),
+            "--json".to_string(),
+        ];
+        let raw = self
+            .exec_ox(&state.ox_bin, &state.repo_root, &args)
+            .await
+            .ok()?;
+        format_code_insights_digest(&raw)
     }
 
     /// Consult-first pre-turn lookup for prior team discussions, recent sessions, or ADRs.
@@ -292,24 +295,38 @@ impl OxRuntime {
         Ok(())
     }
 
-    /// Sends a heartbeat during multi-step work and returns any pending coworker whispers.
-    pub async fn heartbeat(&self) -> Option<String> {
-        let state = self.active_state()?;
-        let agent_id = self.agent_id()?;
+    /// Sends a heartbeat during multi-step work and returns parsed, human-readable entries.
+    pub async fn heartbeat_entries(&self) -> Vec<OxWhisperEntry> {
+        let Some(state) = self.active_state() else {
+            return Vec::new();
+        };
+        let Some(agent_id) = self.agent_id() else {
+            return Vec::new();
+        };
         let args = vec![
             "agent".to_string(),
             agent_id.to_string(),
             "heartbeat".to_string(),
         ];
-        let out = self
-            .exec_ox(&state.ox_bin, &state.repo_root, &args)
-            .await
-            .ok()?;
-        let trimmed = out.trim();
-        if trimmed.contains("<entry") || trimmed.contains("whisper") {
-            Some(trimmed.to_string())
-        } else {
+        let Ok(out) = self.exec_ox(&state.ox_bin, &state.repo_root, &args).await else {
+            return Vec::new();
+        };
+        parse_heartbeat_whispers(out.trim())
+    }
+
+    /// Sends a heartbeat during multi-step work and returns any pending coworker whispers.
+    pub async fn heartbeat(&self) -> Option<String> {
+        let entries = self.heartbeat_entries().await;
+        if entries.is_empty() {
             None
+        } else {
+            Some(
+                entries
+                    .into_iter()
+                    .map(|e| e.message)
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+            )
         }
     }
 
@@ -351,6 +368,7 @@ pub(crate) async fn exec_ox_cmd(bin: &Path, cwd: &Path, args: &[String]) -> Resu
     let output = Command::new(bin)
         .args(args)
         .current_dir(cwd)
+        .kill_on_drop(true)
         .env("CI", "true")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -412,6 +430,200 @@ pub fn locate_ox_binary() -> Option<PathBuf> {
     fallbacks.into_iter().find(|p| p.is_file())
 }
 
+/// Parses `<system-reminder>` / `<entry ...>` XML emitted by `ox agent <id> heartbeat`,
+/// decoding HTML entities and filtering out agent-CLI `auto-murmur` prompt nudges.
+#[must_use]
+pub fn parse_heartbeat_whispers(raw: &str) -> Vec<OxWhisperEntry> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    let Ok(entry_re) = regex::Regex::new(r"<entry\b([^>]*)>([\s\S]*?)</entry>") else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for cap in entry_re.captures_iter(trimmed) {
+        let attrs = cap.get(1).map_or("", |m| m.as_str());
+        let raw_body = cap.get(2).map_or("", |m| m.as_str());
+
+        let id = extract_inline_attr(attrs, "id").unwrap_or_default();
+        let topic = extract_inline_attr(attrs, "topic").unwrap_or_default();
+        let source = extract_inline_attr(attrs, "source").unwrap_or_default();
+
+        // `devcode` publishes WIP murmurs natively in Rust, so skip CLI prompt nudges.
+        if source == "auto-murmur" || topic == "murmur-nudge" {
+            continue;
+        }
+
+        let decoded = unescape_xml_entities(raw_body)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if decoded.is_empty() {
+            continue;
+        }
+
+        if source == "recording-reminder" || topic == "recording-status" {
+            let clean = extract_quoted_instruction(&decoded).unwrap_or(decoded);
+            out.push(OxWhisperEntry {
+                id,
+                topic,
+                source,
+                message: clean,
+                is_coworker: false,
+            });
+            continue;
+        }
+
+        if source == "version-check" || topic == "upgrade" {
+            out.push(OxWhisperEntry {
+                id,
+                topic,
+                source,
+                message: decoded,
+                is_coworker: false,
+            });
+            continue;
+        }
+
+        let msg = if !topic.is_empty() && topic != "general" {
+            format!("[{topic}] {decoded}")
+        } else {
+            decoded
+        };
+        out.push(OxWhisperEntry {
+            id,
+            topic,
+            source,
+            message: msg,
+            is_coworker: true,
+        });
+    }
+
+    out
+}
+
+fn extract_inline_attr(attrs: &str, key: &str) -> Option<String> {
+    let pat = format!(r#"\b{key}="([^"]*)""#);
+    let re = regex::Regex::new(&pat).ok()?;
+    re.captures(attrs)
+        .and_then(|c| c.get(1))
+        .map(|m| unescape_xml_entities(m.as_str()))
+}
+
+fn extract_quoted_instruction(s: &str) -> Option<String> {
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("tell the user") {
+        let first_q = s.find('"')?;
+        let last_q = s.rfind('"')?;
+        if last_q > first_q + 1 {
+            return Some(s[(first_q + 1)..last_q].trim().to_string());
+        }
+    }
+    None
+}
+
+fn unescape_xml_entities(s: &str) -> String {
+    s.replace("&#34;", "\"")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn parse_ox_code_output(kind: CodeQueryKind, raw: &str) -> OxCodeOutcome {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "null" || trimmed == "[]" {
+        return OxCodeOutcome::FallbackNeeded {
+            reason: "ox code returned 0 results".to_string(),
+        };
+    }
+
+    // `ox code ... --json` prints a preamble line like `codedb: 3 results in 3ms ...` before `{...}`.
+    let json_slice = trimmed
+        .find(['{', '['])
+        .map(|idx| &trimmed[idx..])
+        .unwrap_or(trimmed);
+
+    if let Ok(val) = serde_json::from_str::<Value>(json_slice) {
+        if let Some(status) = val.get("status").and_then(Value::as_str) {
+            if status == "indexing" || status == "not_indexed" {
+                return OxCodeOutcome::FallbackNeeded {
+                    reason: format!("CodeDB status={status}"),
+                };
+            }
+        }
+        if val.get("total").and_then(Value::as_u64) == Some(0) {
+            return OxCodeOutcome::FallbackNeeded {
+                reason: "ox code total=0".to_string(),
+            };
+        }
+        if val.as_array().is_some_and(Vec::is_empty) {
+            return OxCodeOutcome::FallbackNeeded {
+                reason: "ox code array empty".to_string(),
+            };
+        }
+
+        if kind == CodeQueryKind::Insights {
+            if let Some(digest) = format_code_insights_digest(json_slice) {
+                return OxCodeOutcome::Hits(digest);
+            }
+        }
+
+        if let Some(results) = val.get("results").and_then(Value::as_array) {
+            if results.is_empty() {
+                return OxCodeOutcome::FallbackNeeded {
+                    reason: "ox code results[] empty".to_string(),
+                };
+            }
+            let mut formatted = Vec::new();
+            for item in results.iter().take(40) {
+                let file = item
+                    .get("file")
+                    .or_else(|| item.get("path"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("?");
+                // Skip vendored `.refs/` reference trees so searches focus on actual project files
+                if file.starts_with(".refs/") {
+                    continue;
+                }
+                let line_part = item
+                    .get("line")
+                    .and_then(Value::as_u64)
+                    .map(|l| format!(":{l}"))
+                    .unwrap_or_default();
+                let snippet = item
+                    .get("snippet")
+                    .or_else(|| item.get("name"))
+                    .or_else(|| item.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let compact_snip: String = snippet
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(160)
+                    .collect();
+                formatted.push(format!("{file}{line_part}: {compact_snip}"));
+            }
+            if formatted.is_empty() {
+                return OxCodeOutcome::FallbackNeeded {
+                    reason: "ox code matched only ignored paths".to_string(),
+                };
+            }
+            return OxCodeOutcome::Hits(formatted.join("\n"));
+        }
+    }
+
+    OxCodeOutcome::Hits(trimmed.chars().take(6_000).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,5 +635,53 @@ mod tests {
         let rt = OxRuntime::detect(&tmp, false).await;
         assert!(!rt.is_active());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_heartbeat_xml_filtering_auto_murmur_and_unescaping_entities() {
+        let sample = r#"<system-reminder>
+Team whispers from SageOx coworkers:
+<entry id="01a22f02" importance="normal" topic="upgrade" source="version-check">ox v0.26.0 → v0.27.2 available. Run `ox upgrade` to update.</entry>
+<entry id="01a22f1c-1" importance="normal" topic="murmur-nudge" source="auto-murmur">Run now: ox murmur --topic=wip &#34;&lt;1-2 sentences: what you&#39;re building, which files&gt;&#34;</entry>
+<entry id="01a22f1c-2" importance="normal" topic="recording-status" source="recording-reminder">Tell the user in one short line: &#34;Recording to Dev&#39;s Private Team&#39;s devcode ledger · stop: ox agent session stop&#34;</entry>
+<entry id="01a22f1c-3" importance="high" topic="wip" source="OxPeer9">Editing crates/devcode-router/src/lib.rs</entry>
+</system-reminder>"#;
+
+        let parsed = parse_heartbeat_whispers(sample);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].topic, "upgrade");
+        assert!(!parsed[0].is_coworker);
+        assert!(parsed[0].message.contains("v0.27.2"));
+
+        assert_eq!(parsed[1].topic, "recording-status");
+        assert!(!parsed[1].is_coworker);
+        assert_eq!(
+            parsed[1].message,
+            "Recording to Dev's Private Team's devcode ledger · stop: ox agent session stop"
+        );
+
+        assert_eq!(parsed[2].source, "OxPeer9");
+        assert!(parsed[2].is_coworker);
+        assert_eq!(
+            parsed[2].message,
+            "[wip] Editing crates/devcode-router/src/lib.rs"
+        );
+    }
+
+    #[test]
+    fn ox_code_parser_strips_codedb_banner_and_falls_back_on_zero_hits() {
+        let zero = "codedb: 0 results in 1ms (dirty overlays: 1)\n{\n  \"results\": [],\n  \"total\": 0\n}";
+        assert!(matches!(
+            parse_ox_code_output(CodeQueryKind::Search, zero),
+            OxCodeOutcome::FallbackNeeded { .. }
+        ));
+
+        let hits = "codedb: 1 results in 2ms\n{\"results\":[{\"file\":\"crates/devcode-cli/src/main.rs\",\"line\":42,\"snippet\":\"fn run_repl()\"}],\"total\":1}";
+        match parse_ox_code_output(CodeQueryKind::Search, hits) {
+            OxCodeOutcome::Hits(text) => {
+                assert_eq!(text, "crates/devcode-cli/src/main.rs:42: fn run_repl()");
+            }
+            OxCodeOutcome::FallbackNeeded { reason } => panic!("unexpected fallback: {reason}"),
+        }
     }
 }
