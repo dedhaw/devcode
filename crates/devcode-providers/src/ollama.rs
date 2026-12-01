@@ -2,7 +2,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use devcode_core::{CompletionResponse, Message, Role, TokenUsage, ToolCall, ToolDefinition};
+use devcode_core::{
+    CompletionResponse, Message, Role, ThinkLevel, TokenUsage, ToolCall, ToolDefinition,
+};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -10,10 +12,14 @@ use uuid::Uuid;
 
 use crate::{CompletionRequest, ModelProvider};
 
+const DEFAULT_MAX_STEP_DURATION: Duration = Duration::from_secs(120);
+const DEFAULT_MAX_THINKING_CHARS: usize = 16_000;
+
 /// First-class native Ollama `/api/chat` provider built specifically around
 /// `inkling-2-mini-64k` (`inkling2` renderer/parser):
 /// - Preserves granular `think` level strings (`none` .. `max`)
 /// - Pins `num_ctx` (default 98,304 on 48GB Apple Silicon) and `keep_alive: "30m"`
+/// - Applies `num_predict`, wall-clock step timeout, and reasoning-loop guards
 /// - Supports multimodal `images` and native JSON tool calls
 #[derive(Debug, Clone)]
 pub struct OllamaProvider {
@@ -21,6 +27,8 @@ pub struct OllamaProvider {
     base_url: String,
     model: String,
     num_ctx: usize,
+    max_step_duration: Duration,
+    max_thinking_chars: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -76,7 +84,7 @@ impl OllamaProvider {
     #[must_use]
     pub fn new(base_url: &str, model: &str, num_ctx: usize) -> Self {
         let client = Client::builder()
-            .timeout(Duration::from_secs(300))
+            .connect_timeout(Duration::from_secs(10))
             .build()
             .unwrap_or_else(|_| Client::new());
         Self {
@@ -84,7 +92,20 @@ impl OllamaProvider {
             base_url: base_url.trim_end_matches('/').to_string(),
             model: model.to_string(),
             num_ctx,
+            max_step_duration: DEFAULT_MAX_STEP_DURATION,
+            max_thinking_chars: DEFAULT_MAX_THINKING_CHARS,
         }
+    }
+
+    #[must_use]
+    pub fn with_guards(mut self, max_step_duration: Duration, max_thinking_chars: usize) -> Self {
+        if !max_step_duration.is_zero() {
+            self.max_step_duration = max_step_duration;
+        }
+        if max_thinking_chars > 0 {
+            self.max_thinking_chars = max_thinking_chars;
+        }
+        self
     }
 
     pub async fn list_local_models(&self) -> Result<Vec<String>> {
@@ -124,6 +145,7 @@ impl OllamaProvider {
 
         let mut opts = json!({
             "num_ctx": self.num_ctx,
+            "num_predict": num_predict_for_think(req.think),
         });
         if let Some(temp) = req.temperature {
             opts["temperature"] = json!(temp);
@@ -159,13 +181,16 @@ impl ModelProvider for OllamaProvider {
     async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse> {
         let url = format!("{}/api/chat", self.base_url);
         let body = self.build_wire_payload(&req);
+        let deadline = self.max_step_duration;
 
-        let raw_resp = self
-            .client
-            .post(&url)
-            .json(&body)
-            .send()
+        let raw_resp = tokio::time::timeout(deadline, self.client.post(&url).json(&body).send())
             .await
+            .with_context(|| {
+                format!(
+                    "Ollama generation exceeded step guard timeout ({}s) — try lowering /think or narrowing the prompt",
+                    deadline.as_secs()
+                )
+            })?
             .with_context(|| format!("failed calling Ollama /api/chat at {url}"))?;
 
         if !raw_resp.status().is_success() {
@@ -174,10 +199,25 @@ impl ModelProvider for OllamaProvider {
             anyhow::bail!("Ollama returned {status}: {err_text}");
         }
 
-        let parsed: OllamaChatResponse = raw_resp
-            .json()
+        let parsed: OllamaChatResponse = tokio::time::timeout(deadline, raw_resp.json())
             .await
+            .with_context(|| {
+                format!(
+                    "Ollama response body exceeded step guard timeout ({}s)",
+                    deadline.as_secs()
+                )
+            })?
             .context("failed decoding Ollama /api/chat response")?;
+
+        if parsed.message.tool_calls.is_empty() && parsed.message.content.trim().is_empty() {
+            if let Some(thinking) = parsed.message.thinking.as_deref() {
+                if let Some(reason) = detect_thinking_loop(thinking, self.max_thinking_chars) {
+                    anyhow::bail!(
+                        "local model aborted by thinking guard ({reason}); lower /think or clarify the task"
+                    );
+                }
+            }
+        }
 
         let mut tool_calls: Vec<ToolCall> = parsed
             .message
@@ -288,6 +328,52 @@ fn try_parse_inline_tool_call(content: &str, declared: &[ToolDefinition]) -> Opt
     })
 }
 
+/// Caps Ollama `num_predict` per thinking tier so a single reasoning step cannot
+/// generate unbounded monologues when stuck on an ambiguous task.
+#[must_use]
+pub fn num_predict_for_think(think: ThinkLevel) -> usize {
+    match think {
+        ThinkLevel::None | ThinkLevel::Minimal => 1_536,
+        ThinkLevel::Low => 2_048,
+        ThinkLevel::Medium => 3_584,
+        ThinkLevel::High => 6_144,
+        ThinkLevel::XHigh | ThinkLevel::Max => 10_240,
+    }
+}
+
+/// Detects runaway reasoning monologues: either exceeding `max_chars` or repeating
+/// the same 64-character phrase 4+ times inside the recent thinking window.
+#[must_use]
+pub fn detect_thinking_loop(thinking: &str, max_chars: usize) -> Option<&'static str> {
+    if max_chars > 0 && thinking.chars().count() > max_chars {
+        return Some("thinking character ceiling exceeded");
+    }
+
+    let tail: String = thinking
+        .chars()
+        .rev()
+        .take(2_400)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let normalized: String = tail.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = normalized.chars().collect();
+    let window = 64usize;
+    if chars.len() < window * 4 {
+        return None;
+    }
+
+    for start in (0..=chars.len() - window).step_by(32) {
+        let needle: String = chars[start..start + window].iter().collect();
+        if normalized.matches(&needle).count() >= 4 {
+            return Some("repetitive thinking loop detected");
+        }
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,6 +395,33 @@ mod tests {
         let payload = provider.build_wire_payload(&req);
         assert_eq!(payload["think"], "xhigh");
         assert_eq!(payload["options"]["num_ctx"], 98_304);
+        assert_eq!(payload["options"]["num_predict"], 10_240);
         assert_eq!(payload["model"], "inkling-2-mini-64k:latest");
+    }
+
+    #[test]
+    fn scales_num_predict_by_think_level() {
+        assert_eq!(num_predict_for_think(ThinkLevel::Low), 2_048);
+        assert_eq!(num_predict_for_think(ThinkLevel::Medium), 3_584);
+        assert_eq!(num_predict_for_think(ThinkLevel::High), 6_144);
+        assert_eq!(num_predict_for_think(ThinkLevel::XHigh), 10_240);
+    }
+
+    #[test]
+    fn detects_runaway_and_repetitive_thinking_loops() {
+        let normal = "First I check Cargo.toml, then inspect main.rs, then run cargo test.";
+        assert_eq!(detect_thinking_loop(normal, 16_000), None);
+
+        let too_long = "a".repeat(500);
+        assert_eq!(
+            detect_thinking_loop(&too_long, 200),
+            Some("thinking character ceiling exceeded")
+        );
+
+        let repeated = "Wait if I stage only the clear hunks then composer.rs is untracked so maybe I should stash first. ".repeat(6);
+        assert_eq!(
+            detect_thinking_loop(&repeated, 16_000),
+            Some("repetitive thinking loop detected")
+        );
     }
 }
