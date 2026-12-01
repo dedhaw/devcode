@@ -830,6 +830,7 @@ Respond ONLY with a valid JSON object matching this schema:\n\
         let defs = ToolExecutor::builder_definitions();
         let mut consecutive_verif_failures = 0usize;
         let mut consecutive_read_steps = 0usize;
+        let mut unproductive_steps = 0usize;
         let mut duplicate_tool_calls = 0usize;
         let mut retried_verbatim_repeat = false;
         let mut seen_tool_signatures: HashSet<String> = HashSet::new();
@@ -1011,6 +1012,7 @@ Respond ONLY with a valid JSON object matching this schema:\n\
             } else {
                 consecutive_read_steps += 1;
             }
+            let mut step_was_productive = step_had_mutation;
 
             let call_count = resp.tool_calls.len();
             for (tc_idx, tc) in resp.tool_calls.iter().enumerate() {
@@ -1018,6 +1020,19 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                 let is_duplicate = !seen_tool_signatures.insert(sig);
                 if is_duplicate {
                     duplicate_tool_calls += 1;
+                }
+                if !is_duplicate
+                    && matches!(
+                        tc.name.as_str(),
+                        "read_file"
+                            | "edit_file"
+                            | "write_file"
+                            | "ask_user"
+                            | "create_pr"
+                            | "update_pr"
+                    )
+                {
+                    step_was_productive = true;
                 }
                 let summary = summarize_tool_call(tc);
                 sink.on_event(TurnEvent::ToolStarted {
@@ -1113,8 +1128,14 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                 self.history.push(tool_msg);
             }
 
+            if step_was_productive {
+                unproductive_steps = 0;
+            } else {
+                unproductive_steps += 1;
+            }
+
             if let Some(reason) =
-                detect_stuck_builder_loop(consecutive_read_steps, has_edited, duplicate_tool_calls)
+                detect_stuck_builder_loop(unproductive_steps, has_edited, duplicate_tool_calls)
             {
                 stuck_reason = Some(reason);
                 break;
@@ -1150,7 +1171,7 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                 label: format!("Agent looks stuck ({reason}) — pausing to ask for guidance"),
             });
             synth_msgs.push(Message::user(format!(
-                "Pause and check in with the user ({reason}). Do NOT call any more tools. In a few concise bullets: (1) state what you found so far with exact file paths, (2) explain what is ambiguous or blocking you from editing, and (3) propose a concrete next step or ask 1-2 short questions so the user can unblock you."
+                "Pause and check in with the user ({reason}). Do NOT call any more tools. Briefly state (1) what you found with file paths and (2) what blocked you from editing. Do NOT re-ask questions the user already answered."
             )));
         } else {
             synth_msgs.push(Message::user(
@@ -1457,18 +1478,19 @@ fn format_plan_receipt(spec: &PlanSpec, receipt: &SavedPlanReceipt) -> String {
 }
 
 /// Detects when a local `Builder` turn is spinning without making progress so the
-/// harness can pause and ask the user for guidance instead of burning minutes.
+/// harness can pause and check in instead of burning minutes. Distinct `read_file`
+/// calls reset `unproductive_steps` so legitimate multi-file orientation is never cut short.
 #[must_use]
 pub fn detect_stuck_builder_loop(
-    consecutive_read_steps: usize,
+    unproductive_steps: usize,
     has_edited: bool,
     duplicate_tool_calls: usize,
 ) -> Option<&'static str> {
     if duplicate_tool_calls >= 3 {
         return Some("repeated identical tool calls 3+ times");
     }
-    if !has_edited && consecutive_read_steps >= 14 {
-        return Some("14 consecutive read-only steps without making edits");
+    if !has_edited && unproductive_steps >= 6 {
+        return Some("6 consecutive search/shell steps without reading new files or making edits");
     }
     None
 }
@@ -1753,14 +1775,13 @@ mod tests {
     #[test]
     fn detects_stuck_builder_read_spirals_and_duplicate_tool_calls() {
         assert_eq!(detect_stuck_builder_loop(5, false, 0), None);
-        assert_eq!(detect_stuck_builder_loop(12, true, 1), None);
-        assert_eq!(detect_stuck_builder_loop(10, false, 0), None);
+        assert_eq!(detect_stuck_builder_loop(8, true, 1), None);
         assert_eq!(
-            detect_stuck_builder_loop(14, false, 0),
-            Some("14 consecutive read-only steps without making edits")
+            detect_stuck_builder_loop(6, false, 0),
+            Some("6 consecutive search/shell steps without reading new files or making edits")
         );
         assert_eq!(
-            detect_stuck_builder_loop(4, true, 3),
+            detect_stuck_builder_loop(2, true, 3),
             Some("repeated identical tool calls 3+ times")
         );
     }
