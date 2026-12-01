@@ -1,7 +1,11 @@
+use std::time::{Duration, Instant};
+
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use devcode_core::ThinkLevel;
 use devcode_providers::auth::store::ProviderId;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+const DOUBLE_CTRL_C_WINDOW: Duration = Duration::from_secs(2);
 
 const SLASH_COMMANDS: [&str; 14] = [
     "/plan ",
@@ -40,6 +44,7 @@ pub struct LineComposer {
     history: Vec<String>,
     history_idx: Option<usize>,
     saved_draft: String,
+    last_ctrl_c: Option<Instant>,
 }
 
 impl LineComposer {
@@ -103,6 +108,10 @@ impl LineComposer {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
+        if !(matches!(key.code, KeyCode::Char('c')) && ctrl) {
+            self.last_ctrl_c = None;
+        }
+
         match key.code {
             KeyCode::Esc => {
                 if agent_busy {
@@ -117,10 +126,19 @@ impl LineComposer {
             KeyCode::Char('c') if ctrl => {
                 if !self.buf.is_empty() {
                     self.clear();
+                    self.last_ctrl_c = None;
                     ComposerAction::Redraw
                 } else if agent_busy {
+                    self.last_ctrl_c = None;
                     ComposerAction::InterruptTurn
+                } else if self
+                    .last_ctrl_c
+                    .is_some_and(|prev| prev.elapsed() <= DOUBLE_CTRL_C_WINDOW)
+                {
+                    self.last_ctrl_c = None;
+                    ComposerAction::Exit
                 } else {
+                    self.last_ctrl_c = Some(Instant::now());
                     ComposerAction::ShowCtrlCHint
                 }
             }
@@ -692,5 +710,39 @@ mod tests {
         // Up on empty input when queue has items pops the queued prompt for editing
         let up = comp.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), true, true);
         assert_eq!(up, ComposerAction::PopQueuedToEditor);
+    }
+
+    #[test]
+    fn double_ctrl_c_exits_when_idle_and_empty_and_resets_on_other_keys() {
+        let mut comp = LineComposer::new();
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+
+        // First Ctrl+C while idle and empty arms exit and shows hint
+        assert_eq!(
+            comp.handle_key(ctrl_c, false, false),
+            ComposerAction::ShowCtrlCHint
+        );
+        // Second Ctrl+C within the window exits
+        assert_eq!(comp.handle_key(ctrl_c, false, false), ComposerAction::Exit);
+
+        // Any other key resets the double-press window
+        assert_eq!(
+            comp.handle_key(ctrl_c, false, false),
+            ComposerAction::ShowCtrlCHint
+        );
+        let _ = comp.handle_key(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            false,
+            false,
+        );
+        assert_eq!(
+            comp.handle_key(ctrl_c, false, false),
+            ComposerAction::Redraw
+        );
+        assert!(comp.is_empty());
+        assert_eq!(
+            comp.handle_key(ctrl_c, false, false),
+            ComposerAction::ShowCtrlCHint
+        );
     }
 }
