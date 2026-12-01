@@ -809,6 +809,15 @@ Respond ONLY with a valid JSON object matching this schema:\n\
             }
         }
 
+        let prev_assistant_reply: Option<String> = self
+            .history
+            .iter()
+            .rev()
+            .find(|m| {
+                m.role == Role::Assistant && m.tool_calls.is_empty() && !m.content.trim().is_empty()
+            })
+            .map(|m| m.content.clone());
+
         let user_msg = Message::user(enriched_input);
         let _ = self.session_recorder.append(&user_msg, None);
         self.ox.log_session_entry("user", user_input).await;
@@ -821,6 +830,7 @@ Respond ONLY with a valid JSON object matching this schema:\n\
         let mut consecutive_verif_failures = 0usize;
         let mut consecutive_read_steps = 0usize;
         let mut duplicate_tool_calls = 0usize;
+        let mut retried_verbatim_repeat = false;
         let mut seen_tool_signatures: HashSet<String> = HashSet::new();
         let mut stuck_reason: Option<&'static str> = None;
         let mut has_edited = false;
@@ -916,6 +926,50 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                 } else {
                     resp.content
                 };
+
+                // Detect small-model in-context repetition lock-in where the model copy-pastes
+                // its previous question/check-in verbatim instead of acting on the user's answer.
+                if !has_edited
+                    && prev_assistant_reply
+                        .as_deref()
+                        .is_some_and(|prev| is_near_verbatim_repeat(prev, &answer))
+                {
+                    let _ = self.history.pop();
+                    if !retried_verbatim_repeat {
+                        retried_verbatim_repeat = true;
+                        sink.on_event(TurnEvent::PhaseStarted {
+                            label:
+                                "Detected repeated reply — nudging Builder to act on your answer"
+                                    .to_string(),
+                        });
+                        self.history.push(Message::user(
+                            "[System correction: Your reply repeated your previous message verbatim without taking action. The user ALREADY answered your questions above. Do NOT repeat those questions — immediately apply the requested code edits with `edit_file` now.]",
+                        ));
+                        continue;
+                    }
+                    let msg = "Paused: the local model repeated its previous reply verbatim instead of acting on your answer. Try `/clear` to reset repetition context, or switch to a cloud backend with `/cloud`.".to_string();
+                    let notice = Message::assistant(msg.clone(), Vec::new());
+                    let _ = self.session_recorder.append(&notice, Some(&resp.model));
+                    self.ox.log_session_entry("assistant", &msg).await;
+                    self.history.push(notice);
+                    return Ok(TurnReport {
+                        answer: msg,
+                        route,
+                        model_used: format!(
+                            "{} (think={})",
+                            resp.model,
+                            step_think.as_ollama_str()
+                        ),
+                        escalated_to_cloud: escalated,
+                        whispers,
+                        elapsed_ms: u64::try_from(turn_start.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                        usage: total_usage,
+                        streamed_answer: false,
+                        auto_commit_sha: None,
+                    });
+                }
+
                 let auto_commit_sha = if self.config.auto_commit {
                     self.worktree
                         .as_ref()
@@ -960,7 +1014,8 @@ Respond ONLY with a valid JSON object matching this schema:\n\
             let call_count = resp.tool_calls.len();
             for (tc_idx, tc) in resp.tool_calls.iter().enumerate() {
                 let sig = format!("{}:{}", tc.name, tc.arguments);
-                if !seen_tool_signatures.insert(sig) {
+                let is_duplicate = !seen_tool_signatures.insert(sig);
+                if is_duplicate {
                     duplicate_tool_calls += 1;
                 }
                 let summary = summarize_tool_call(tc);
@@ -970,7 +1025,15 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                     summary: summary.clone(),
                 });
                 let tool_start = Instant::now();
-                let out = self.tools.execute(tc).await;
+                let out = if is_duplicate && tc.name == "search_code" {
+                    devcode_tools::ToolOutcome {
+                        output: "[Already ran this exact search_code query earlier in this turn — use the matches already in context and proceed to read_file or edit_file.]".to_string(),
+                        is_error: false,
+                        is_verification_failure: false,
+                    }
+                } else {
+                    self.tools.execute(tc).await
+                };
                 let tool_ms = u64::try_from(tool_start.elapsed().as_millis()).unwrap_or(u64::MAX);
                 let out_bytes = out.output.len();
                 let out_lines = out.output.lines().count();
@@ -1447,6 +1510,37 @@ pub fn select_builder_step_think(
     configured
 }
 
+/// Returns `true` when `current` is a near-verbatim copy of `prev` (normalized exact match or
+/// >=80% line-set Jaccard overlap on replies >=80 chars), indicating small-model repetition lock-in.
+#[must_use]
+fn is_near_verbatim_repeat(prev: &str, current: &str) -> bool {
+    let norm_prev: String = prev.split_whitespace().collect::<Vec<_>>().join(" ");
+    let norm_cur: String = current.split_whitespace().collect::<Vec<_>>().join(" ");
+    if norm_prev.len() < 80 || norm_cur.len() < 80 {
+        return false;
+    }
+    if norm_prev == norm_cur {
+        return true;
+    }
+    let prev_lines: HashSet<String> = prev
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| l.len() >= 12)
+        .collect();
+    let cur_lines: HashSet<String> = current
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| l.len() >= 12)
+        .collect();
+    if prev_lines.is_empty() || cur_lines.is_empty() {
+        return false;
+    }
+    let intersection = prev_lines.intersection(&cur_lines).count();
+    let union = prev_lines.union(&cur_lines).count();
+    // >= 67% Jaccard line overlap (~80% Dice similarity) catches minor header tweaks on repeated replies.
+    intersection * 3 >= union * 2
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1579,5 +1673,17 @@ mod tests {
             detect_stuck_builder_loop(4, true, 3),
             Some("repeated identical tool calls 3+ times")
         );
+    }
+
+    #[test]
+    fn detects_near_verbatim_assistant_repeats() {
+        let prev = "(1) What I found so far:\n- crates/devcode-cli/src/composer.rs handles Ctrl+C and Ctrl+D\n- crates/devcode-cli/src/dock.rs renders the hint\n(2) Ambiguity:\n- Should Ctrl+D be removed?\n(3) Questions:\n- (a) double-press or single? (b) remove Ctrl+D?";
+        assert!(is_near_verbatim_repeat(prev, prev));
+        assert!(is_near_verbatim_repeat(
+            prev,
+            &prev.replace("What I found so far:", "What I found:")
+        ));
+        assert!(!is_near_verbatim_repeat(prev, "Done! I updated composer.rs and dock.rs so double-press Ctrl+C exits and Ctrl+D is removed."));
+        assert!(!is_near_verbatim_repeat("ok", "ok"));
     }
 }
