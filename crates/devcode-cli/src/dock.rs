@@ -9,11 +9,14 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event as CtEvent, KeyEvent,
+    self, DisableBracketedPaste, EnableBracketedPaste, Event as CtEvent, KeyCode, KeyEvent,
+    KeyEventKind, KeyModifiers,
 };
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
-use devcode_core::{EventSink, ThinkLevel, TokenUsage, TurnEvent};
+use devcode_core::{
+    EventSink, QuestionAnswer, QuestionResponse, ThinkLevel, TokenUsage, TurnEvent, UserQuestion,
+};
 use devcode_router::{TaskRouteKind, TurnReport};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use unicode_width::UnicodeWidthChar;
@@ -57,6 +60,238 @@ enum DockStatus {
     },
 }
 
+struct SlideState {
+    cursor: usize,
+    selected: Vec<bool>,
+    custom_text: String,
+    editing_custom: bool,
+    answered: bool,
+}
+
+enum QuestionAction {
+    Redraw,
+    Finished(QuestionResponse),
+}
+
+struct ActiveQuestionPrompt {
+    questions: Vec<UserQuestion>,
+    slide_idx: usize,
+    slides: Vec<SlideState>,
+    respond: Option<Box<dyn FnOnce(QuestionResponse) + Send>>,
+}
+
+impl ActiveQuestionPrompt {
+    fn new(
+        questions: Vec<UserQuestion>,
+        respond: Box<dyn FnOnce(QuestionResponse) + Send>,
+    ) -> Self {
+        let slides = questions
+            .iter()
+            .map(|q| SlideState {
+                cursor: 0,
+                selected: vec![false; q.options.len()],
+                custom_text: String::new(),
+                editing_custom: false,
+                answered: false,
+            })
+            .collect();
+        Self {
+            questions,
+            slide_idx: 0,
+            slides,
+            respond: Some(respond),
+        }
+    }
+
+    fn current_answers(&self) -> Vec<QuestionAnswer> {
+        self.questions
+            .iter()
+            .zip(self.slides.iter())
+            .map(|(q, s)| {
+                let mut selected: Vec<String> = q
+                    .options
+                    .iter()
+                    .zip(s.selected.iter())
+                    .filter(|&(_, &checked)| checked)
+                    .map(|(opt, _)| opt.label.clone())
+                    .collect();
+                let custom = if !s.custom_text.trim().is_empty() {
+                    Some(s.custom_text.trim().to_string())
+                } else {
+                    None
+                };
+                if selected.is_empty() && custom.is_none() {
+                    if let Some(opt) = q.options.get(s.cursor) {
+                        selected.push(opt.label.clone());
+                    }
+                }
+                QuestionAnswer {
+                    question: q.question.clone(),
+                    selected,
+                    custom,
+                }
+            })
+            .collect()
+    }
+
+    fn advance_or_finish(&mut self) -> QuestionAction {
+        if self.slide_idx + 1 < self.questions.len() {
+            self.slide_idx += 1;
+            QuestionAction::Redraw
+        } else {
+            QuestionAction::Finished(QuestionResponse::Answered(self.current_answers()))
+        }
+    }
+
+    fn handle_paste(&mut self, text: &str) -> QuestionAction {
+        if let Some(slide) = self.slides.get_mut(self.slide_idx) {
+            let clean = text.replace(['\r', '\n'], " ");
+            if !clean.is_empty() {
+                slide.editing_custom = true;
+                slide.cursor = self.questions[self.slide_idx].options.len();
+                slide.custom_text.push_str(&clean);
+            }
+        }
+        QuestionAction::Redraw
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) -> QuestionAction {
+        if key.kind == KeyEventKind::Release {
+            return QuestionAction::Redraw;
+        }
+        let Some(q) = self.questions.get(self.slide_idx) else {
+            return QuestionAction::Finished(QuestionResponse::Cancelled);
+        };
+        let other_idx = q.options.len();
+        let multi = q.multi_select;
+        let slide = &mut self.slides[self.slide_idx];
+
+        if slide.editing_custom {
+            match key.code {
+                KeyCode::Esc => {
+                    slide.editing_custom = false;
+                    return QuestionAction::Redraw;
+                }
+                KeyCode::Backspace => {
+                    slide.custom_text.pop();
+                    return QuestionAction::Redraw;
+                }
+                KeyCode::Enter => {
+                    slide.editing_custom = false;
+                    if !slide.custom_text.trim().is_empty() {
+                        if !multi {
+                            slide.selected.fill(false);
+                        }
+                        slide.answered = true;
+                        return self.advance_or_finish();
+                    }
+                    return QuestionAction::Redraw;
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    slide.custom_text.push(c);
+                    return QuestionAction::Redraw;
+                }
+                _ => return QuestionAction::Redraw,
+            }
+        }
+
+        let total_rows = other_idx + 1;
+        match key.code {
+            KeyCode::Esc => QuestionAction::Finished(QuestionResponse::Cancelled),
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                QuestionAction::Finished(QuestionResponse::Cancelled)
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                slide.cursor = if slide.cursor == 0 {
+                    total_rows.saturating_sub(1)
+                } else {
+                    slide.cursor - 1
+                };
+                QuestionAction::Redraw
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                slide.cursor = (slide.cursor + 1) % total_rows;
+                QuestionAction::Redraw
+            }
+            KeyCode::Left | KeyCode::BackTab => {
+                if self.questions.len() > 1 {
+                    self.slide_idx = if self.slide_idx == 0 {
+                        self.questions.len() - 1
+                    } else {
+                        self.slide_idx - 1
+                    };
+                }
+                QuestionAction::Redraw
+            }
+            KeyCode::Right | KeyCode::Tab => {
+                if self.questions.len() > 1 {
+                    self.slide_idx = (self.slide_idx + 1) % self.questions.len();
+                }
+                QuestionAction::Redraw
+            }
+            KeyCode::Char(' ') => {
+                if slide.cursor == other_idx {
+                    slide.editing_custom = true;
+                } else if let Some(slot) = slide.selected.get_mut(slide.cursor) {
+                    if multi {
+                        *slot = !*slot;
+                    } else {
+                        slide.selected.fill(false);
+                        slide.selected[slide.cursor] = true;
+                    }
+                    slide.answered = true;
+                }
+                QuestionAction::Redraw
+            }
+            KeyCode::Char(d) if d.is_ascii_digit() && d != '0' => {
+                let idx = (d as usize) - ('1' as usize);
+                if idx < total_rows {
+                    slide.cursor = idx;
+                    if idx == other_idx {
+                        slide.editing_custom = true;
+                        return QuestionAction::Redraw;
+                    }
+                    if multi {
+                        slide.selected[idx] = !slide.selected[idx];
+                        slide.answered = true;
+                        return QuestionAction::Redraw;
+                    }
+                    slide.selected.fill(false);
+                    slide.selected[idx] = true;
+                    slide.custom_text.clear();
+                    slide.answered = true;
+                    return self.advance_or_finish();
+                }
+                QuestionAction::Redraw
+            }
+            KeyCode::Enter => {
+                if slide.cursor == other_idx {
+                    if slide.custom_text.trim().is_empty() {
+                        slide.editing_custom = true;
+                        return QuestionAction::Redraw;
+                    }
+                    slide.answered = true;
+                    return self.advance_or_finish();
+                }
+                if !multi {
+                    slide.selected.fill(false);
+                    if let Some(slot) = slide.selected.get_mut(slide.cursor) {
+                        *slot = true;
+                    }
+                    slide.custom_text.clear();
+                } else if !slide.selected.iter().any(|&v| v) {
+                    if let Some(slot) = slide.selected.get_mut(slide.cursor) {
+                        *slot = true;
+                    }
+                }
+                slide.answered = true;
+                self.advance_or_finish()
+            }
+            _ => QuestionAction::Redraw,
+        }
+    }
+}
+
 struct DockShared {
     style: TerminalStyle,
     cols: usize,
@@ -66,6 +301,7 @@ struct DockShared {
     agent_busy: bool,
     frame_idx: usize,
     status: Option<DockStatus>,
+    active_question: Option<ActiveQuestionPrompt>,
     queued: VecDeque<String>,
     composer: LineComposer,
     transient_notice: Option<(String, Instant)>,
@@ -96,6 +332,7 @@ impl DockShared {
             agent_busy: false,
             frame_idx: 0,
             status: None,
+            active_question: None,
             queued: VecDeque::new(),
             composer: LineComposer::new(),
             transient_notice: None,
@@ -262,40 +499,47 @@ impl DockShared {
         let rule_len = cols.saturating_sub(2).min(88);
         dock_rows.push(self.paint("2", &"─".repeat(rule_len)));
 
-        // 5. Persistent composer row(s) — cursor always tracks here!
-        let pre_composer_count = dock_rows.len();
-        let (comp_rows, comp_cursor_row, comp_cursor_col) =
-            layout_composer_rows(self.think, &self.composer, self.style.color_stdout, cols);
-        dock_rows.extend(comp_rows);
-        let target_cursor_row = pre_composer_count + comp_cursor_row;
-        let target_cursor_col = comp_cursor_col;
+        // 5. Interactive Question Selector OR Persistent Composer
+        let (target_cursor_row, target_cursor_col) = if let Some(ref qp) = self.active_question {
+            let q_rows = self.format_question_selector_rows(qp, cols);
+            dock_rows.extend(q_rows);
+            (dock_rows.len().saturating_sub(1), 0)
+        } else {
+            let pre_composer_count = dock_rows.len();
+            let (comp_rows, comp_cursor_row, comp_cursor_col) =
+                layout_composer_rows(self.think, &self.composer, self.style.color_stdout, cols);
+            dock_rows.extend(comp_rows);
+            let target_cursor_row = pre_composer_count + comp_cursor_row;
+            let target_cursor_col = comp_cursor_col;
 
-        // 6. Subtle bottom helper bar
-        if let Some((ref msg, _)) = self.transient_notice {
-            let clipped = truncate_visible(msg, cols.saturating_sub(4));
-            dock_rows.push(format!("  {}", self.paint("33", &clipped)));
-        } else if self.agent_busy {
-            let counts = if self.turn_reads > 0 || self.turn_edits > 0 {
-                format!("Reads: {} · Edits: {} · ", self.turn_reads, self.turn_edits)
-            } else {
-                String::new()
-            };
-            let hint = if self.composer.is_empty() {
-                format!("{counts}Type + Enter to queue follow-up · Esc to interrupt")
-            } else {
-                format!("{counts}Press Enter to queue follow-up · Esc to interrupt turn")
-            };
-            dock_rows.push(format!(
-                "  {}",
-                self.paint("2", &truncate_visible(&hint, cols.saturating_sub(4)))
-            ));
-        } else if self.composer.is_empty() {
-            let hint = "/help commands · Tab complete · Ctrl+J newline · Ctrl+C ×2 quit";
-            dock_rows.push(format!(
-                "  {}",
-                self.paint("2", &truncate_visible(hint, cols.saturating_sub(4)))
-            ));
-        }
+            // 6. Subtle bottom helper bar
+            if let Some((ref msg, _)) = self.transient_notice {
+                let clipped = truncate_visible(msg, cols.saturating_sub(4));
+                dock_rows.push(format!("  {}", self.paint("33", &clipped)));
+            } else if self.agent_busy {
+                let counts = if self.turn_reads > 0 || self.turn_edits > 0 {
+                    format!("Reads: {} · Edits: {} · ", self.turn_reads, self.turn_edits)
+                } else {
+                    String::new()
+                };
+                let hint = if self.composer.is_empty() {
+                    format!("{counts}Type + Enter to queue follow-up · Esc to interrupt")
+                } else {
+                    format!("{counts}Press Enter to queue follow-up · Esc to interrupt turn")
+                };
+                dock_rows.push(format!(
+                    "  {}",
+                    self.paint("2", &truncate_visible(&hint, cols.saturating_sub(4)))
+                ));
+            } else if self.composer.is_empty() {
+                let hint = "/help commands · Tab complete · Ctrl+J newline · Ctrl+C ×2 quit";
+                dock_rows.push(format!(
+                    "  {}",
+                    self.paint("2", &truncate_visible(hint, cols.saturating_sub(4)))
+                ));
+            }
+            (target_cursor_row, target_cursor_col)
+        };
 
         let total_rows = dock_rows.len();
         frame_buf.push_str(&dock_rows.join("\r\n"));
@@ -316,6 +560,130 @@ impl DockShared {
 
         self.dock_drawn = true;
         self.cursor_row_in_dock = target_cursor_row;
+    }
+
+    fn format_question_selector_rows(&self, qp: &ActiveQuestionPrompt, cols: usize) -> Vec<String> {
+        let mut rows = Vec::new();
+        let max_w = cols.saturating_sub(6);
+
+        // Slide tab bar
+        if qp.questions.len() > 1 {
+            let tabs: Vec<String> = qp
+                .questions
+                .iter()
+                .enumerate()
+                .map(|(i, q)| {
+                    let marker = if qp.slides[i].answered { "✓" } else { "○" };
+                    let label = q
+                        .header
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::trim)
+                        .unwrap_or("Question");
+                    let chip = format!(" {}/{} {} {} ", i + 1, qp.questions.len(), marker, label);
+                    if i == qp.slide_idx {
+                        self.paint("1;36", &format!("[{chip}]"))
+                    } else {
+                        self.paint("2", &format!(" {chip} "))
+                    }
+                })
+                .collect();
+            rows.push(format!("  {}", tabs.join(" ")));
+        } else if let Some(hdr) = qp.questions[0].header.as_deref().filter(|s| !s.is_empty()) {
+            rows.push(format!("  {}", self.paint("1;36", &format!("[ {hdr} ]"))));
+        }
+
+        let q = &qp.questions[qp.slide_idx];
+        let slide = &qp.slides[qp.slide_idx];
+        rows.push(format!(
+            "  {} {}",
+            self.paint("1;33", "?"),
+            self.paint("1", &truncate_visible(&q.question, max_w))
+        ));
+
+        for (idx, opt) in q.options.iter().enumerate() {
+            let focused = slide.cursor == idx && !slide.editing_custom;
+            let pointer = if focused {
+                self.paint("1;36", "❯")
+            } else {
+                " ".to_string()
+            };
+            let mark = if q.multi_select {
+                if slide.selected[idx] {
+                    "[x]"
+                } else {
+                    "[ ]"
+                }
+            } else if slide.selected[idx] {
+                "●"
+            } else {
+                "○"
+            };
+            let num = idx + 1;
+            let desc = opt
+                .description
+                .as_deref()
+                .filter(|d| !d.trim().is_empty())
+                .map(|d| format!(" — {}", d.trim()))
+                .unwrap_or_default();
+            let line = truncate_visible(
+                &format!("{num}. {mark} {}{desc}", opt.label),
+                max_w.saturating_sub(2),
+            );
+            let styled = if focused {
+                self.paint("1;36", &line)
+            } else {
+                line
+            };
+            rows.push(format!("  {pointer} {styled}"));
+        }
+
+        // Built-in "Other (type custom answer…)" row
+        let other_idx = q.options.len();
+        let other_focused = slide.cursor == other_idx;
+        let pointer = if other_focused {
+            self.paint("1;36", "❯")
+        } else {
+            " ".to_string()
+        };
+        let other_num = other_idx + 1;
+        let other_line = if slide.editing_custom {
+            format!("{other_num}. Other: {}▌", slide.custom_text)
+        } else if !slide.custom_text.trim().is_empty() {
+            format!("{other_num}. ● Other: {}", slide.custom_text.trim())
+        } else {
+            format!("{other_num}. Other (type custom answer…)")
+        };
+        let styled_other = if other_focused {
+            self.paint(
+                "1;36",
+                &truncate_visible(&other_line, max_w.saturating_sub(2)),
+            )
+        } else {
+            self.paint("2", &truncate_visible(&other_line, max_w.saturating_sub(2)))
+        };
+        rows.push(format!("  {pointer} {styled_other}"));
+
+        // Footer controls
+        let footer = if slide.editing_custom {
+            "Type custom answer · Enter confirm · Esc back"
+        } else if qp.questions.len() > 1 {
+            if q.multi_select {
+                "↑/↓ move · Space toggle · ←/→ slides · Enter confirm · Esc cancel"
+            } else {
+                "↑/↓ or 1-9 select · ←/→ slides · Enter confirm · Esc cancel"
+            }
+        } else if q.multi_select {
+            "↑/↓ move · Space toggle · Enter confirm · Esc cancel"
+        } else {
+            "↑/↓ or 1-9 select · Enter confirm · Esc cancel"
+        };
+        rows.push(format!(
+            "  {}",
+            self.paint("2", &truncate_visible(footer, cols.saturating_sub(4)))
+        ));
+
+        rows
     }
 
     fn format_status_rows(&self, cols: usize) -> Vec<String> {
@@ -627,6 +995,25 @@ impl EventSink for DockEventSink {
             }
         }
     }
+
+    fn prompt_user_questions(
+        &self,
+        questions: Vec<UserQuestion>,
+        respond: Box<dyn FnOnce(QuestionResponse) + Send>,
+    ) -> bool {
+        let Ok(mut guard) = self.shared.lock() else {
+            return false;
+        };
+        if !guard.is_tty || questions.is_empty() {
+            return false;
+        }
+        guard.collapse_thinking_if_active();
+        guard.flush_streaming_partial_to_scrollback();
+        guard.status = None;
+        guard.active_question = Some(ActiveQuestionPrompt::new(questions, respond));
+        guard.render();
+        true
+    }
 }
 
 pub struct ReplDock {
@@ -707,6 +1094,32 @@ impl ReplDock {
 
         match ev {
             TermEvent::Key(key) => {
+                if let Some(mut qp) = g.active_question.take() {
+                    match qp.handle_key(key) {
+                        QuestionAction::Redraw => {
+                            g.active_question = Some(qp);
+                            g.render();
+                        }
+                        QuestionAction::Finished(resp) => {
+                            let summary = match &resp {
+                                QuestionResponse::Answered(ans) => {
+                                    let icon = g.paint("32", "✔");
+                                    format!("  {icon} Answered {} question(s)", ans.len())
+                                }
+                                QuestionResponse::Cancelled => {
+                                    let icon = g.paint("33", "✕");
+                                    format!("  {icon} Cancelled question prompt")
+                                }
+                            };
+                            g.pending_scrollback.push(summary);
+                            if let Some(cb) = qp.respond.take() {
+                                cb(resp);
+                            }
+                            g.render();
+                        }
+                    }
+                    return ComposerAction::Redraw;
+                }
                 let action = g.composer.handle_key(key, agent_busy, has_queued);
                 if matches!(action, ComposerAction::Redraw) {
                     g.render();
@@ -720,6 +1133,11 @@ impl ReplDock {
                 action
             }
             TermEvent::Paste(text) => {
+                if let Some(ref mut qp) = g.active_question {
+                    let _ = qp.handle_paste(&text);
+                    g.render();
+                    return ComposerAction::Redraw;
+                }
                 g.composer.insert_str(&text);
                 g.render();
                 ComposerAction::Redraw
@@ -793,6 +1211,7 @@ impl ReplDock {
             g.collapse_thinking_if_active();
             g.flush_streaming_partial_to_scrollback();
             g.status = None;
+            g.active_question = None;
             g.agent_busy = false;
 
             if !report.streamed_answer && !report.answer.trim().is_empty() {
@@ -827,6 +1246,7 @@ impl ReplDock {
             g.collapse_thinking_if_active();
             g.flush_streaming_partial_to_scrollback();
             g.status = None;
+            g.active_question = None;
             g.agent_busy = false;
 
             if !was_streamed && !answer.trim().is_empty() {
@@ -1096,5 +1516,83 @@ mod tests {
             shared.composer.text(),
             "first queued follow-up\nsecond queued follow-up\ncurrently typing"
         );
+    }
+
+    #[test]
+    fn question_selector_supports_slides_options_custom_text_and_cancel() {
+        use devcode_core::QuestionOption;
+
+        let questions = vec![
+            UserQuestion {
+                header: Some("Exit key".to_string()),
+                question: "How should Ctrl+C exit?".to_string(),
+                options: vec![
+                    QuestionOption {
+                        label: "Double-press Ctrl+C".to_string(),
+                        description: Some("2s window".to_string()),
+                    },
+                    QuestionOption {
+                        label: "Single-press Ctrl+C".to_string(),
+                        description: None,
+                    },
+                ],
+                multi_select: false,
+            },
+            UserQuestion {
+                header: Some("Ctrl+D".to_string()),
+                question: "What about Ctrl+D?".to_string(),
+                options: vec![
+                    QuestionOption {
+                        label: "Remove entirely".to_string(),
+                        description: None,
+                    },
+                    QuestionOption {
+                        label: "Keep as fallback".to_string(),
+                        description: None,
+                    },
+                ],
+                multi_select: false,
+            },
+        ];
+
+        // 1. Multi-slide selection + custom "Other" text on slide 2
+        let mut qp = ActiveQuestionPrompt::new(questions.clone(), Box::new(|_| {}));
+        assert_eq!(qp.slide_idx, 0);
+        // Press '1' to pick option 1 and auto-advance to slide 2
+        assert!(matches!(
+            qp.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE)),
+            QuestionAction::Redraw
+        ));
+        assert_eq!(qp.slide_idx, 1);
+
+        // Press '3' (Other row) to enter custom typing mode, type "keep delete-forward", Enter to submit
+        assert!(matches!(
+            qp.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE)),
+            QuestionAction::Redraw
+        ));
+        for ch in "keep delete-forward".chars() {
+            assert!(matches!(
+                qp.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)),
+                QuestionAction::Redraw
+            ));
+        }
+        match qp.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)) {
+            QuestionAction::Finished(QuestionResponse::Answered(ans)) => {
+                assert_eq!(ans.len(), 2);
+                assert_eq!(ans[0].selected, vec!["Double-press Ctrl+C".to_string()]);
+                assert_eq!(ans[1].custom.as_deref(), Some("keep delete-forward"));
+            }
+            other => panic!(
+                "expected Answered, got {:?}",
+                matches!(other, QuestionAction::Redraw)
+            ),
+        }
+
+        // 2. Esc cancels immediately
+        let mut qp2 = ActiveQuestionPrompt::new(questions, Box::new(|_| {}));
+        assert!(matches!(
+            qp2.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            QuestionAction::Finished(QuestionResponse::Cancelled)
+        ));
     }
 }

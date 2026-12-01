@@ -56,6 +56,7 @@ impl ToolExecutor {
             def_create_pr(),
             def_update_pr(),
             def_pr_checks(),
+            def_ask_user(),
         ]
     }
 
@@ -82,6 +83,11 @@ impl ToolExecutor {
                 .exec_pr_checks(&call.arguments)
                 .await
                 .map(|s| (s, false)),
+            "ask_user" => Ok((
+                "Interactive prompting is unavailable in non-interactive mode — make a reasonable default choice and proceed."
+                    .to_string(),
+                false,
+            )),
             other => Err(anyhow::anyhow!("unknown tool `{other}`")),
         };
 
@@ -942,6 +948,44 @@ fn def_pr_checks() -> ToolDefinition {
                 "timeout_secs": { "type": "integer", "description": "Max seconds to wait when wait=true (10-120, default: 90)." },
                 "include_failed_logs": { "type": "boolean", "description": "Fetch failing GitHub Actions logs automatically (default: true)." }
             }
+        }),
+    }
+}
+
+fn def_ask_user() -> ToolDefinition {
+    ToolDefinition {
+        name: "ask_user".to_string(),
+        description: "Ask the user 1–4 short clarifying questions using an interactive slide-based option selector (with custom text input and cancel support). Use ONLY when a requirement is genuinely ambiguous — never ask about things you can verify in code.".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "questions": {
+                    "type": "array",
+                    "description": "Ordered list of 1–4 concise questions.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "header": { "type": "string", "description": "Short 1–3 word tab label (e.g., \"Exit key\")." },
+                            "question": { "type": "string", "description": "Clear, concise question text." },
+                            "multi_select": { "type": "boolean", "description": "Allow selecting multiple options (default: false)." },
+                            "options": {
+                                "type": "array",
+                                "description": "2–4 concrete choices (a custom 'Other' option is added automatically by the UI).",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "label": { "type": "string", "description": "Short option label." },
+                                        "description": { "type": "string", "description": "Optional brief explanation." }
+                                    },
+                                    "required": ["label"]
+                                }
+                            }
+                        },
+                        "required": ["question", "options"]
+                    }
+                }
+            },
+            "required": ["questions"]
         }),
     }
 }
