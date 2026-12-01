@@ -349,6 +349,41 @@ impl OxRuntime {
         }
     }
 
+    /// Appends a single conversation entry (`user`, `assistant`, `system`, `tool`) to the
+    /// active SageOx session via `ox agent <id> session log` so `devcode` sessions populate
+    /// the team ledger instead of remaining 0-entry ghost stubs.
+    pub async fn log_session_entry(&self, role: &str, content: &str) {
+        let Some(state) = self.active_state() else {
+            return;
+        };
+        let Some(agent_id) = self.agent_id() else {
+            return;
+        };
+        let Some(args) = format_session_log_args(agent_id, role, content) else {
+            return;
+        };
+        let _ = self.exec_ox(&state.ox_bin, &state.repo_root, &args).await;
+    }
+
+    /// Finalizes and saves the active SageOx recording session (`ox agent <id> session stop`)
+    /// so the daemon syncs it to the team ledger.
+    pub async fn stop_session(&self) -> Result<()> {
+        let Some(state) = self.active_state() else {
+            return Ok(());
+        };
+        let Some(agent_id) = self.agent_id() else {
+            return Ok(());
+        };
+        let args = vec![
+            "agent".to_string(),
+            agent_id.to_string(),
+            "session".to_string(),
+            "stop".to_string(),
+        ];
+        let _ = self.exec_ox(&state.ox_bin, &state.repo_root, &args).await?;
+        Ok(())
+    }
+
     /// Pre-flight redaction firewall executed before any prompt/context leaves the machine
     /// for a cloud subscription model.
     pub async fn redact_before_cloud(&self, text: &str) -> String {
@@ -643,6 +678,29 @@ fn parse_ox_code_output(kind: CodeQueryKind, raw: &str) -> OxCodeOutcome {
     OxCodeOutcome::Hits(trimmed.chars().take(6_000).collect())
 }
 
+#[must_use]
+pub fn format_session_log_args(agent_id: &str, role: &str, content: &str) -> Option<Vec<String>> {
+    let trimmed = content.trim();
+    if agent_id.trim().is_empty() || trimmed.is_empty() {
+        return None;
+    }
+    let valid_role = match role {
+        "user" | "assistant" | "system" | "tool" => role,
+        _ => "assistant",
+    };
+    let capped: String = trimmed.chars().take(4_000).collect();
+    Some(vec![
+        "agent".to_string(),
+        agent_id.trim().to_string(),
+        "session".to_string(),
+        "log".to_string(),
+        "--role".to_string(),
+        valid_role.to_string(),
+        "--content".to_string(),
+        capped,
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -702,5 +760,26 @@ Team whispers from SageOx coworkers:
             }
             OxCodeOutcome::FallbackNeeded { reason } => panic!("unexpected fallback: {reason}"),
         }
+    }
+
+    #[test]
+    fn builds_ox_session_log_args_and_caps_payload() {
+        assert_eq!(format_session_log_args("", "user", "hi"), None);
+        assert_eq!(format_session_log_args("Ox1234", "user", "   "), None);
+
+        let args = format_session_log_args("Ox1234", "user", "hello world").unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "agent",
+                "Ox1234",
+                "session",
+                "log",
+                "--role",
+                "user",
+                "--content",
+                "hello world"
+            ]
+        );
     }
 }

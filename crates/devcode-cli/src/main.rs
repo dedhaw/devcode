@@ -204,6 +204,7 @@ async fn main() -> Result<()> {
                 .run_turn_with_sink(&format!("/plan {joined}"), &ui)
                 .await?;
             ui.finish_turn(&report);
+            orchestrator.finalize_session().await;
             return Ok(());
         }
         Some(Commands::Scout { question }) => {
@@ -218,6 +219,9 @@ async fn main() -> Result<()> {
                 orchestrator.local.model_id(),
                 orchestrator.config.scout_think,
             );
+            orchestrator.ox.log_session_entry("user", &joined).await;
+            orchestrator.ox.log_session_entry("assistant", &ans).await;
+            orchestrator.finalize_session().await;
             return Ok(());
         }
         Some(
@@ -230,10 +234,13 @@ async fn main() -> Result<()> {
         let ui = TurnUiSession::start();
         let report = orchestrator.run_turn_with_sink(&one_shot, &ui).await?;
         ui.finish_turn(&report);
+        orchestrator.finalize_session().await;
         return Ok(());
     }
 
-    run_repl(&mut orchestrator).await
+    let repl_res = run_repl(&mut orchestrator).await;
+    orchestrator.finalize_session().await;
+    repl_res
 }
 
 async fn handle_auth_action(action: &AuthAction) -> Result<()> {

@@ -353,6 +353,12 @@ impl HybridOrchestrator {
         estimate_history_tokens(&self.history)
     }
 
+    /// Finalizes the active SageOx recording session (`ox agent <id> session stop`)
+    /// so recorded turns sync cleanly to the team ledger on exit.
+    pub async fn finalize_session(&self) {
+        let _ = self.ox.stop_session().await;
+    }
+
     #[must_use]
     pub fn history_checkpoint(&self) -> usize {
         self.history.len()
@@ -724,6 +730,8 @@ Respond ONLY with a valid JSON object matching this schema:\n\
             let a_msg = Message::assistant(formatted.clone(), Vec::new());
             let _ = self.session_recorder.append(&u_msg, None);
             let _ = self.session_recorder.append(&a_msg, Some(&model_used));
+            self.ox.log_session_entry("user", user_input).await;
+            self.ox.log_session_entry("assistant", &formatted).await;
             self.history.push(u_msg);
             self.history.push(a_msg);
 
@@ -753,6 +761,8 @@ Respond ONLY with a valid JSON object matching this schema:\n\
             let _ = self
                 .session_recorder
                 .append(&a_msg, Some(self.local.model_id()));
+            self.ox.log_session_entry("user", user_input).await;
+            self.ox.log_session_entry("assistant", &answer).await;
             self.history.push(u_msg);
             self.history.push(a_msg);
 
@@ -801,6 +811,7 @@ Respond ONLY with a valid JSON object matching this schema:\n\
 
         let user_msg = Message::user(enriched_input);
         let _ = self.session_recorder.append(&user_msg, None);
+        self.ox.log_session_entry("user", user_input).await;
         self.history.push(user_msg);
 
         // Reset per-turn duplicate-read slice tracker so new turns always read fresh content
@@ -912,6 +923,7 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                 } else {
                     None
                 };
+                self.ox.log_session_entry("assistant", &answer).await;
                 return Ok(TurnReport {
                     answer,
                     route,
@@ -1115,6 +1127,7 @@ Respond ONLY with a valid JSON object matching this schema:\n\
         let _ = self
             .session_recorder
             .append(&final_assistant, Some(&final_resp.model));
+        self.ox.log_session_entry("assistant", &answer).await;
         self.history.push(final_assistant);
 
         let auto_commit_sha = if self.config.auto_commit {
