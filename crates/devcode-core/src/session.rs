@@ -180,6 +180,54 @@ pub fn compact_stale_tool_outputs(
     (out, compacted)
 }
 
+/// Loads a local session JSONL file and returns the replayed messages (in order).
+/// Malformed lines are skipped.
+#[must_use]
+pub fn load_session(path: &Path) -> Vec<Message> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(entry) = serde_json::from_str::<SessionEntry>(line) {
+            out.push(entry.message);
+        }
+    }
+    out
+}
+
+/// Lists local session files (id, path, mtime) in the data dir, newest first.
+#[must_use]
+pub fn list_local_sessions() -> Vec<(String, PathBuf, std::time::SystemTime)> {
+    let dir = DevcodeConfig::data_dir().join("sessions");
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        out.push((id, path, mtime));
+    }
+    out.sort_by(|a, b| b.2.cmp(&a.2));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,3 +267,4 @@ mod tests {
         assert!(after < before);
     }
 }
+

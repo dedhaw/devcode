@@ -78,7 +78,7 @@ fn default_scout_max_steps() -> usize {
 }
 
 fn default_builder_max_steps() -> usize {
-    200
+    28
 }
 
 fn default_local_step_timeout_secs() -> u64 {
