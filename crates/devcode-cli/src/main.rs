@@ -1,5 +1,6 @@
 mod composer;
 mod dock;
+mod resume;
 mod ui;
 
 use std::fmt::Write as FmtWrite;
@@ -573,6 +574,36 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
             );
             continue;
         }
+        if input == "/resume" || input.starts_with("/resume ") {
+            let arg = input
+                .strip_prefix("/resume")
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let target = if arg.is_empty() {
+                resume::pick_session()
+            } else if let Some(rest) = arg.strip_prefix("ox ") {
+                Some(resume::ResumeTarget::Ox(rest.trim().to_string()))
+            } else {
+                Some(resume::ResumeTarget::Devcode(arg))
+            };
+            match target {
+                None => {
+                    dock.print_block("  No sessions to resume.\n");
+                }
+                Some(resume::ResumeTarget::Devcode(id)) => {
+                    match resume::resume_devcode(orch, &id) {
+                        Ok(msg) => dock.print_block(&format!("  {msg}\n")),
+                        Err(e) => dock.print_error(&format!("Resume error: {e:#}")),
+                    }
+                }
+                Some(resume::ResumeTarget::Ox(id)) => match resume::resume_ox(&id) {
+                    Ok(transcript) => dock.print_block(&format!("  {transcript}\n")),
+                    Err(e) => dock.print_error(&format!("Resume error: {e:#}")),
+                },
+            }
+            continue;
+        }
         if input == "/clear" {
             orch.clear_history();
             dock.print_block("  Cleared conversation history (system prompt preserved).\n");
@@ -773,6 +804,7 @@ fn repl_help_text() -> &'static str {
   /map [refresh]      Inspect or refresh the persistent file/symbol & exploration cache\n\
   /compact            Compact older turns while keeping Ollama KV-cache prefix intact\n\
   /clear              Clear conversation history (system prompt preserved)\n\
+  /resume [id]        Resume a local devcode session (or `/resume ox <id>` to view an ox session)\n\
   /quit               Exit devcode\n\n\
 Live Controls:\n\
   Enter (while busy)  Queue follow-up prompt (auto-runs when current turn completes)\n\

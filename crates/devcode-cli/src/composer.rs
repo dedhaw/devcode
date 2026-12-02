@@ -28,7 +28,7 @@ pub struct SlashMenuEntry {
 }
 
 fn builtin_slash_menu() -> Vec<SlashMenuEntry> {
-    let items: [(&str, &str, bool, bool); 15] = [
+    let items: [(&str, &str, bool, bool); 16] = [
         (
             "/plan",
             "Create a structured plan (`ox plan` or local markdown)",
@@ -91,6 +91,12 @@ fn builtin_slash_menu() -> Vec<SlashMenuEntry> {
             false,
         ),
         ("/compact", "Compact older conversation turns", false, false),
+        (
+            "/resume",
+            "Resume a local devcode session or view an ox session",
+            true,
+            false,
+        ),
         (
             "/clear",
             "Clear conversation history (keep system prompt)",
@@ -544,7 +550,7 @@ impl LineComposer {
             }
         }
 
-        let specs: [(&str, &str); 13] = [
+        let specs: [(&str, &str); 14] = [
             ("/plan", " <topic>"),
             ("/scout", " <question>"),
             ("/think", " <level>"),
@@ -555,6 +561,7 @@ impl LineComposer {
             ("/provider", " <id>"),
             ("/status", ""),
             ("/compact", ""),
+            ("/resume", " [id]"),
             ("/clear", ""),
             ("/help", ""),
             ("/quit", ""),
