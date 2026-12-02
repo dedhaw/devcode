@@ -1128,10 +1128,10 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                     .await;
             }
 
-            let step_had_mutation = resp
-                .tool_calls
-                .iter()
-                .any(|tc| matches!(tc.name.as_str(), "edit_file" | "write_file"));
+            let step_had_mutation = resp.tool_calls.iter().any(|tc| {
+                matches!(tc.name.as_str(), "edit_file" | "write_file")
+                    || (tc.name == "bash" && is_bash_file_mutation(&tc.arguments))
+            });
             if step_had_mutation {
                 has_edited = true;
                 consecutive_read_steps = 0;
@@ -1674,6 +1674,26 @@ fn is_productive_bash_command(args: &serde_json::Value) -> bool {
         || lower.contains(" >> ")
         || lower.contains("<<")
         || lower.contains("tee ")
+}
+
+/// Returns `true` when a `bash` call writes or patches files directly (e.g. `cat > file`,
+/// heredoc redirection, `tee`, or inline `python3` file edits) so `has_edited` and thinking
+/// telemetry stay accurate even when the model edits via shell.
+#[must_use]
+fn is_bash_file_mutation(args: &serde_json::Value) -> bool {
+    let Some(cmd) = args.get("command").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    let lower = cmd.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower.contains(" > ")
+        || lower.contains(" >> ")
+        || lower.contains("<<")
+        || lower.contains("tee ")
+        || lower.contains("sed -i")
+        || (lower.contains("python") && (lower.contains("write_text") || lower.contains("open(")))
 }
 
 /// Returns `true` when a `bash` call is reading file contents via `sed`/`cat`/`head`/`tail`/`nl`
