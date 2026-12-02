@@ -928,12 +928,12 @@ Respond ONLY with a valid JSON object matching this schema:\n\
         let mut last_step_think = self.config.builder_think;
         let max_steps = self.config.builder_max_steps.max(4);
         let max_ctx_tokens = u64::try_from(self.config.local_num_ctx).unwrap_or(98_304);
-        let soft_compact_threshold = 24_000u64.min((max_ctx_tokens * 60) / 100);
+        let soft_compact_threshold = 36_000u64.min((max_ctx_tokens * 60) / 100);
 
         for step in 0..max_steps {
             let mut est_tokens = estimate_history_tokens(&self.history);
             if est_tokens > soft_compact_threshold {
-                let (compacted, compacted_count) = compact_stale_tool_outputs(&self.history, 4);
+                let (compacted, compacted_count) = compact_stale_tool_outputs(&self.history, 8);
                 if compacted_count > 0 {
                     let after_tokens = estimate_history_tokens(&compacted);
                     self.history = compacted;
@@ -1247,6 +1247,10 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                         tool_output.push_str(&format!(
                             "\n[Builder pacing note: You have spent 4 steps exploring (~{cur_k}k tokens in context). Start applying changes with `edit_file`/`write_file` now, or call `ask_user` ONLY if a requirement is genuinely ambiguous.]"
                         ));
+                    } else if !has_edited && consecutive_read_steps == 8 {
+                        tool_output.push_str(
+                            "\n[Builder pacing note: You have spent 8 steps exploring without editing any files. Stop reading and immediately apply your first edit with `edit_file` or `write_file` now.]",
+                        );
                     }
                     if step + 2 == max_steps {
                         tool_output.push_str(
