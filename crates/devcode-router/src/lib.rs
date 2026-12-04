@@ -485,7 +485,7 @@ impl HybridOrchestrator {
                         messages: msgs.clone(),
                         tools: defs.clone(),
                         think: self.config.scout_think,
-                        temperature: Some(0.1),
+                        temperature: Some(self.config.local_temperature),
                     },
                     &tracker,
                 )
@@ -568,7 +568,7 @@ impl HybridOrchestrator {
                     messages: msgs,
                     tools: Vec::new(),
                     think: ThinkLevel::Low,
-                    temperature: Some(0.1),
+                    temperature: Some(self.config.local_temperature),
                 },
                 &tracker,
             )
@@ -701,7 +701,7 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                         messages: plan_msgs,
                         tools: Vec::new(),
                         think: ThinkLevel::XHigh,
-                        temperature: Some(0.2),
+                        temperature: Some(self.config.local_temperature),
                     },
                     &quiet_sink,
                 )
@@ -978,7 +978,7 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                         messages: self.history.clone(),
                         tools: defs.clone(),
                         think: step_think,
-                        temperature: Some(0.1),
+                        temperature: Some(self.config.local_temperature),
                     },
                     &tracker,
                 )
@@ -1345,7 +1345,7 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                     messages: synth_msgs,
                     tools: Vec::new(),
                     think: ThinkLevel::Low,
-                    temperature: Some(0.1),
+                    temperature: Some(self.config.local_temperature),
                 },
                 &tracker,
             )
