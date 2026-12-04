@@ -13,6 +13,8 @@ pub struct DevcodeConfig {
     pub local_model: String,
     #[serde(default = "default_num_ctx")]
     pub local_num_ctx: usize,
+    #[serde(default = "default_local_temperature")]
+    pub local_temperature: f32,
     #[serde(default = "default_scout_think")]
     pub scout_think: ThinkLevel,
     #[serde(default = "default_builder_think")]
@@ -55,6 +57,10 @@ fn default_local_model() -> String {
 
 fn default_num_ctx() -> usize {
     98_304
+}
+
+fn default_local_temperature() -> f32 {
+    1.0
 }
 
 fn default_scout_think() -> ThinkLevel {
@@ -111,6 +117,7 @@ impl Default for DevcodeConfig {
             ollama_base_url: default_ollama_url(),
             local_model: default_local_model(),
             local_num_ctx: default_num_ctx(),
+            local_temperature: default_local_temperature(),
             scout_think: default_scout_think(),
             builder_think: default_builder_think(),
             cloud_backend: default_cloud_backend(),
