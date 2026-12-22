@@ -32,13 +32,13 @@ install: ## Install `devcode` binary into ~/.cargo/bin
 	$(CARGO) install --path crates/devcode-cli --force
 
 run: build ## Start interactive devcode REPL (runs `ox agent prime` when .sageox/ exists)
-	$(BIN) --local-model "$(MODEL)" $(ARGS)
+	$(BIN) $(if $(DEBUG),--debug) --local-model "$(MODEL)" $(ARGS)
 
 fast: build ## Start interactive REPL skipping startup `ox agent prime` (--no-prime)
-	$(BIN) --no-prime --local-model "$(MODEL)" $(ARGS)
+	$(BIN) --no-prime $(if $(DEBUG),--debug) --local-model "$(MODEL)" $(ARGS)
 
 run-local: build ## Start REPL using the agents from `devcode setup` (no --local-model override, --no-prime)
-	$(BIN) --no-prime $(ARGS)
+	$(BIN) --no-prime $(if $(DEBUG),--debug) $(ARGS)
 
 setup: build ## Configure orchestrator/coding/research agents (usage: make setup [FORCE=1] [LOCAL_ONLY=1])
 	$(BIN) setup $(if $(FORCE),--force) $(if $(LOCAL_ONLY),--local-only) $(ARGS)
@@ -48,15 +48,15 @@ doctor: build ## Check SageOx (OxMode), Ollama (inkling-2-mini-64k), and Subscri
 
 scout: build ## Run a fast read-only local Scout query (usage: make scout Q="...")
 	@if [ -z "$(Q)" ]; then echo "Usage: make scout Q=\"your codebase question\""; exit 1; fi
-	$(BIN) --no-prime --local-model "$(MODEL)" scout "$(Q)"
+	$(BIN) --no-prime $(if $(DEBUG),--debug) --local-model "$(MODEL)" scout "$(Q)"
 
 plan: build ## Create an adaptive plan: `ox plan` if .sageox/ active, else .devcode/plans/*.md (usage: make plan TOPIC="...")
 	@if [ -z "$(TOPIC)" ]; then echo "Usage: make plan TOPIC=\"feature or refactor to plan\""; exit 1; fi
-	$(BIN) --local-model "$(MODEL)" plan "$(TOPIC)"
+	$(BIN) $(if $(DEBUG),--debug) --local-model "$(MODEL)" plan "$(TOPIC)"
 
 prompt: build ## Run a one-shot task non-interactively (usage: make prompt P="...")
 	@if [ -z "$(P)" ]; then echo "Usage: make prompt P=\"task description\""; exit 1; fi
-	$(BIN) --local-model "$(MODEL)" -p "$(P)"
+	$(BIN) $(if $(DEBUG),--debug) --local-model "$(MODEL)" -p "$(P)"
 
 auth-status: build ## Display status of all OAuth subscriptions, Keychain/auth.json keys, and CLI bridges
 	$(BIN) auth status

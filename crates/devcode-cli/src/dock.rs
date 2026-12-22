@@ -307,6 +307,8 @@ struct DockShared {
     transient_notice: Option<(String, Instant)>,
     streaming_partial: String,
     printed_stream_gap: bool,
+    debug: bool,
+    show_thinking: bool,
     pending_scrollback: Vec<String>,
     dock_drawn: bool,
     cursor_row_in_dock: usize,
@@ -315,7 +317,7 @@ struct DockShared {
 }
 
 impl DockShared {
-    fn new(think: ThinkLevel, is_tty: bool) -> Self {
+    fn new(think: ThinkLevel, is_tty: bool, debug: bool) -> Self {
         let style = TerminalStyle::detect();
         let cols = crossterm::terminal::size()
             .map(|(w, _)| usize::from(w))
@@ -338,6 +340,8 @@ impl DockShared {
             transient_notice: None,
             streaming_partial: String::new(),
             printed_stream_gap: false,
+            debug,
+            show_thinking: false,
             pending_scrollback: Vec::new(),
             dock_drawn: false,
             cursor_row_in_dock: 0,
@@ -381,7 +385,7 @@ impl DockShared {
         if has_reasoning || elapsed_ms >= 350 {
             self.flush_streaming_partial_to_scrollback();
             let dur = format_duration_ms(elapsed_ms);
-            let step_tag = if max_steps > 1 {
+            let step_tag = if self.debug && max_steps > 1 {
                 format!("[{step}/{max_steps}] ")
             } else {
                 String::new()
@@ -416,6 +420,23 @@ impl DockShared {
             let glyph = self.paint("35", "✦");
             let text = self.paint("2", &format!("{detail}{summary_tail}"));
             self.pending_scrollback.push(format!("  {glyph} {text}"));
+            if self.show_thinking {
+                for line in reasoning_buf.lines().take(200) {
+                    let line =
+                        truncate_visible(line.trim_end(), self.cols.saturating_sub(6).max(20));
+                    if !line.is_empty() {
+                        self.pending_scrollback.push(format!(
+                            "  {} {}",
+                            self.paint("2", "│"),
+                            self.paint("2", &line)
+                        ));
+                    }
+                }
+                if reasoning_buf.lines().count() > 200 {
+                    self.pending_scrollback
+                        .push(self.paint("2", "  … (thinking truncated)"));
+                }
+            }
         }
     }
 
@@ -815,7 +836,7 @@ impl DockShared {
                     String::new()
                 };
 
-                let step_part = if *max_steps > 1 {
+                let step_part = if self.debug && *max_steps > 1 {
                     format!(" [{step}/{max_steps}]")
                 } else {
                     String::new()
@@ -1109,10 +1130,10 @@ pub struct ReplDock {
 }
 
 impl ReplDock {
-    pub fn enter(initial_think: ThinkLevel) -> anyhow::Result<Self> {
+    pub fn enter(initial_think: ThinkLevel, debug: bool) -> anyhow::Result<Self> {
         let is_tty =
             io::stdin().is_terminal() && io::stdout().is_terminal() && enable_raw_mode().is_ok();
-        let shared = Arc::new(Mutex::new(DockShared::new(initial_think, is_tty)));
+        let shared = Arc::new(Mutex::new(DockShared::new(initial_think, is_tty, debug)));
         let (tx, rx) = mpsc::unbounded_channel();
         let reader_stop = Arc::new(AtomicBool::new(false));
         let reader_paused = Arc::new(AtomicBool::new(false));
@@ -1207,6 +1228,21 @@ impl ReplDock {
                             g.render();
                         }
                     }
+                    return ComposerAction::Redraw;
+                }
+                if matches!(key.code, KeyCode::Char('o'))
+                    && key.modifiers.contains(KeyModifiers::CONTROL)
+                {
+                    g.show_thinking = !g.show_thinking;
+                    g.transient_notice = Some((
+                        if g.show_thinking {
+                            "Thinking: shown (Ctrl+O to hide)".to_string()
+                        } else {
+                            "Thinking: hidden (Ctrl+O to show)".to_string()
+                        },
+                        Instant::now(),
+                    ));
+                    g.render();
                     return ComposerAction::Redraw;
                 }
                 let action = g.composer.handle_key(key, agent_busy, has_queued);
@@ -1583,7 +1619,7 @@ mod tests {
 
     #[test]
     fn interrupt_restores_queued_prompts_and_preserves_draft() {
-        let mut shared = DockShared::new(ThinkLevel::High, false);
+        let mut shared = DockShared::new(ThinkLevel::High, false, false);
         shared.agent_busy = true;
         shared
             .queued
