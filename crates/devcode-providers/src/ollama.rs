@@ -82,6 +82,14 @@ struct OllamaChatResponse {
     eval_count: u64,
 }
 
+/// One locally installed Ollama model, as reported by `ollama ls` / `/api/tags`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledModel {
+    pub name: String,
+    pub size_bytes: u64,
+    pub parameter_size: Option<String>,
+}
+
 impl OllamaProvider {
     #[must_use]
     pub fn new(base_url: &str, model: &str, num_ctx: usize) -> Self {
@@ -100,6 +108,73 @@ impl OllamaProvider {
     }
 
     #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Pulls `model` via streaming `POST /api/pull`, printing progress.
+    /// Returns once Ollama reports `status: done`.
+    pub async fn pull_model(&self, model: &str) -> Result<()> {
+        let url = format!("{}/api/pull", self.base_url);
+        let resp = self
+            .client
+            .post(&url)
+            .json(&serde_json::json!({ "model": model, "stream": true }))
+            .send()
+            .await
+            .with_context(|| {
+                format!("failed to reach Ollama at {url} (is `ollama serve` running?)")
+            })?;
+        let bytes = resp
+            .error_for_status()?
+            .bytes()
+            .await
+            .context("Ollama pull error")?;
+        let text = String::from_utf8_lossy(&bytes);
+        if text.contains("\"error\"") {
+            anyhow::bail!("Ollama pull failed: {text}");
+        }
+        eprintln!("  pulled {model}");
+        Ok(())
+    }
+
+    /// True if `GET /api/tags` answers — i.e. `ollama serve` is up.
+    pub async fn is_reachable(&self) -> bool {
+        self.list_local_models().await.is_ok()
+    }
+
+    /// Spawns a detached `ollama serve` (null stdio) and polls until reachable.
+    /// Returns `Ok(true)` if the server is up afterwards, `Ok(false)` if the
+    /// `ollama` binary is missing or the server did not come up in 10s.
+    pub async fn ensure_server_running(&self) -> bool {
+        if self.is_reachable().await {
+            return true;
+        }
+        if std::process::Command::new("ollama")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            return false;
+        }
+        let _ = std::process::Command::new("ollama")
+            .arg("serve")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if self.is_reachable().await {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[must_use]
     pub fn with_guards(mut self, max_step_duration: Duration, max_thinking_chars: usize) -> Self {
         if !max_step_duration.is_zero() {
             self.max_step_duration = max_step_duration;
@@ -110,7 +185,8 @@ impl OllamaProvider {
         self
     }
 
-    pub async fn list_local_models(&self) -> Result<Vec<String>> {
+    /// One row of `ollama ls` (from `GET /api/tags`).
+    pub async fn list_installed_models(&self) -> Result<Vec<InstalledModel>> {
         let url = format!("{}/api/tags", self.base_url);
         let resp: Value = self
             .client
@@ -122,8 +198,7 @@ impl OllamaProvider {
             .error_for_status()?
             .json()
             .await?;
-
-        let names = resp
+        Ok(resp
             .get("models")
             .and_then(Value::as_array)
             .map(|arr| {
@@ -131,12 +206,28 @@ impl OllamaProvider {
                     .filter_map(|m| {
                         m.get("name")
                             .and_then(Value::as_str)
-                            .map(ToString::to_string)
+                            .map(|name| InstalledModel {
+                                name: name.to_string(),
+                                size_bytes: m.get("size").and_then(Value::as_u64).unwrap_or(0),
+                                parameter_size: m
+                                    .get("details")
+                                    .and_then(|d| d.get("parameter_size"))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string),
+                            })
                     })
                     .collect()
             })
-            .unwrap_or_default();
-        Ok(names)
+            .unwrap_or_default())
+    }
+
+    pub async fn list_local_models(&self) -> Result<Vec<String>> {
+        Ok(self
+            .list_installed_models()
+            .await?
+            .into_iter()
+            .map(|m| m.name)
+            .collect())
     }
 
     #[must_use]

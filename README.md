@@ -94,6 +94,23 @@ At startup, `devcode-ox` checks whether `ox init` (`.sageox/`) has been initiali
 
 ---
 
+## First-Time Setup
+
+On first interactive launch (no config file anywhere), `devcode` runs `devcode setup` and asks for three agents:
+
+- **Orchestrator** — plans (`/plan`), synthesizes research, escalates after 2 failed verifications. Cloud subscription / API / CLI, or local.
+- **Coding** — the Builder: read-before-edit changes + `sandbox-exec` verification (Ollama, per-role model/think level).
+- **Research** — the Scout: read-only exploration, briefs the orchestrator (Ollama, per-role model/think level).
+
+Setup starts `ollama serve` for you if needed, lists installed models, and pulls a missing one on request — no hand-run `ollama` commands. Choices persist to the global `config.toml` (`0600`, `[agents.*]`) and are re-runnable anytime:
+
+```bash
+devcode setup            # interactive (prompts to reconfigure if already set up)
+devcode setup --force --local-only
+```
+
+Non-interactive runs skip the wizard and use defaults; run `devcode setup` explicitly to configure.
+
 ## Quick Start & Commands
 
 Run `make` (or `make help`) for all local workflows:

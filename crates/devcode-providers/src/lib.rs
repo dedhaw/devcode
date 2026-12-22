@@ -93,6 +93,28 @@ pub fn instantiate_provider(
 /// environment variables, or installed official Subscription CLIs (`claude`, `codex`, `gemini`).
 #[must_use]
 pub fn resolve_cloud_provider(cfg: &DevcodeConfig) -> Option<Box<dyn ModelProvider>> {
+    // Setup-assigned orchestrator takes precedence over the legacy flat field.
+    let pref = cfg.orchestrator_backend().trim();
+    if !pref.is_empty() && !pref.eq_ignore_ascii_case("auto") && !pref.eq_ignore_ascii_case("local")
+    {
+        if let Some(pid) = ProviderId::parse(pref) {
+            let model = cfg
+                .agents
+                .orchestrator
+                .model
+                .clone()
+                .or_else(|| cfg.cloud_model.clone());
+            return instantiate_provider(pid, model);
+        }
+    }
+    if cfg
+        .agents
+        .orchestrator
+        .backend
+        .eq_ignore_ascii_case("local")
+    {
+        return None;
+    }
     let pref = cfg.cloud_backend.trim();
     if !pref.is_empty() && !pref.eq_ignore_ascii_case("auto") {
         if let Some(pid) = ProviderId::parse(pref) {
@@ -136,7 +158,13 @@ pub fn resolve_cloud_provider(cfg: &DevcodeConfig) -> Option<Box<dyn ModelProvid
 
 #[must_use]
 pub fn build_local_ollama_provider(cfg: &DevcodeConfig) -> OllamaProvider {
-    OllamaProvider::new(&cfg.ollama_base_url, &cfg.local_model, cfg.local_num_ctx).with_guards(
+    build_agent_ollama_provider(cfg, cfg.coding_model())
+}
+
+/// Builds an Ollama provider for one setup-assigned agent (coding/research).
+#[must_use]
+pub fn build_agent_ollama_provider(cfg: &DevcodeConfig, model: &str) -> OllamaProvider {
+    OllamaProvider::new(&cfg.ollama_base_url, model, cfg.local_num_ctx).with_guards(
         std::time::Duration::from_secs(cfg.local_step_timeout_secs),
         cfg.local_max_thinking_chars,
     )

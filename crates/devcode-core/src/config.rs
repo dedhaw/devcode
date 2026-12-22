@@ -45,6 +45,128 @@ pub struct DevcodeConfig {
     /// Automatically record turns to the active SageOx team ledger when `.sageox/` is present
     #[serde(default = "default_ox_record")]
     pub ox_record: bool,
+    /// Per-role agent assignments written by `devcode setup` (orchestrator / coding / research).
+    /// When `setup_completed` is true these take precedence over the legacy
+    /// `local_model` / `*_think` / `cloud_backend` fields above.
+    #[serde(default)]
+    pub agents: AgentsConfig,
+    /// True once `devcode setup` has run. Absence of a config file (or this
+    /// flag being false) triggers the first-run wizard on an interactive launch.
+    #[serde(default)]
+    pub setup_completed: bool,
+}
+
+/// The three named roles `devcode setup` assigns a backend to.
+/// - `orchestrator`: plans, synthesizes Scout findings, and escalates after
+///   2 failed verification loops (cloud subscription / API / local fallback).
+/// - `coding`: the Builder — read-before-edit file changes + verification.
+/// - `research`: the Scout — read-only exploration, briefs the orchestrator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentKind {
+    Orchestrator,
+    Coding,
+    Research,
+}
+
+impl AgentKind {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Orchestrator => "orchestrator",
+            Self::Coding => "coding",
+            Self::Research => "research",
+        }
+    }
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "orchestrator" | "architect" => Some(Self::Orchestrator),
+            "coding" | "builder" => Some(Self::Coding),
+            "research" | "scout" => Some(Self::Research),
+            _ => None,
+        }
+    }
+}
+
+/// One agent's backend. `backend` is `"local"` (Ollama, `model` required) or a
+/// `devcode_providers::auth::ProviderId` string (e.g. `"claude-cli"`,
+/// `"openai-codex"`, `"anthropic"`) for cloud/API roles. `"auto"` is only
+/// meaningful for the orchestrator: resolve via vault/env/CLI bridges.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentConfig {
+    #[serde(default = "default_local_backend")]
+    pub backend: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Thinking effort for local agents (`none|minimal|low|medium|high|xhigh|max`);
+    /// ignored for cloud backends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub think: Option<ThinkLevel>,
+}
+
+fn default_local_backend() -> String {
+    "local".to_string()
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            backend: default_local_backend(),
+            model: None,
+            think: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AgentsConfig {
+    #[serde(default)]
+    pub orchestrator: AgentConfig,
+    #[serde(default)]
+    pub coding: AgentConfig,
+    #[serde(default)]
+    pub research: AgentConfig,
+}
+
+impl AgentsConfig {
+    #[must_use]
+    pub fn get(&self, kind: AgentKind) -> &AgentConfig {
+        match kind {
+            AgentKind::Orchestrator => &self.orchestrator,
+            AgentKind::Coding => &self.coding,
+            AgentKind::Research => &self.research,
+        }
+    }
+    pub fn get_mut(&mut self, kind: AgentKind) -> &mut AgentConfig {
+        match kind {
+            AgentKind::Orchestrator => &mut self.orchestrator,
+            AgentKind::Coding => &mut self.coding,
+            AgentKind::Research => &mut self.research,
+        }
+    }
+    /// Sensible all-local default: small/fast model for research, stronger
+    /// thinking for coding, local fallback orchestrator.
+    #[must_use]
+    pub fn all_local(model: &str) -> Self {
+        Self {
+            orchestrator: AgentConfig {
+                backend: "local".into(),
+                model: Some(model.into()),
+                think: Some(ThinkLevel::XHigh),
+            },
+            coding: AgentConfig {
+                backend: "local".into(),
+                model: Some(model.into()),
+                think: Some(ThinkLevel::High),
+            },
+            research: AgentConfig {
+                backend: "local".into(),
+                model: Some(model.into()),
+                think: Some(ThinkLevel::Low),
+            },
+        }
+    }
 }
 
 fn default_ollama_url() -> String {
@@ -131,11 +253,86 @@ impl Default for DevcodeConfig {
             auto_worktree: default_auto_worktree(),
             auto_commit: default_auto_commit(),
             ox_record: default_ox_record(),
+            agents: AgentsConfig::all_local("inkling-2-mini-64k:latest"),
+            setup_completed: false,
         }
     }
 }
 
 impl DevcodeConfig {
+    /// Effective coding-agent model (agents take precedence once setup ran).
+    #[must_use]
+    pub fn coding_model(&self) -> &str {
+        self.agents
+            .coding
+            .model
+            .as_deref()
+            .unwrap_or(&self.local_model)
+    }
+    #[must_use]
+    pub fn research_model(&self) -> &str {
+        self.agents
+            .research
+            .model
+            .as_deref()
+            .unwrap_or(&self.local_model)
+    }
+    #[must_use]
+    pub fn coding_think(&self) -> ThinkLevel {
+        self.agents.coding.think.unwrap_or(self.builder_think)
+    }
+    #[must_use]
+    pub fn research_think(&self) -> ThinkLevel {
+        self.agents.research.think.unwrap_or(self.scout_think)
+    }
+    /// Orchestrator backend: a ProviderId string, `"local"`, or `"auto"`.
+    #[must_use]
+    pub fn orchestrator_backend(&self) -> &str {
+        self.agents.orchestrator.backend.as_str()
+    }
+    /// Syncs the legacy flat fields from the agent assignments so code paths
+    /// that still read `local_model` / `*_think` / `cloud_backend` stay correct.
+    pub fn sync_legacy_from_agents(&mut self) {
+        self.local_model = self.coding_model().to_string();
+        self.builder_think = self.coding_think();
+        self.scout_think = self.research_think();
+        if !self
+            .agents
+            .orchestrator
+            .backend
+            .eq_ignore_ascii_case("local")
+        {
+            self.cloud_backend = self.orchestrator_backend().to_string();
+            self.cloud_model = self.agents.orchestrator.model.clone();
+        }
+    }
+
+    /// Writes the config to the global `config.toml` with `0600` permissions.
+    pub fn save_global(&self) -> Result<PathBuf> {
+        let path = Self::config_dir().join("config.toml");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let raw = toml::to_string_pretty(self)?;
+        std::fs::write(&path, raw)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(path)
+    }
+
+    /// True when no global or repo config file exists (first launch ever).
+    #[must_use]
+    pub fn is_first_run(repo_root: Option<&Path>) -> bool {
+        if let Some(root) = repo_root {
+            if root.join(".devcode").join("config.toml").exists() {
+                return false;
+            }
+        }
+        !Self::config_dir().join("config.toml").exists()
+    }
     #[must_use]
     pub fn config_dir() -> PathBuf {
         dirs::config_dir()

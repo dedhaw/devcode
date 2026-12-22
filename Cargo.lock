@@ -338,6 +338,7 @@ dependencies = [
  "devcode-router",
  "serde_json",
  "tokio",
+ "toml",
  "tracing-subscriber",
  "unicode-width",
 ]
