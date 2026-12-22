@@ -218,6 +218,10 @@ pub struct HybridOrchestrator {
     pub prompt_ctx: PromptContext,
     pub session_recorder: LocalSessionRecorder,
     pub worktree: Option<SessionWorktree>,
+    /// One-shot route override for the next turn (`/mode`, Shift+Tab). Taken by `run_turn_with_sink`.
+    pub next_turn_override: Option<TaskRouteKind>,
+    /// Sticky route override for the whole session (`--mode`). Used when no one-shot override is set.
+    pub session_mode: Option<TaskRouteKind>,
     /// When true, the CLI shows per-step `[n/max]` badges. Off by default.
     pub debug: bool,
     pub history: Vec<Message>,
@@ -341,6 +345,8 @@ impl HybridOrchestrator {
             prompt_ctx,
             session_recorder,
             worktree,
+            next_turn_override: None,
+            session_mode: None,
             debug: false,
             history: vec![Message::system(builder_sys)],
             tool_step_counter: 0,
@@ -397,6 +403,23 @@ impl HybridOrchestrator {
     /// so recorded turns sync cleanly to the team ledger on exit.
     pub async fn finalize_session(&self) {
         let _ = self.ox.stop_session().await;
+    }
+
+    /// Sets the route override for the next turn only (consumed by the next `run_turn_with_sink`).
+    pub fn set_next_turn_override(&mut self, route: Option<TaskRouteKind>) {
+        self.next_turn_override = route;
+    }
+
+    /// Toggles the next-turn override between PlanFirst and LocalBuilderWithEscalation
+    /// and returns the new effective one-shot route.
+    pub fn toggle_next_turn_mode(&mut self) -> TaskRouteKind {
+        let next = if matches!(self.next_turn_override, Some(TaskRouteKind::PlanFirst)) {
+            TaskRouteKind::LocalBuilderWithEscalation
+        } else {
+            TaskRouteKind::PlanFirst
+        };
+        self.next_turn_override = Some(next);
+        next
     }
 
     #[must_use]
@@ -755,8 +778,13 @@ Respond ONLY with a valid JSON object matching this schema:\n\
             .history
             .iter()
             .any(|m| m.role == Role::Tool || !m.tool_calls.is_empty());
+        let one_shot = self.next_turn_override.take();
         let route = if invoked_skill.is_some() {
             TaskRouteKind::LocalBuilderWithEscalation
+        } else if let Some(override_route) = one_shot {
+            override_route
+        } else if let Some(session_route) = self.session_mode {
+            session_route
         } else {
             let base = classify_prompt(user_input);
             // Once a session has active Builder tool history, keep follow-up questions

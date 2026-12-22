@@ -23,7 +23,7 @@ use devcode_providers::{
     cli_bridge::discover_cli_bridges,
     instantiate_provider, resolve_cloud_provider, ModelProvider,
 };
-use devcode_router::HybridOrchestrator;
+use devcode_router::{HybridOrchestrator, TaskRouteKind};
 
 use crate::composer::ComposerAction;
 use crate::dock::ReplDock;
@@ -56,6 +56,10 @@ struct Cli {
     /// Show per-step `[n/max]` badges (hidden by default)
     #[arg(long)]
     debug: bool,
+
+    /// Sticky session mode: `plan` (always plan first) or `build` (always build, never auto-scout)
+    #[arg(long, value_parser = ["plan", "build"])]
+    mode: Option<String>,
 
     /// Edit directly in the current checkout instead of isolating onto a `devcode/<session>` git worktree
     #[arg(long)]
@@ -241,6 +245,11 @@ async fn main() -> Result<()> {
 
     let mut orchestrator = HybridOrchestrator::initialize(cfg, ox).await?;
     orchestrator.debug = cli.debug;
+    if let Some(mode) = &cli.mode {
+        if let Some(route) = parse_mode(mode) {
+            orchestrator.session_mode = Some(route);
+        }
+    }
 
     match cli.command {
         Some(Commands::Plan { topic }) => {
@@ -291,6 +300,25 @@ async fn main() -> Result<()> {
     let repl_res = run_repl(&mut orchestrator).await;
     orchestrator.finalize_session().await;
     repl_res
+}
+
+/// Parses a mode name into a route: `plan` -> PlanFirst, `build` -> LocalBuilderWithEscalation.
+#[must_use]
+fn parse_mode(s: &str) -> Option<TaskRouteKind> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "plan" => Some(TaskRouteKind::PlanFirst),
+        "build" => Some(TaskRouteKind::LocalBuilderWithEscalation),
+        _ => None,
+    }
+}
+
+#[must_use]
+fn mode_label(route: TaskRouteKind) -> &'static str {
+    match route {
+        TaskRouteKind::PlanFirst => "plan",
+        TaskRouteKind::LocalBuilderWithEscalation => "build",
+        TaskRouteKind::ScoutOnly => "scout",
+    }
 }
 
 async fn handle_auth_action(action: &AuthAction) -> Result<()> {
@@ -473,6 +501,14 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
                     let Some(ev) = maybe_ev else { break; };
                     match dock.handle_term_event(ev, false) {
                         ComposerAction::Submit(line) => line,
+                        ComposerAction::ToggleMode => {
+                            let next = orch.toggle_next_turn_mode();
+                            dock.print_block(&format!(
+                                "  Next turn mode: `{}` (one-shot, Shift+Tab to toggle)\n",
+                                mode_label(next)
+                            ));
+                            continue;
+                        }
                         ComposerAction::Exit => break,
                         _ => continue,
                     }
@@ -685,6 +721,31 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
             continue;
         }
 
+        if input == "/mode" || input.starts_with("/mode ") {
+            let arg = input.strip_prefix("/mode").unwrap_or("").trim();
+            if arg.is_empty() {
+                let current = orch
+                    .next_turn_override
+                    .map(mode_label)
+                    .or_else(|| orch.session_mode.map(mode_label))
+                    .unwrap_or("auto");
+                dock.print_block(&format!(
+                    "  Current mode: `{current}` (auto = classify per prompt)\n"
+                ));
+            } else if let Some(route) = parse_mode(arg) {
+                orch.set_next_turn_override(Some(route));
+                dock.print_block(&format!(
+                    "  Next turn mode: `{}` (one-shot — Shift+Tab to toggle)\n",
+                    mode_label(route)
+                ));
+            } else if matches!(arg, "clear" | "off" | "auto") {
+                orch.set_next_turn_override(None);
+                dock.print_block("  Next-turn mode override cleared (auto classify).\n");
+            } else {
+                dock.print_error("Usage: /mode plan | /mode build | /mode clear");
+            }
+            continue;
+        }
         if let Some(rest) = input.strip_prefix("/scout ") {
             let query = rest.trim().to_string();
             dock.begin_turn(input);
@@ -695,6 +756,7 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
             let mut should_exit = false;
 
             let mut scout_ans_for_cache: Option<String> = None;
+            let mut pending_toggle = false;
             {
                 let scout_fut = orch.run_scout_with_sink(&query, &sink);
                 tokio::pin!(scout_fut);
@@ -722,6 +784,9 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
                                 break;
                             };
                             match dock.handle_term_event(ev, true) {
+                                ComposerAction::ToggleMode => {
+                                    pending_toggle = true;
+                                }
                                 ComposerAction::Submit(queued_line) => {
                                     if queued_line == "/quit" || queued_line == "/exit" {
                                         should_exit = true;
@@ -750,6 +815,13 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
             if let Some(ans) = scout_ans_for_cache {
                 orch.repo_cache.record_exploration_note(&query, &ans);
             }
+            if pending_toggle {
+                let next = orch.toggle_next_turn_mode();
+                dock.print_block(&format!(
+                    "  Next turn mode: `{}` (one-shot, Shift+Tab to toggle)\n",
+                    mode_label(next)
+                ));
+            }
             if should_exit {
                 break;
             }
@@ -760,6 +832,7 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
         let checkpoint = orch.history_checkpoint();
         let sink = dock.sink();
         let mut interrupted = false;
+        let mut pending_toggle = false;
         let mut should_exit = false;
 
         {
@@ -786,6 +859,9 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
                             break;
                         };
                         match dock.handle_term_event(ev, true) {
+                            ComposerAction::ToggleMode => {
+                                pending_toggle = true;
+                            }
                             ComposerAction::Submit(queued_line) => {
                                 if queued_line == "/quit" || queued_line == "/exit" {
                                     interrupted = true;
@@ -813,6 +889,14 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
             }
         }
 
+        if pending_toggle {
+            let next = orch.toggle_next_turn_mode();
+            dock.print_block(&format!(
+                "  Next turn mode: `{}` (one-shot, Shift+Tab to toggle)\n",
+                mode_label(next)
+            ));
+        }
+
         if interrupted {
             orch.rollback_interrupted_turn(checkpoint);
             if !should_exit {
@@ -829,6 +913,7 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
 
 fn repl_help_text() -> &'static str {
     "Slash commands:\n\
+  /mode [plan|build|clear]  Set next turn to plan-first or build (one-shot; bare `/mode` shows current)
   /plan <topic>       Create an `ox plan` (when `.sageox/` active) or `.devcode/plans/<slug>.md` (standalone)\n\
   /scout <query>      Run a fast read-only local Scout (`inkling-2-mini-64k` @ `think: low`)\n\
   /skills [refresh]   List (or reload) discovered Agent Skills from `.agents/skills/`, `.claude/skills/`, etc.\n\
@@ -846,7 +931,8 @@ fn repl_help_text() -> &'static str {
   /quit               Exit devcode\n\n\
 Live Controls:\n\
   Enter (while busy)  Queue follow-up prompt (auto-runs when current turn completes)
-  Ctrl+O             Toggle full thinking output (shown as a block under each `Thought` line)\n\
+  Ctrl+O             Toggle full thinking output (shown as a block under each `Thought` line)
+  Shift+Tab          Toggle next turn between plan and build mode\n\
   Up / Alt+Up         Edit or pop queued follow-up prompt\n\
   Esc / Ctrl+C        Interrupt active turn immediately"
 }
