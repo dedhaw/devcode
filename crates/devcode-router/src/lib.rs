@@ -218,6 +218,8 @@ pub struct HybridOrchestrator {
     pub prompt_ctx: PromptContext,
     pub session_recorder: LocalSessionRecorder,
     pub worktree: Option<SessionWorktree>,
+    /// When true, the CLI shows per-step `[n/max]` badges. Off by default.
+    pub debug: bool,
     pub history: Vec<Message>,
     tool_step_counter: usize,
     seen_whisper_ids: HashSet<String>,
@@ -339,6 +341,7 @@ impl HybridOrchestrator {
             prompt_ctx,
             session_recorder,
             worktree,
+            debug: false,
             history: vec![Message::system(builder_sys)],
             tool_step_counter: 0,
             seen_whisper_ids: HashSet::new(),

@@ -53,6 +53,10 @@ struct Cli {
     #[arg(long)]
     no_prime: bool,
 
+    /// Show per-step `[n/max]` badges (hidden by default)
+    #[arg(long)]
+    debug: bool,
+
     /// Edit directly in the current checkout instead of isolating onto a `devcode/<session>` git worktree
     #[arg(long)]
     no_worktree: bool,
@@ -236,11 +240,12 @@ async fn main() -> Result<()> {
     }
 
     let mut orchestrator = HybridOrchestrator::initialize(cfg, ox).await?;
+    orchestrator.debug = cli.debug;
 
     match cli.command {
         Some(Commands::Plan { topic }) => {
             let joined = topic.join(" ");
-            let ui = TurnUiSession::start();
+            let ui = TurnUiSession::start(orchestrator.debug);
             let report = orchestrator
                 .run_turn_with_sink(&format!("/plan {joined}"), &ui)
                 .await?;
@@ -251,7 +256,7 @@ async fn main() -> Result<()> {
         Some(Commands::Scout { question }) => {
             let joined = question.join(" ");
             let started = Instant::now();
-            let ui = TurnUiSession::start();
+            let ui = TurnUiSession::start(orchestrator.debug);
             let ans = orchestrator.run_scout_with_sink(&joined, &ui).await?;
             let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
             ui.finish_scout_only(
@@ -276,7 +281,7 @@ async fn main() -> Result<()> {
     }
 
     if let Some(one_shot) = cli.prompt {
-        let ui = TurnUiSession::start();
+        let ui = TurnUiSession::start(orchestrator.debug);
         let report = orchestrator.run_turn_with_sink(&one_shot, &ui).await?;
         ui.finish_turn(&report);
         orchestrator.finalize_session().await;
@@ -451,7 +456,7 @@ fn format_auth_status_table(rows: &[devcode_providers::auth::ProviderAuthStatus]
 async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
     print_repl_banner(orch);
 
-    let mut dock = ReplDock::enter(orch.config.builder_think)?;
+    let mut dock = ReplDock::enter(orch.config.builder_think, orch.debug)?;
     dock.set_skills(orch.skills.list());
     let mut idle_tick = tokio::time::interval(Duration::from_millis(250));
 
@@ -840,7 +845,8 @@ fn repl_help_text() -> &'static str {
   /resume [id]        Resume a local devcode session (or `/resume ox <id>` to view an ox session)\n\
   /quit               Exit devcode\n\n\
 Live Controls:\n\
-  Enter (while busy)  Queue follow-up prompt (auto-runs when current turn completes)\n\
+  Enter (while busy)  Queue follow-up prompt (auto-runs when current turn completes)
+  Ctrl+O             Toggle full thinking output (shown as a block under each `Thought` line)\n\
   Up / Alt+Up         Edit or pop queued follow-up prompt\n\
   Esc / Ctrl+C        Interrupt active turn immediately"
 }

@@ -194,6 +194,7 @@ enum ActiveStatus {
 
 struct TurnUiState {
     style: TerminalStyle,
+    debug: bool,
     frame_idx: usize,
     active: Option<ActiveStatus>,
     cursor_hidden: bool,
@@ -204,9 +205,10 @@ struct TurnUiState {
 }
 
 impl TurnUiState {
-    fn new(style: TerminalStyle) -> Self {
+    fn new(style: TerminalStyle, debug: bool) -> Self {
         Self {
             style,
+            debug,
             frame_idx: 0,
             active: None,
             cursor_hidden: false,
@@ -264,7 +266,7 @@ impl TurnUiState {
         if self.style.animate_stderr && (has_reasoning || elapsed_ms >= 350) {
             self.ensure_stdout_newline();
             let dur = format_duration_ms(elapsed_ms);
-            let step_tag = if max_steps > 1 {
+            let step_tag = if self.debug && max_steps > 1 {
                 format!("[{step}/{max_steps}] ")
             } else {
                 String::new()
@@ -343,7 +345,7 @@ impl TurnUiState {
                 } else {
                     String::new()
                 };
-                let step_part = if *max_steps > 1 {
+                let step_part = if self.debug && *max_steps > 1 {
                     format!(" [{step}/{max_steps}]")
                 } else {
                     String::new()
@@ -446,9 +448,9 @@ pub struct TurnUiSession {
 
 impl TurnUiSession {
     #[must_use]
-    pub fn start() -> Self {
+    pub fn start(debug: bool) -> Self {
         let style = TerminalStyle::detect();
-        let state = Arc::new(Mutex::new(TurnUiState::new(style)));
+        let state = Arc::new(Mutex::new(TurnUiState::new(style, debug)));
 
         let ticker_handle = if style.animate_stderr {
             let shared = Arc::clone(&state);
