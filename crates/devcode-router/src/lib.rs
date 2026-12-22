@@ -486,7 +486,7 @@ impl HybridOrchestrator {
             });
             let step_start = Instant::now();
             let tracker = ContentTrackingSink::new(sink);
-            let resp = self
+            let resp = match self
                 .research
                 .complete_streaming(
                     CompletionRequest {
@@ -497,7 +497,38 @@ impl HybridOrchestrator {
                     },
                     &tracker,
                 )
-                .await?;
+                .await
+            {
+                Ok(r) => r,
+                Err(err)
+                    if format!("{err:#}").contains("thinking guard")
+                        || format!("{err:#}").contains("step guard timeout") =>
+                {
+                    // One retry with thinking off: the cached symbols above
+                    // already pinpoint the targets, so a fresh low-effort
+                    // pass usually completes instead of cutting the Scout off.
+                    sink.on_event(TurnEvent::PhaseStarted {
+                        label:
+                            "Scout hit the thinking/timeout guard - retrying once with thinking off"
+                                .to_string(),
+                    });
+                    msgs.push(Message::user(
+                        "[System correction: your previous pass was cut off by a thinking/timeout guard. Do not reason at length - call `read_file` on the pinpointed targets now, then answer.]",
+                    ));
+                    self.research
+                        .complete_streaming(
+                            CompletionRequest {
+                                messages: msgs.clone(),
+                                tools: defs.clone(),
+                                think: ThinkLevel::None,
+                                temperature: Some(self.config.local_temperature),
+                            },
+                            &tracker,
+                        )
+                        .await?
+                }
+                Err(err) => return Err(err),
+            };
             let step_ms = u64::try_from(step_start.elapsed().as_millis()).unwrap_or(u64::MAX);
             total_usage.input_tokens += resp.usage.input_tokens;
             total_usage.output_tokens += resp.usage.output_tokens;
@@ -627,7 +658,14 @@ impl HybridOrchestrator {
         let scout_brief = self
             .run_scout_with_sink(
                 &format!(
-                    "Identify files, key types, and architecture relevant to planning: {topic}"
+                    "Produce a Builder-ready evidence brief for planning: {topic}\n\
+\
+Return ONLY the Scout output format: ## Answer, ## Evidence, ## Callers / Dependents, ## Edit targets, ## Unknowns.\n\
+- For every file the plan will touch: exact repo-relative path, symbol name, and read window (start-end lines, +/-25 around the symbol).\n\
+- Quote the exact current text of every snippet the plan will replace (verbatim, from files you actually read) so the Architect can write copy-paste `edit_file` old/new text.\n\
+- List all callers/dependents of each changed symbol and the existing test(s) that cover it (path + test name), or state explicitly that none exists.\n\
+- State the crate/package name for each file (needed for `cargo check -p <crate>` / `cargo test -p <crate>`).\n\
+- Do not propose a design; only report evidence and unknowns."
                 ),
                 &quiet_sink,
             )
@@ -636,11 +674,15 @@ impl HybridOrchestrator {
 
         let architect_sys = build_system_prompt(AgentRoleProfile::Architect, &self.prompt_ctx);
         let plan_prompt = format!(
-            "Create a concise engineering plan for: {topic}\n\n\
-Scout findings:\n{scout_brief}\n\n\
+            "Create an engineering plan for: {topic}\n\n\
+Scout findings (evidence only - trust only the quoted, read lines):\n{scout_brief}\n\n\
 SageOx enrichment guidance:\n{guidance}\n\n\
+The Builder executing this plan cannot re-research and must not need to think: every step must be copy-and-apply.\n\
+- `files`: every file to touch, repo-relative, in edit order.\n\
+- `steps`: one self-contained step per file/change: `<path> - <symbol> (lines <a>-<b>): <exact change, incl. new signatures/names/imports> - verify: <exact cargo command>`. Reject any step that does not name a symbol, a line window, and a verification command.\n\
+- `implementation_notes`: one `## Edit spec: <path>` block per file (in edit order) with `Symbol:`, `Read window:`, verbatim `Old text:` / `New text:` blocks when the Scout quoted them (otherwise `Old text: (read window above, replace <symbol> only)` plus exact signature/behaviour), `Do not touch:`, and `Verify: <exact command>`; then `## Verification` (smallest proving command set) and `## Out of scope`.\n\n\
 Respond ONLY with a valid JSON object matching this schema:\n\
-{{\n  \"title\": \"...\",\n  \"summary\": \"1-2 sentence overview\",\n  \"conclusion\": \"Decision-first core approach\",\n  \"biggest_risk\": \"Primary risk and mitigation\",\n  \"files\": [\"path/a.rs\"],\n  \"steps\": [\"Step 1...\", \"Step 2...\"],\n  \"implementation_notes\": \"Exact symbols, edge cases, and verification commands\"\n}}",
+{{\n  \"title\": \"...\",\n  \"summary\": \"1-2 sentence overview\",\n  \"conclusion\": \"Decision-first core approach\",\n  \"biggest_risk\": \"Primary risk and mitigation\",\n  \"files\": [\"path/a.rs\"],\n  \"steps\": [\"Step 1...\", \"Step 2...\"],\n  \"implementation_notes\": \"Edit specs as specified above\"\n}}",
             guidance = if enrichment.guidance.is_empty() {
                 "(none)"
             } else {
@@ -895,6 +937,20 @@ Respond ONLY with a valid JSON object matching this schema:\n\
             }
         }
 
+        // Detailed execution spec: the Builder applies, it does not re-think.
+        // Pre-filled from the cached symbols/notes gathered above so the first
+        // tool call can be a batched read_file, not orientation prose.
+        enriched_input.push_str(
+            "\n\n<execution_spec>\n\
+Execute the request above exactly as specified - do NOT re-plan, re-research, summarize, or ask for confirmation.\n\
+1. FIRST tool call: one batched turn of `read_file` for every file you will edit, using the line windows in `<relevant_cached_symbols>` / `<cached_exploration>` above (default +/-25 lines around the target symbol). Never read a file from line 1 to EOF, never `list_files` a directory already in `<repo_map>`.\n\
+2. Then `edit_file` per file, in request order: `target` copied verbatim from the read output (unique in the file), `replacement` the minimal change matching surrounding style. Never edit an unread file; `write_file` only for new files.\n\
+3. Then verify with `bash` immediately: `cargo check -p <crate>` for the touched crate, then `cargo test -p <crate> <filter>` for the affected test(s) - targeted only, never `cargo test --workspace` unless the request says so. Fix errors with one more edit + re-run.\n\
+4. Ambiguity: pick the minimal reading that satisfies the literal request and proceed; `ask_user` only when no safe default exists.\n\
+5. Finish with: `Done: <summary>` / `Edited: <path> (<symbol/line>)` per file / `Verified: <exact command> - <result>`.\n\
+</execution_spec>",
+        );
+
         let prev_assistant_reply: Option<String> = self
             .history
             .iter()
@@ -926,8 +982,9 @@ Respond ONLY with a valid JSON object matching this schema:\n\
         let mut unproductive_steps = 0usize;
         let mut duplicate_tool_calls = 0usize;
         let mut retried_verbatim_repeat = false;
-        let mut retried_timeout_guard = false;
+        let mut guard_retries: usize = 0;
         let mut force_low_think = false;
+        let mut force_none_think = false;
         let mut seen_tool_signatures: HashSet<String> = HashSet::new();
         let mut stuck_reason: Option<&'static str> = None;
         let mut has_edited = false;
@@ -954,7 +1011,9 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                 }
             }
 
-            let step_think = if force_low_think {
+            let step_think = if force_none_think {
+                ThinkLevel::None
+            } else if force_low_think {
                 ThinkLevel::Low
             } else {
                 select_builder_step_think(
@@ -996,9 +1055,16 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                 Err(err) => {
                     let msg = format!("{err:#}");
                     if msg.contains("thinking guard") || msg.contains("step guard timeout") {
-                        if !retried_timeout_guard {
-                            retried_timeout_guard = true;
-                            force_low_think = true;
+                        if guard_retries < 2 {
+                            guard_retries += 1;
+                            // First retry: same work at low think. Second: no
+                            // thinking at all - the spec above is complete
+                            // enough to apply mechanically.
+                            if guard_retries == 2 {
+                                force_none_think = true;
+                            } else {
+                                force_low_think = true;
+                            }
                             let before = estimate_history_tokens(&self.history);
                             let (compacted, compacted_count) =
                                 compact_stale_tool_outputs(&self.history, 2);
@@ -1012,7 +1078,7 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                                 });
                             }
                             sink.on_event(TurnEvent::PhaseStarted {
-                                label: "Hit step timeout/thinking guard — compacting context and retrying at low think"
+                                label: format!("Hit step timeout/thinking guard - compacting context and retrying (attempt {guard_retries}/2)")
                                     .to_string(),
                             });
                             continue;
@@ -1831,6 +1897,14 @@ pub fn select_builder_step_think(
         };
     }
 
+    // Once the first edit lands, remaining steps are mechanical: apply the
+    // specified edit and run the specified verification command. High/xhigh
+    // thinking there only re-derives what the spec already states (and burns
+    // the num_predict budget), so drop to Low - failures above escalate back.
+    if has_edited {
+        return ThinkLevel::Low;
+    }
+
     if !has_edited
         && step >= 1
         && matches!(
@@ -2067,10 +2141,10 @@ mod tests {
             select_builder_step_think(ThinkLevel::High, 5, false, 0, 36_000),
             ThinkLevel::Low
         );
-        // Once editing at normal context, returns to High
+        // Once editing at normal context, drops to Low (mechanical apply/verify)
         assert_eq!(
             select_builder_step_think(ThinkLevel::High, 6, true, 0, 18_000),
-            ThinkLevel::High
+            ThinkLevel::Low
         );
         // Verification failures escalate to High then XHigh
         assert_eq!(
