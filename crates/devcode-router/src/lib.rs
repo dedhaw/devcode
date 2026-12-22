@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -1014,6 +1014,12 @@ Execute the request above exactly as specified - do NOT re-plan, re-research, su
         let mut force_low_think = false;
         let mut force_none_think = false;
         let mut seen_tool_signatures: HashSet<String> = HashSet::new();
+        // Exact read_file outputs for this turn, keyed by `name:arguments`.
+        // Compaction replaces stale read outputs with a placeholder telling
+        // the model to re-read, so an identical re-read is usually the model
+        // obeying that hint - serve it from here instead of re-executing and
+        // counting it as a stuck-loop duplicate.
+        let mut read_cache: HashMap<String, String> = HashMap::new();
         let mut stuck_reason: Option<&'static str> = None;
         let mut has_edited = false;
         let mut escalated = false;
@@ -1245,8 +1251,10 @@ Execute the request above exactly as specified - do NOT re-plan, re-research, su
             let call_count = resp.tool_calls.len();
             for (tc_idx, tc) in resp.tool_calls.iter().enumerate() {
                 let sig = format!("{}:{}", tc.name, tc.arguments);
-                let is_duplicate = !seen_tool_signatures.insert(sig);
-                if is_duplicate {
+                let is_duplicate = !seen_tool_signatures.insert(sig.clone());
+                let read_cache_hit =
+                    is_duplicate && tc.name == "read_file" && read_cache.contains_key(&sig);
+                if is_duplicate && !read_cache_hit {
                     duplicate_tool_calls += 1;
                 }
                 if !is_duplicate
@@ -1270,7 +1278,15 @@ Execute the request above exactly as specified - do NOT re-plan, re-research, su
                     summary: summary.clone(),
                 });
                 let tool_start = Instant::now();
-                let out = if tc.name == "ask_user" {
+                let out = if read_cache_hit {
+                    devcode_tools::ToolOutcome {
+                        output: read_cache.get(&sig).cloned().unwrap_or_else(|| {
+                            "(duplicate read_file - output already in context)".to_string()
+                        }),
+                        is_error: false,
+                        is_verification_failure: false,
+                    }
+                } else if tc.name == "ask_user" {
                     let result_str = handle_ask_user_tool(&tc.arguments, sink).await;
                     consecutive_read_steps = 0;
                     devcode_tools::ToolOutcome {
@@ -1304,6 +1320,12 @@ Execute the request above exactly as specified - do NOT re-plan, re-research, su
                     output_lines: out_lines,
                 });
 
+                if !out.is_error && tc.name == "read_file" {
+                    read_cache.insert(sig.clone(), out.output.clone());
+                }
+                if read_cache_hit {
+                    step_was_productive = true;
+                }
                 if out.is_verification_failure {
                     consecutive_verif_failures += 1;
                 } else if tc.name == "bash" && !out.is_error {
@@ -1803,7 +1825,9 @@ pub fn detect_stuck_builder_loop(
     has_edited: bool,
     duplicate_tool_calls: usize,
 ) -> Option<&'static str> {
-    if duplicate_tool_calls >= 3 {
+    // Before any edit, 3 identical calls is a spin. After edits, repeats are
+    // often legitimate post-edit re-verification reads, so require 5.
+    if duplicate_tool_calls >= if has_edited { 5 } else { 3 } {
         return Some("repeated identical tool calls 3+ times");
     }
     if !has_edited && unproductive_steps >= 12 {
@@ -2193,8 +2217,15 @@ mod tests {
             detect_stuck_builder_loop(12, false, 0),
             Some("12 consecutive search/shell steps without reading new files or making edits")
         );
+        // After edits, 3 repeats are tolerated (post-edit re-verification);
+        // 5 still pauses.
+        assert_eq!(detect_stuck_builder_loop(2, true, 3), None);
         assert_eq!(
-            detect_stuck_builder_loop(2, true, 3),
+            detect_stuck_builder_loop(2, true, 5),
+            Some("repeated identical tool calls 3+ times")
+        );
+        assert_eq!(
+            detect_stuck_builder_loop(2, false, 3),
             Some("repeated identical tool calls 3+ times")
         );
         assert!(is_shell_file_read_command(&serde_json::json!({
