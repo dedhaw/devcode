@@ -485,6 +485,40 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
     print_repl_banner(orch);
 
     let mut dock = ReplDock::enter(orch.config.builder_think, orch.debug)?;
+    dock.set_context(crate::dock::DockContext {
+        session_id: orch.session_recorder.session_id.clone(),
+        cloud_name: orch.cloud.as_ref().map(|c| c.name().to_string()),
+        ox_label: orch.ox.status_line(),
+        agents: [
+            (
+                devcode_core::config::AgentKind::Research,
+                &orch.config.agents.research,
+            ),
+            (
+                devcode_core::config::AgentKind::Coding,
+                &orch.config.agents.coding,
+            ),
+            (
+                devcode_core::config::AgentKind::Orchestrator,
+                &orch.config.agents.orchestrator,
+            ),
+        ]
+        .into_iter()
+        .map(|(kind, a)| crate::dock::DockAgent {
+            label: kind.label().to_string(),
+            model: a.model.clone().unwrap_or_else(|| a.backend.clone()),
+        })
+        .collect(),
+        worktree: orch.worktree.as_ref().map(|wt| crate::dock::DockWorktree {
+            branch: wt.branch_name.clone(),
+            path: wt.worktree_path.clone(),
+            base_ref: wt.base_ref.clone(),
+            ahead: 0,
+        }),
+        top_bar_template: orch.config.ui.top_bar_template.clone(),
+        top_bar_enabled: orch.config.ui.top_bar,
+        bottom_bar_enabled: orch.config.ui.bottom_bar,
+    });
     dock.set_skills(orch.skills.list());
     let mut idle_tick = tokio::time::interval(Duration::from_millis(250));
 
@@ -844,7 +878,7 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
                 tokio::select! {
                     res = &mut turn_fut => {
                         match res {
-                            Ok(report) => dock.finish_turn(&report),
+                            Ok(report) => { dock.finish_turn(&report); dock.refresh_worktree(); }
                             Err(err) => dock.print_error(&format!("{err:#}")),
                         }
                         break;

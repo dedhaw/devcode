@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::fmt::Write as FmtWrite;
 use std::io::{self, IsTerminal, Write};
+use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
@@ -292,8 +293,63 @@ impl ActiveQuestionPrompt {
     }
 }
 
+/// Bar context supplied once by the orchestrator at REPL startup.
+#[derive(Debug, Clone, Default)]
+pub struct DockContext {
+    pub session_id: String,
+    pub cloud_name: Option<String>,
+    pub ox_label: String,
+    pub agents: Vec<DockAgent>,
+    pub worktree: Option<DockWorktree>,
+    pub top_bar_template: String,
+    pub top_bar_enabled: bool,
+    pub bottom_bar_enabled: bool,
+}
+
+/// One subagent shown in the top/bottom bars (label = research/coding/orchestrator).
+#[derive(Debug, Clone)]
+pub struct DockAgent {
+    pub label: String,
+    pub model: String,
+}
+
+/// Git worktree shown in the bottom bar.
+#[derive(Debug, Clone)]
+pub struct DockWorktree {
+    pub branch: String,
+    pub path: PathBuf,
+    pub base_ref: String,
+    pub ahead: usize,
+}
+
+impl DockWorktree {
+    fn refresh_ahead(&mut self) {
+        let range = format!("{}..HEAD", self.base_ref);
+        self.ahead = std::process::Command::new("git")
+            .args(["rev-list", "--count", &range])
+            .current_dir(&self.path)
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+    }
+}
+
 struct DockShared {
     style: TerminalStyle,
+    top_bar_template: String,
+    top_bar_enabled: bool,
+    bottom_bar_enabled: bool,
+    agents: Vec<DockAgent>,
+    worktree: Option<DockWorktree>,
+    session_id: String,
+    cloud_name: Option<String>,
+    ox_label: String,
+    ctx_pct: Option<u8>,
+    active_agent: Option<String>,
+    total_reads: usize,
+    total_edits: usize,
     cols: usize,
     is_tty: bool,
     raw_active: bool,
@@ -347,6 +403,18 @@ impl DockShared {
             cursor_row_in_dock: 0,
             turn_reads: 0,
             turn_edits: 0,
+            top_bar_template: String::new(),
+            top_bar_enabled: true,
+            bottom_bar_enabled: true,
+            agents: Vec::new(),
+            worktree: None,
+            session_id: String::new(),
+            cloud_name: None,
+            ox_label: String::new(),
+            ctx_pct: None,
+            active_agent: None,
+            total_reads: 0,
+            total_edits: 0,
         }
     }
 
@@ -491,6 +559,11 @@ impl DockShared {
 
         let mut dock_rows: Vec<String> = Vec::new();
 
+        // 0. Customizable top bar (above the input box)
+        if let Some(row) = self.format_top_bar(cols) {
+            dock_rows.push(row);
+        }
+
         // 1. Live partial streamed assistant line (when mid-line before `\n`)
         if !self.streaming_partial.is_empty() {
             for wrapped in wrap_plain_line(&self.streaming_partial, cols.saturating_sub(1)) {
@@ -571,6 +644,11 @@ impl DockShared {
             (target_cursor_row, target_cursor_col)
         };
 
+        // 7. Bottom status bar: agents, edits, worktree/branch
+        if let Some(row) = self.format_bottom_bar(cols) {
+            dock_rows.push(row);
+        }
+
         let total_rows = dock_rows.len();
         frame_buf.push_str(&dock_rows.join("\r\n"));
 
@@ -590,6 +668,121 @@ impl DockShared {
 
         self.dock_drawn = true;
         self.cursor_row_in_dock = target_cursor_row;
+    }
+
+    fn agent_chip(&self, agent: &DockAgent) -> String {
+        let running = self.active_agent.as_deref() == Some(agent.label.as_str());
+        let dot = if running {
+            self.paint("1;32", "●")
+        } else {
+            self.paint("2", "○")
+        };
+        let label = if running {
+            self.paint("1;36", &agent.label)
+        } else {
+            self.paint("2", &agent.label)
+        };
+        format!("{dot} {label} {}", self.paint("2", &agent.model))
+    }
+
+    fn format_top_bar(&self, cols: usize) -> Option<String> {
+        if !self.top_bar_enabled || self.top_bar_template.trim().is_empty() {
+            return None;
+        }
+        let agents = self
+            .agents
+            .iter()
+            .map(|a| self.agent_chip(a))
+            .collect::<Vec<_>>()
+            .join("  ");
+        let model = self
+            .agents
+            .iter()
+            .find(|a| a.label == "coding")
+            .map_or_else(String::new, |a| a.model.clone());
+        let cloud = self
+            .cloud_name
+            .clone()
+            .unwrap_or_else(|| "local only".to_string());
+        let rendered = self
+            .top_bar_template
+            .replace("{agents}", &agents)
+            .replace("{session}", &self.session_id)
+            .replace("{model}", &model)
+            .replace("{think}", self.think.as_ollama_str())
+            .replace("{cloud}", &cloud)
+            .replace("{ox}", &self.ox_label)
+            .replace(
+                "{ctx}",
+                &self
+                    .ctx_pct
+                    .map_or_else(|| "—".to_string(), |p| p.to_string()),
+            )
+            .replace("{debug}", if self.debug { "debug" } else { "" })
+            .replace(
+                "{thinking}",
+                if self.show_thinking {
+                    "thinking: on"
+                } else {
+                    ""
+                },
+            );
+        Some(self.paint(
+            "2",
+            &format!(
+                " {}",
+                truncate_visible(rendered.trim(), cols.saturating_sub(2))
+            ),
+        ))
+    }
+
+    fn format_bottom_bar(&self, cols: usize) -> Option<String> {
+        if !self.bottom_bar_enabled {
+            return None;
+        }
+        let mut parts: Vec<String> = Vec::new();
+        for agent in &self.agents {
+            let running = self.active_agent.as_deref() == Some(agent.label.as_str());
+            parts.push(if running {
+                format!(
+                    "{} {}",
+                    self.paint("1;32", "●"),
+                    self.paint("1;36", &format!("{} running", agent.label))
+                )
+            } else {
+                format!("{} {}", self.paint("2", "○"), self.paint("2", &agent.label))
+            });
+        }
+        if self.total_reads > 0 || self.total_edits > 0 {
+            parts.push(format!(
+                "reads {} · edits {}",
+                self.total_reads, self.total_edits
+            ));
+        }
+        if let Some(wt) = &self.worktree {
+            let ahead = if wt.ahead > 0 {
+                format!(" +{}", wt.ahead)
+            } else {
+                String::new()
+            };
+            parts.push(format!("⎇ {}{}", wt.branch, ahead));
+        }
+        if self.show_thinking {
+            parts.push("thinking: on".to_string());
+        }
+        if self.debug {
+            parts.push("debug".to_string());
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        Some(self.paint(
+            "2",
+            &format!(
+                " {}",
+                truncate_visible(&parts.join("  ·  "), cols.saturating_sub(2))
+            ),
+        ))
     }
 
     fn format_slash_menu_rows(
@@ -951,6 +1144,21 @@ impl EventSink for DockEventSink {
             } => {
                 guard.collapse_thinking_if_active();
                 guard.printed_stream_gap = false;
+                guard.active_agent = Some(
+                    match role_label.as_str() {
+                        "Scout" => "research",
+                        "Builder" => "coding",
+                        "Architect" => "orchestrator",
+                        _ => role_label.as_str(),
+                    }
+                    .to_string(),
+                );
+                if let Some(pct) = est_input_tokens
+                    .checked_mul(100)
+                    .and_then(|n| n.checked_div(max_ctx_tokens))
+                {
+                    guard.ctx_pct = Some(pct.min(100) as u8);
+                }
                 guard.status = Some(DockStatus::Thinking {
                     role_label,
                     model,
@@ -1002,6 +1210,7 @@ impl EventSink for DockEventSink {
                 guard.render();
             }
             TurnEvent::ModelTurnFinished { .. } => {
+                guard.active_agent = None;
                 guard.collapse_thinking_if_active();
                 guard.flush_streaming_partial_to_scrollback();
                 guard.status = None;
@@ -1030,8 +1239,10 @@ impl EventSink for DockEventSink {
                 guard.flush_streaming_partial_to_scrollback();
                 if matches!(name.as_str(), "read_file" | "list_files" | "search_code") {
                     guard.turn_reads += 1;
+                    guard.total_reads += 1;
                 } else if matches!(name.as_str(), "edit_file" | "write_file") && !is_error {
                     guard.turn_edits += 1;
+                    guard.total_edits += 1;
                 }
                 let icon = if is_error {
                     guard.paint("31", "✘")
@@ -1161,6 +1372,33 @@ impl ReplDock {
             reader_thread,
             rx,
         })
+    }
+
+    /// Supplies top/bottom-bar context from the orchestrator (agents, worktree, session).
+    pub fn set_context(&self, ctx: DockContext) {
+        if let Ok(mut g) = self.shared.lock() {
+            g.session_id = ctx.session_id;
+            g.cloud_name = ctx.cloud_name;
+            g.ox_label = ctx.ox_label;
+            g.agents = ctx.agents;
+            g.worktree = ctx.worktree;
+            g.top_bar_template = ctx.top_bar_template;
+            g.top_bar_enabled = ctx.top_bar_enabled;
+            g.bottom_bar_enabled = ctx.bottom_bar_enabled;
+            if let Some(wt) = &mut g.worktree {
+                wt.refresh_ahead();
+            }
+            g.render();
+        }
+    }
+
+    /// Recomputes the bottom-bar `+N ahead` count (call after a turn commits).
+    pub fn refresh_worktree(&self) {
+        if let Ok(mut g) = self.shared.lock() {
+            if let Some(wt) = &mut g.worktree {
+                wt.refresh_ahead();
+            }
+        }
     }
 
     #[must_use]
@@ -1615,6 +1853,67 @@ fn format_tool_size(lines: usize, bytes: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn top_bar_renders_template_placeholders() {
+        let mut g = super::DockShared::new(ThinkLevel::High, false, false);
+        g.top_bar_template = "{agents} | {model} ({think}) | {ox} | ctx {ctx}%".to_string();
+        g.agents = vec![
+            super::DockAgent {
+                label: "research".into(),
+                model: "ornith-1.5:9b".into(),
+            },
+            super::DockAgent {
+                label: "coding".into(),
+                model: "inkling-2-mini:latest".into(),
+            },
+            super::DockAgent {
+                label: "orchestrator".into(),
+                model: "qwen4:35b-a3b".into(),
+            },
+        ];
+        g.ox_label = "OxMode::Active".into();
+        g.ctx_pct = Some(42);
+        let row = g.format_top_bar(200).unwrap();
+        assert!(row.contains("research"), "{row}");
+        assert!(row.contains("inkling-2-mini:latest"), "{row}");
+        assert!(row.contains("OxMode::Active"), "{row}");
+        assert!(row.contains("ctx 42%"), "{row}");
+    }
+
+    #[test]
+    fn bottom_bar_shows_active_agent_edits_and_branch() {
+        let mut g = super::DockShared::new(ThinkLevel::High, false, false);
+        g.agents = vec![
+            super::DockAgent {
+                label: "research".into(),
+                model: "ornith-1.5:9b".into(),
+            },
+            super::DockAgent {
+                label: "coding".into(),
+                model: "inkling-2-mini:latest".into(),
+            },
+        ];
+        g.active_agent = Some("coding".into());
+        g.total_reads = 3;
+        g.total_edits = 2;
+        g.worktree = Some(super::DockWorktree {
+            branch: "devcode/abc123".into(),
+            path: std::path::PathBuf::from("/tmp/wt"),
+            base_ref: "main".into(),
+            ahead: 2,
+        });
+        let row = g.format_bottom_bar(140).unwrap();
+        assert!(row.contains("coding running"), "{row}");
+        assert!(row.contains("edits 2"), "{row}");
+        assert!(row.contains("devcode/abc123 +2"), "{row}");
+    }
+
+    #[test]
+    fn empty_template_hides_top_bar() {
+        let g = super::DockShared::new(ThinkLevel::High, false, false);
+        assert!(g.format_top_bar(80).is_none());
+    }
+
     use super::*;
 
     #[test]

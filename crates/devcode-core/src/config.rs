@@ -54,6 +54,42 @@ pub struct DevcodeConfig {
     /// flag being false) triggers the first-run wizard on an interactive launch.
     #[serde(default)]
     pub setup_completed: bool,
+    /// REPL chrome (top/bottom bars). Empty `top_bar_template` hides the top bar.
+    #[serde(default)]
+    pub ui: UiConfig,
+}
+
+/// Customizable REPL chrome. `top_bar_template` supports placeholders:
+/// `{agents}`, `{session}`, `{model}` (coding model), `{think}`, `{cloud}`,
+/// `{ox}`, `{ctx}` (context % or `—`), `{debug}`, `{thinking}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiConfig {
+    #[serde(default = "default_top_bar")]
+    pub top_bar: bool,
+    #[serde(default = "default_bottom_bar")]
+    pub bottom_bar: bool,
+    #[serde(default = "default_top_bar_template")]
+    pub top_bar_template: String,
+}
+
+fn default_top_bar() -> bool {
+    true
+}
+fn default_bottom_bar() -> bool {
+    true
+}
+fn default_top_bar_template() -> String {
+    "{agents}  ·  {model} ({think})  ·  {cloud}  ·  {ox}  ·  ctx {ctx}%".to_string()
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            top_bar: default_top_bar(),
+            bottom_bar: default_bottom_bar(),
+            top_bar_template: default_top_bar_template(),
+        }
+    }
 }
 
 /// The three named roles `devcode setup` assigns a backend to.
@@ -255,6 +291,7 @@ impl Default for DevcodeConfig {
             ox_record: default_ox_record(),
             agents: AgentsConfig::all_local("inkling-2-mini-64k:latest"),
             setup_completed: false,
+            ui: UiConfig::default(),
         }
     }
 }
