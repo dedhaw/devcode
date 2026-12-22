@@ -127,6 +127,8 @@ pub enum ComposerAction {
     InterruptTurn,
     PopQueuedToEditor,
     ShowCtrlCHint,
+    /// Shift+Tab / BackTab: toggle the next turn between plan and build mode.
+    ToggleMode,
     Exit,
 }
 
@@ -499,6 +501,8 @@ impl LineComposer {
                     ComposerAction::None
                 }
             }
+            KeyCode::Tab if shift => ComposerAction::ToggleMode,
+            KeyCode::BackTab => ComposerAction::ToggleMode,
             KeyCode::Tab => {
                 if self.complete_tab() {
                     ComposerAction::Redraw
@@ -859,6 +863,36 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn shift_tab_and_backtab_toggle_mode() {
+        let mut comp = LineComposer::new();
+        assert_eq!(
+            comp.handle_key(
+                KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT),
+                false,
+                false
+            ),
+            ComposerAction::ToggleMode
+        );
+        assert_eq!(
+            comp.handle_key(
+                KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE),
+                false,
+                false
+            ),
+            ComposerAction::ToggleMode
+        );
+        // Plain Tab still completes (not a mode toggle).
+        assert_ne!(
+            comp.handle_key(
+                KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+                false,
+                false
+            ),
+            ComposerAction::ToggleMode
+        );
     }
 
     #[test]
