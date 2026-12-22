@@ -202,19 +202,19 @@ fn default_max_local_retries() -> usize {
 }
 
 fn default_scout_max_steps() -> usize {
-    8
+    16
 }
 
 fn default_builder_max_steps() -> usize {
-    28
+    80
 }
 
 fn default_local_step_timeout_secs() -> u64 {
-    180
+    300
 }
 
 fn default_local_max_thinking_chars() -> usize {
-    16_000
+    32_000
 }
 
 fn default_sandbox_bash() -> bool {

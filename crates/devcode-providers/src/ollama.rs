@@ -13,8 +13,8 @@ use uuid::Uuid;
 
 use crate::{CompletionRequest, ModelProvider};
 
-const DEFAULT_MAX_STEP_DURATION: Duration = Duration::from_secs(180);
-const DEFAULT_MAX_THINKING_CHARS: usize = 16_000;
+const DEFAULT_MAX_STEP_DURATION: Duration = Duration::from_secs(300);
+const DEFAULT_MAX_THINKING_CHARS: usize = 32_000;
 
 /// First-class native Ollama `/api/chat` provider built specifically around
 /// `inkling-2-mini-64k` (`inkling2` renderer/parser):
@@ -384,11 +384,19 @@ impl ModelProvider for OllamaProvider {
             !req.tools.is_empty(),
             self.max_thinking_chars,
         );
+        // Idle timeout, not a total deadline: a 98k-context prefill on a
+        // contended GPU can take most of `deadline` before the first chunk,
+        // and a healthy stream may legitimately run longer than `deadline`
+        // in total. Abort only when no chunk arrives for `deadline`; the
+        // `num_predict` cap still bounds total generation. (`started` is kept
+        // for the initial `send` timeout above.)
+        let _ = started;
+        let mut last_activity = Instant::now();
         loop {
-            let remaining = deadline.saturating_sub(started.elapsed());
+            let remaining = deadline.saturating_sub(last_activity.elapsed());
             if remaining.is_zero() {
                 anyhow::bail!(
-                    "Ollama stream exceeded step guard timeout ({}s) — local model may be stuck reasoning",
+                    "Ollama stream idle for step guard timeout ({}s) — local model may be stuck reasoning",
                     deadline.as_secs()
                 );
             }
@@ -396,7 +404,7 @@ impl ModelProvider for OllamaProvider {
                 .await
                 .with_context(|| {
                     format!(
-                        "Ollama stream exceeded step guard timeout ({}s)",
+                        "Ollama stream idle for step guard timeout ({}s)",
                         deadline.as_secs()
                     )
                 })?
@@ -404,6 +412,7 @@ impl ModelProvider for OllamaProvider {
             let Some(chunk) = next_chunk else {
                 break;
             };
+            last_activity = Instant::now();
             assembler.push_bytes(&chunk, sink)?;
         }
 
@@ -665,11 +674,11 @@ fn try_parse_inline_tool_call(content: &str, declared: &[ToolDefinition]) -> Opt
 #[must_use]
 pub fn num_predict_for_think(think: ThinkLevel) -> usize {
     match think {
-        ThinkLevel::None | ThinkLevel::Minimal => 1_536,
-        ThinkLevel::Low => 2_048,
-        ThinkLevel::Medium => 3_584,
-        ThinkLevel::High => 6_144,
-        ThinkLevel::XHigh | ThinkLevel::Max => 10_240,
+        ThinkLevel::None | ThinkLevel::Minimal => 2_048,
+        ThinkLevel::Low => 4_096,
+        ThinkLevel::Medium => 8_192,
+        ThinkLevel::High => 16_384,
+        ThinkLevel::XHigh | ThinkLevel::Max => 32_768,
     }
 }
 
@@ -727,7 +736,7 @@ mod tests {
         let payload = provider.build_wire_payload(&req);
         assert_eq!(payload["think"], "xhigh");
         assert_eq!(payload["options"]["num_ctx"], 98_304);
-        assert_eq!(payload["options"]["num_predict"], 10_240);
+        assert_eq!(payload["options"]["num_predict"], 32_768);
         assert_eq!(payload["model"], "inkling-2-mini-64k:latest");
         assert_eq!(payload["stream"], false);
 
@@ -805,10 +814,13 @@ mod tests {
 
     #[test]
     fn scales_num_predict_by_think_level() {
-        assert_eq!(num_predict_for_think(ThinkLevel::Low), 2_048);
-        assert_eq!(num_predict_for_think(ThinkLevel::Medium), 3_584);
-        assert_eq!(num_predict_for_think(ThinkLevel::High), 6_144);
-        assert_eq!(num_predict_for_think(ThinkLevel::XHigh), 10_240);
+        assert_eq!(num_predict_for_think(ThinkLevel::Low), 4_096);
+        assert_eq!(num_predict_for_think(ThinkLevel::Medium), 8_192);
+        assert_eq!(num_predict_for_think(ThinkLevel::High), 16_384);
+        assert_eq!(num_predict_for_think(ThinkLevel::XHigh), 32_768);
+        // Thinking and tool-call content share this budget: a cap below the
+        // thinking-guard ceiling would truncate steps before any tool call.
+        assert!(num_predict_for_think(ThinkLevel::High) > 16_000 / 4);
     }
 
     #[test]
