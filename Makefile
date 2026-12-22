@@ -7,7 +7,7 @@ BIN         := ./target/debug/devcode
 RELEASE_BIN := ./target/release/devcode
 MODEL       ?= inkling-2-mini-64k:latest
 
-.PHONY: help build release install run fast doctor scout plan prompt \
+.PHONY: help build release install run fast run-local setup doctor scout plan prompt \
         auth-status auth-check login logout test check lint fmt ox-status ox-plans clean
 
 help: ## Show all available make commands and usage examples
@@ -36,6 +36,12 @@ run: build ## Start interactive devcode REPL (runs `ox agent prime` when .sageox
 
 fast: build ## Start interactive REPL skipping startup `ox agent prime` (--no-prime)
 	$(BIN) --no-prime --local-model "$(MODEL)" $(ARGS)
+
+run-local: build ## Start REPL using the agents from `devcode setup` (no --local-model override, --no-prime)
+	$(BIN) --no-prime $(ARGS)
+
+setup: build ## Configure orchestrator/coding/research agents (usage: make setup [FORCE=1] [LOCAL_ONLY=1])
+	$(BIN) setup $(if $(FORCE),--force) $(if $(LOCAL_ONLY),--local-only) $(ARGS)
 
 doctor: build ## Check SageOx (OxMode), Ollama (inkling-2-mini-64k), and Subscription CLIs
 	$(BIN) doctor

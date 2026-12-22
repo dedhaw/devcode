@@ -1,6 +1,7 @@
 mod composer;
 mod dock;
 mod resume;
+mod setup;
 mod ui;
 
 use std::fmt::Write as FmtWrite;
@@ -98,6 +99,15 @@ enum Commands {
     },
     /// Inspect SageOx (`OxMode`), Ollama (`inkling-2-mini-64k`), and Subscription readiness
     Doctor,
+    /// Configure orchestrator / coding / research agents (run automatically on first interactive launch)
+    Setup {
+        /// Reconfigure even if already set up
+        #[arg(long)]
+        force: bool,
+        /// Only offer local Ollama agents (skip cloud/CLI choices)
+        #[arg(long)]
+        local_only: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -167,9 +177,21 @@ async fn main() -> Result<()> {
         Some(Commands::Login(args)) => return execute_login(args).await,
         Some(Commands::Logout { provider }) => return execute_logout(provider),
         Some(Commands::Doctor) => return run_doctor(&cwd).await,
+        Some(Commands::Setup { force, local_only }) => {
+            let cfg = setup::run_setup(*force, *local_only).await?;
+            println!(
+                "\nActive agents: research={} · coding={} · orchestrator={}",
+                cfg.research_model(),
+                cfg.coding_model(),
+                cfg.orchestrator_backend()
+            );
+            return Ok(());
+        }
         _ => {}
     }
 
+    // First interactive launch with no config file: configure agents first.
+    let setup_cfg = setup::maybe_first_run_setup(Some(&cwd)).await;
     let run_prime = !cli.no_prime;
     let prime_spinner = if run_prime && cwd.join(".sageox").is_dir() {
         Some(SpinnerTask::start("Priming SageOx team context…"))
@@ -185,7 +207,14 @@ async fn main() -> Result<()> {
         }
     }
 
-    let mut cfg = DevcodeConfig::load(Some(ox.repo_root()))?;
+    let ran_setup = setup_cfg.is_some();
+    let mut cfg = match setup_cfg {
+        Some(cfg) => cfg,
+        None => DevcodeConfig::load(Some(ox.repo_root()))?,
+    };
+    if !ran_setup && cfg.setup_completed {
+        cfg.sync_legacy_from_agents();
+    }
     if let Some(m) = cli.local_model {
         cfg.local_model = m;
     }
@@ -237,7 +266,11 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         Some(
-            Commands::Auth { .. } | Commands::Login(_) | Commands::Logout { .. } | Commands::Doctor,
+            Commands::Auth { .. }
+            | Commands::Login(_)
+            | Commands::Logout { .. }
+            | Commands::Doctor
+            | Commands::Setup { .. },
         ) => unreachable!(),
         None => {}
     }

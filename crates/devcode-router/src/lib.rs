@@ -20,7 +20,7 @@ use devcode_ox::{
     OxRuntime,
 };
 use devcode_providers::{
-    build_local_ollama_provider, ollama::OllamaProvider, resolve_cloud_provider, CompletionRequest,
+    build_agent_ollama_provider, ollama::OllamaProvider, resolve_cloud_provider, CompletionRequest,
     ModelProvider,
 };
 use devcode_tools::ToolExecutor;
@@ -209,7 +209,10 @@ pub struct HybridOrchestrator {
     pub ox: OxRuntime,
     pub repo_cache: RepoExplorationCache,
     pub skills: SkillRegistry,
+    /// Coding agent (Builder) — setup-assigned `coding` backend.
     pub local: OllamaProvider,
+    /// Research agent (Scout) — setup-assigned `research` backend, read-only.
+    pub research: OllamaProvider,
     pub cloud: Option<Box<dyn ModelProvider>>,
     pub tools: ToolExecutor,
     pub prompt_ctx: PromptContext,
@@ -285,7 +288,8 @@ impl HybridOrchestrator {
             .as_ref()
             .map_or_else(|| origin_root.clone(), |wt| wt.worktree_path.clone());
         let mut repo_cache = RepoExplorationCache::load_or_refresh(&active_root);
-        let local = build_local_ollama_provider(&config);
+        let local = build_agent_ollama_provider(&config, config.coding_model());
+        let research = build_agent_ollama_provider(&config, config.research_model());
         let cloud = resolve_cloud_provider(&config);
         let tools = ToolExecutor::new(active_root.clone(), ox.clone(), config.sandbox_bash);
 
@@ -329,6 +333,7 @@ impl HybridOrchestrator {
             repo_cache,
             skills,
             local,
+            research,
             cloud,
             tools,
             prompt_ctx,
@@ -468,8 +473,8 @@ impl HybridOrchestrator {
             let est_input_tokens = estimate_history_tokens(&msgs);
             sink.on_event(TurnEvent::ModelTurnStarted {
                 role_label: "Scout".to_string(),
-                model: self.local.model_id().to_string(),
-                think: self.config.scout_think,
+                model: self.research.model_id().to_string(),
+                think: self.config.research_think(),
                 is_cloud: false,
                 step: step + 1,
                 max_steps,
@@ -479,12 +484,12 @@ impl HybridOrchestrator {
             let step_start = Instant::now();
             let tracker = ContentTrackingSink::new(sink);
             let resp = self
-                .local
+                .research
                 .complete_streaming(
                     CompletionRequest {
                         messages: msgs.clone(),
                         tools: defs.clone(),
-                        think: self.config.scout_think,
+                        think: self.config.research_think(),
                         temperature: Some(self.config.local_temperature),
                     },
                     &tracker,
@@ -551,8 +556,8 @@ impl HybridOrchestrator {
         let synth_est = estimate_history_tokens(&msgs);
         sink.on_event(TurnEvent::ModelTurnStarted {
             role_label: "Scout".to_string(),
-            model: self.local.model_id().to_string(),
-            think: ThinkLevel::Low,
+            model: self.research.model_id().to_string(),
+            think: self.config.research_think(),
             is_cloud: false,
             step: max_steps,
             max_steps,
@@ -567,7 +572,7 @@ impl HybridOrchestrator {
                 CompletionRequest {
                     messages: msgs,
                     tools: Vec::new(),
-                    think: ThinkLevel::Low,
+                    think: self.config.research_think(),
                     temperature: Some(self.config.local_temperature),
                 },
                 &tracker,
