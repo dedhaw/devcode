@@ -82,6 +82,14 @@ struct OllamaChatResponse {
     eval_count: u64,
 }
 
+/// One locally installed Ollama model, as reported by `ollama ls` / `/api/tags`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledModel {
+    pub name: String,
+    pub size_bytes: u64,
+    pub parameter_size: Option<String>,
+}
+
 impl OllamaProvider {
     #[must_use]
     pub fn new(base_url: &str, model: &str, num_ctx: usize) -> Self {
@@ -177,7 +185,8 @@ impl OllamaProvider {
         self
     }
 
-    pub async fn list_local_models(&self) -> Result<Vec<String>> {
+    /// One row of `ollama ls` (from `GET /api/tags`).
+    pub async fn list_installed_models(&self) -> Result<Vec<InstalledModel>> {
         let url = format!("{}/api/tags", self.base_url);
         let resp: Value = self
             .client
@@ -189,8 +198,7 @@ impl OllamaProvider {
             .error_for_status()?
             .json()
             .await?;
-
-        let names = resp
+        Ok(resp
             .get("models")
             .and_then(Value::as_array)
             .map(|arr| {
@@ -198,12 +206,28 @@ impl OllamaProvider {
                     .filter_map(|m| {
                         m.get("name")
                             .and_then(Value::as_str)
-                            .map(ToString::to_string)
+                            .map(|name| InstalledModel {
+                                name: name.to_string(),
+                                size_bytes: m.get("size").and_then(Value::as_u64).unwrap_or(0),
+                                parameter_size: m
+                                    .get("details")
+                                    .and_then(|d| d.get("parameter_size"))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string),
+                            })
                     })
                     .collect()
             })
-            .unwrap_or_default();
-        Ok(names)
+            .unwrap_or_default())
+    }
+
+    pub async fn list_local_models(&self) -> Result<Vec<String>> {
+        Ok(self
+            .list_installed_models()
+            .await?
+            .into_iter()
+            .map(|m| m.name)
+            .collect())
     }
 
     #[must_use]

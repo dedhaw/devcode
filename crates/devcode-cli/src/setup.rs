@@ -18,7 +18,7 @@ use devcode_providers::{
     auth::{
         check_single_provider, login_provider, store::ProviderId, LoginOptions, ReadinessState,
     },
-    ollama::OllamaProvider,
+    ollama::{InstalledModel, OllamaProvider},
 };
 
 const DEFAULT_MODEL: &str = "inkling-2-mini-64k:latest";
@@ -97,7 +97,7 @@ fn print_agents(agents: &AgentsConfig) {
 /// Ensures Ollama is up (spawning `ollama serve` if needed) and returns a
 /// provider handle + installed model list. `Ok(None)`-style failure is
 /// reported but non-fatal: the user can still pick a model to pull later.
-async fn ensure_ollama(cfg: &DevcodeConfig) -> (OllamaProvider, Vec<String>) {
+async fn ensure_ollama(cfg: &DevcodeConfig) -> (OllamaProvider, Vec<InstalledModel>) {
     let probe = OllamaProvider::new(&cfg.ollama_base_url, DEFAULT_MODEL, cfg.local_num_ctx);
     if !probe.is_reachable().await {
         println!("  Ollama not reachable at {}.", cfg.ollama_base_url);
@@ -111,61 +111,189 @@ async fn ensure_ollama(cfg: &DevcodeConfig) -> (OllamaProvider, Vec<String>) {
             }
         }
     }
-    let models = probe.list_local_models().await.unwrap_or_default();
+    let models = probe.list_installed_models().await.unwrap_or_default();
     (probe, models)
+}
+
+/// Human-readable size for `ollama ls` rows (e.g. `19 GB`, `6.6 GB`).
+#[must_use]
+pub fn format_size(bytes: u64) -> String {
+    if bytes >= 1 << 30 {
+        format!("{:.1} GB", bytes as f64 / (1 << 30) as f64)
+    } else if bytes >= 1 << 20 {
+        format!("{:.0} MB", bytes as f64 / (1 << 20) as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn role_think(kind: AgentKind) -> ThinkLevel {
+    match kind {
+        AgentKind::Research => ThinkLevel::Low,
+        AgentKind::Coding => ThinkLevel::High,
+        AgentKind::Orchestrator => ThinkLevel::XHigh,
+    }
+}
+
+fn local_agent(kind: AgentKind, model: &str) -> AgentConfig {
+    AgentConfig {
+        backend: "local".into(),
+        model: Some(model.to_string()),
+        think: Some(role_think(kind)),
+    }
+}
+
+/// Autofill assignment from what `ollama ls` reports, preferring distinct
+/// models when >= 3 are installed: orchestrator = largest, coding =
+/// `inkling`/`*-coder` (else largest remaining), research = smallest
+/// (fastest read-only briefs). Returns `None` when nothing is installed.
+#[must_use]
+pub fn suggest_agents(models: &[InstalledModel]) -> Option<AgentsConfig> {
+    if models.is_empty() {
+        return None;
+    }
+    let by_name = |pred: &dyn Fn(&InstalledModel) -> bool| {
+        models.iter().find(|m| pred(m)).map(|m| m.name.clone())
+    };
+    let largest = models
+        .iter()
+        .max_by_key(|m| m.size_bytes)
+        .map(|m| m.name.clone())?;
+    let smallest = models
+        .iter()
+        .min_by_key(|m| m.size_bytes)
+        .map(|m| m.name.clone())?;
+    let orchestrator = largest.clone();
+    let coding =
+        by_name(&|m| m.name.contains("inkling") || m.name.to_ascii_lowercase().contains("coder"))
+            .filter(|n| models.len() == 1 || *n != orchestrator)
+            .or_else(|| {
+                models
+                    .iter()
+                    .filter(|m| m.name != orchestrator)
+                    .max_by_key(|m| m.size_bytes)
+                    .map(|m| m.name.clone())
+            })
+            .unwrap_or_else(|| orchestrator.clone());
+    let research = if models.len() > 1 && smallest != coding && smallest != orchestrator {
+        smallest
+    } else {
+        models
+            .iter()
+            .filter(|m| m.name != coding && m.name != orchestrator)
+            .min_by_key(|m| m.size_bytes)
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| coding.clone())
+    };
+    Some(AgentsConfig {
+        orchestrator: local_agent(AgentKind::Orchestrator, &orchestrator),
+        coding: local_agent(AgentKind::Coding, &coding),
+        research: local_agent(AgentKind::Research, &research),
+    })
 }
 
 async fn pick_local_model(
     ollama: &OllamaProvider,
-    installed: &[String],
+    installed: &[InstalledModel],
     kind: AgentKind,
-    default_model: &str,
-) -> Result<(String, ThinkLevel)> {
+    suggested: &str,
+) -> Result<AgentConfig> {
     println!("\n── {} agent (local Ollama) ──", kind.label());
     if installed.is_empty() {
         println!("  No local models installed yet.");
     } else {
-        println!("  Installed models:");
+        println!("  Installed models (from `ollama ls`):");
         for (i, m) in installed.iter().enumerate() {
-            println!("    {:>2}) {m}", i + 1);
+            let params = m
+                .parameter_size
+                .as_deref()
+                .map(|p| format!(" · {p}"))
+                .unwrap_or_default();
+            println!(
+                "    {:>2}) {:<32} {}{}",
+                i + 1,
+                m.name,
+                format_size(m.size_bytes),
+                params
+            );
         }
     }
+    let names: Vec<String> = installed.iter().map(|m| m.name.clone()).collect();
     let model = if installed.is_empty() {
-        prompt_default("Model to use (will be pulled)", default_model)?
+        prompt_default("Model to use (will be pulled)", suggested)?
     } else {
-        let v = prompt("Pick a model [1], or type a new tag to pull: ")?;
-        match parse_menu_choice(&v, installed.len(), 0) {
-            Some(idx) => installed[idx].clone(),
-            None => {
-                if v.is_empty() {
-                    installed[0].clone()
-                } else {
-                    v
-                }
+        let v = prompt(&format!(
+            "Pick a model [{suggested}], or type a new tag to pull: "
+        ))?;
+        if v.is_empty() {
+            if names.iter().any(|n| n == suggested) {
+                suggested.to_string()
+            } else {
+                names[0].clone()
+            }
+        } else {
+            match parse_menu_choice(&v, installed.len(), 0) {
+                Some(idx) => names[idx].clone(),
+                None => resolve_installed(&names, &v).unwrap_or(v),
             }
         }
     };
-    if !installed.iter().any(|m| m == &model)
+    local_agent_for_model(ollama, installed, kind, model, None).await
+}
+
+/// Resolves a typed tag against installed models: exact hit, or a bare
+/// `name` matching an installed `name:<tag>` (e.g. `muse-glimmer-1.5` →
+/// `muse-glimmer-1.5:latest`). `None` when nothing installed matches.
+#[must_use]
+pub fn resolve_installed(installed: &[String], tag: &str) -> Option<String> {
+    let tag = tag.trim();
+    if tag.is_empty() {
+        return installed.first().cloned();
+    }
+    if installed.iter().any(|m| m == tag) {
+        return Some(tag.to_string());
+    }
+    installed
+        .iter()
+        .find(|m| m.starts_with(&format!("{tag}:")))
+        .cloned()
+}
+
+/// Builds a local agent for an already-chosen model: pulls it if missing,
+/// then asks for the thinking level.
+async fn local_agent_for_model(
+    ollama: &OllamaProvider,
+    installed: &[InstalledModel],
+    kind: AgentKind,
+    model: String,
+    think: Option<ThinkLevel>,
+) -> Result<AgentConfig> {
+    if !installed.iter().any(|m| m.name == model)
         && prompt_yes(&format!("Pull `{model}` now (may take a while)?"), true)?
     {
         ollama.pull_model(&model).await?;
     }
-    let default_think = match kind {
-        AgentKind::Research => ThinkLevel::Low,
-        AgentKind::Coding => ThinkLevel::High,
-        AgentKind::Orchestrator => ThinkLevel::XHigh,
-    };
-    let think = loop {
-        let v = prompt_default(
-            "Thinking level (none|minimal|low|medium|high|xhigh|max)",
-            default_think.as_ollama_str(),
-        )?;
-        if let Some(l) = ThinkLevel::from_label(&v) {
-            break l;
+    let think = match think {
+        Some(l) => l,
+        None => {
+            let default_think = role_think(kind);
+            loop {
+                let v = prompt_default(
+                    "Thinking level (none|minimal|low|medium|high|xhigh|max)",
+                    default_think.as_ollama_str(),
+                )?;
+                if let Some(l) = ThinkLevel::from_label(&v) {
+                    break l;
+                }
+                println!("  Unknown level — try again.");
+            }
         }
-        println!("  Unknown level — try again.");
     };
-    Ok((model, think))
+    Ok(AgentConfig {
+        backend: "local".into(),
+        model: Some(model),
+        think: Some(think),
+    })
 }
 
 async fn pick_cloud_agent(kind: AgentKind, default_backend: &str) -> Result<AgentConfig> {
@@ -232,43 +360,50 @@ async fn pick_cloud_agent(kind: AgentKind, default_backend: &str) -> Result<Agen
 }
 
 async fn configure_role(
-    _cfg: &DevcodeConfig,
     ollama: &OllamaProvider,
-    installed: &[String],
+    installed: &[InstalledModel],
     kind: AgentKind,
     local_only: bool,
     current: &AgentConfig,
+    suggested: Option<&AgentConfig>,
 ) -> Result<AgentConfig> {
-    let default_model = current
-        .model
-        .clone()
-        .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+    let suggested_model = suggested.and_then(|s| s.model.clone()).unwrap_or_else(|| {
+        current
+            .model
+            .clone()
+            .unwrap_or_else(|| DEFAULT_MODEL.to_string())
+    });
     if !local_only {
+        let hint = suggested
+            .map(|s| format!(" [Enter = autofill: {}]", describe_agent(kind, s)))
+            .unwrap_or_default();
         println!(
-            "\n{} agent: (1) Local Ollama  (2) Cloud / API / CLI  (3) Skip — keep `{}`",
+            "\n{} agent: (1) Local Ollama  (2) Cloud / API / CLI  (3) Skip — keep `{}`{hint}\n  (or type a local model tag, e.g. `muse-glimmer-1.5`)",
             kind.label(),
             current.backend
         );
-        match parse_menu_choice(&prompt("Choice [1]: ")?, 3, 0) {
-            Some(1) => {
-                let (model, think) =
-                    pick_local_model(ollama, installed, kind, &default_model).await?;
-                return Ok(AgentConfig {
-                    backend: "local".into(),
-                    model: Some(model),
-                    think: Some(think),
-                });
+        let raw = prompt("Choice [1]: ")?;
+        if raw.is_empty() {
+            if let Some(s) = suggested {
+                if s.backend.eq_ignore_ascii_case("local") {
+                    println!("  Autofilled: {}", describe_agent(kind, s));
+                    return Ok(s.clone());
+                }
             }
-            Some(2) => return pick_cloud_agent(kind, &current.backend).await,
-            _ => return Ok(current.clone()),
+        }
+        match parse_menu_choice(&raw, 3, 0) {
+            Some(0) => return pick_local_model(ollama, installed, kind, &suggested_model).await,
+            Some(1) => return pick_cloud_agent(kind, &current.backend).await,
+            Some(2) | Some(_) => return Ok(current.clone()),
+            None => {
+                // Anything else is taken as a local model tag.
+                let names: Vec<String> = installed.iter().map(|m| m.name.clone()).collect();
+                let model = resolve_installed(&names, &raw).unwrap_or(raw);
+                return local_agent_for_model(ollama, installed, kind, model, None).await;
+            }
         }
     }
-    let (model, think) = pick_local_model(ollama, installed, kind, &default_model).await?;
-    Ok(AgentConfig {
-        backend: "local".into(),
-        model: Some(model),
-        think: Some(think),
-    })
+    pick_local_model(ollama, installed, kind, &suggested_model).await
 }
 
 /// Runs the wizard and returns the updated config (also persisted globally).
@@ -306,33 +441,82 @@ pub async fn run_setup(force: bool, local_only: bool) -> Result<DevcodeConfig> {
         }
     }
     let current = agents.clone();
-    agents.orchestrator = configure_role(
-        &cfg,
-        &ollama,
-        &installed,
-        AgentKind::Orchestrator,
-        local_only,
-        &current.orchestrator,
-    )
-    .await?;
-    agents.coding = configure_role(
-        &cfg,
-        &ollama,
-        &installed,
-        AgentKind::Coding,
-        local_only,
-        &current.coding,
-    )
-    .await?;
-    agents.research = configure_role(
-        &cfg,
-        &ollama,
-        &installed,
-        AgentKind::Research,
-        local_only,
-        &current.research,
-    )
-    .await?;
+    let suggestions = suggest_agents(&installed);
+    if let Some(suggested) = &suggestions {
+        println!("\nDetected from `ollama ls`:");
+        for m in &installed {
+            let params = m
+                .parameter_size
+                .as_deref()
+                .map(|p| format!(" · {p}"))
+                .unwrap_or_default();
+            println!("  {:<32} {}{}", m.name, format_size(m.size_bytes), params);
+        }
+        println!("\nSuggested assignment:");
+        print_agents(suggested);
+        if prompt_yes(
+            "\nUse these suggestions? (Enter = yes, or answer no to configure each role)",
+            true,
+        )? {
+            agents = suggested.clone();
+        } else {
+            agents.orchestrator = configure_role(
+                &ollama,
+                &installed,
+                AgentKind::Orchestrator,
+                local_only,
+                &current.orchestrator,
+                Some(&suggested.orchestrator),
+            )
+            .await?;
+            agents.coding = configure_role(
+                &ollama,
+                &installed,
+                AgentKind::Coding,
+                local_only,
+                &current.coding,
+                Some(&suggested.coding),
+            )
+            .await?;
+            agents.research = configure_role(
+                &ollama,
+                &installed,
+                AgentKind::Research,
+                local_only,
+                &current.research,
+                Some(&suggested.research),
+            )
+            .await?;
+        }
+    } else {
+        agents.orchestrator = configure_role(
+            &ollama,
+            &installed,
+            AgentKind::Orchestrator,
+            local_only,
+            &current.orchestrator,
+            None,
+        )
+        .await?;
+        agents.coding = configure_role(
+            &ollama,
+            &installed,
+            AgentKind::Coding,
+            local_only,
+            &current.coding,
+            None,
+        )
+        .await?;
+        agents.research = configure_role(
+            &ollama,
+            &installed,
+            AgentKind::Research,
+            local_only,
+            &current.research,
+            None,
+        )
+        .await?;
+    }
 
     cfg.agents = agents;
     cfg.setup_completed = true;
@@ -346,13 +530,8 @@ pub async fn run_setup(force: bool, local_only: bool) -> Result<DevcodeConfig> {
                 kind.label(),
                 cfg.coding_model()
             );
-            let (model, think) =
+            *cfg.agents.get_mut(kind) =
                 pick_local_model(&ollama, &installed, kind, cfg.coding_model()).await?;
-            *cfg.agents.get_mut(kind) = AgentConfig {
-                backend: "local".into(),
-                model: Some(model),
-                think: Some(think),
-            };
         }
     }
     cfg.sync_legacy_from_agents();
@@ -390,6 +569,48 @@ mod tests {
         assert_eq!(parse_menu_choice("2", 3, 0), Some(1));
         assert_eq!(parse_menu_choice("9", 3, 0), None);
         assert_eq!(parse_menu_choice("custom", 3, 0), None);
+    }
+
+    fn fake_model(name: &str, gb: u64) -> InstalledModel {
+        InstalledModel {
+            name: name.into(),
+            size_bytes: gb << 30,
+            parameter_size: None,
+        }
+    }
+
+    #[test]
+    fn suggest_agents_uses_installed_sizes() {
+        let models = vec![
+            fake_model("muse-glimmer-1.5:latest", 19),
+            fake_model("ornith-1.5:9b", 6),
+            fake_model("qwen4:35b-a3b", 36),
+            fake_model("inkling-2-mini:latest", 19),
+        ];
+        let s = suggest_agents(&models).unwrap();
+        assert_eq!(s.orchestrator.model.as_deref(), Some("qwen4:35b-a3b")); // largest
+        assert_eq!(s.coding.model.as_deref(), Some("inkling-2-mini:latest")); // inkling preferred
+        assert_eq!(s.research.model.as_deref(), Some("ornith-1.5:9b")); // smallest
+    }
+
+    #[test]
+    fn suggest_agents_single_model_reused() {
+        let s = suggest_agents(&[fake_model("only:1", 8)]).unwrap();
+        assert_eq!(s.coding.model, s.orchestrator.model);
+        assert!(suggest_agents(&[]).is_none());
+    }
+
+    #[test]
+    fn resolve_installed_bare_name() {
+        let names = vec![
+            "muse-glimmer-1.5:latest".to_string(),
+            "ornith-1.5:9b".to_string(),
+        ];
+        assert_eq!(
+            resolve_installed(&names, "muse-glimmer-1.5").as_deref(),
+            Some("muse-glimmer-1.5:latest")
+        );
+        assert_eq!(resolve_installed(&names, "nope"), None);
     }
 
     #[test]
