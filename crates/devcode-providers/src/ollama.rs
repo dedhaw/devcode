@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -15,6 +15,14 @@ use crate::{CompletionRequest, ModelProvider};
 
 const DEFAULT_MAX_STEP_DURATION: Duration = Duration::from_secs(300);
 const DEFAULT_MAX_THINKING_CHARS: usize = 32_000;
+/// Ollama sends response headers with the first token, so model load and
+/// prompt prefill are spent waiting for headers. They get this multiple of the
+/// step timeout before the request is given up on.
+const FIRST_BYTE_TIMEOUT_FACTOR: u32 = 3;
+/// Extra `num_predict` when tools are declared: tool-call arguments (whole
+/// file bodies) need room that thinking must not be able to use up.
+const TOOL_CALL_OUTPUT_RESERVE: usize = 4_096;
+const PULL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// First-class native Ollama `/api/chat` provider built specifically around
 /// `inkling-2-mini-64k` (`inkling2` renderer/parser):
@@ -30,6 +38,10 @@ pub struct OllamaProvider {
     num_ctx: usize,
     max_step_duration: Duration,
     max_thinking_chars: usize,
+    first_byte_timeout: Option<Duration>,
+    /// Set once Ollama rejects a granular think level for this model: only
+    /// `low | medium | high | max | true | false` are sent afterwards.
+    basic_think_only: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -37,7 +49,7 @@ struct OllamaChatRequest<'a> {
     model: &'a str,
     messages: Vec<OllamaWireMessage>,
     stream: bool,
-    think: &'a str,
+    think: Value,
     keep_alive: &'a str,
     options: Value,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -73,9 +85,14 @@ struct OllamaWireFunction {
 
 #[derive(Debug, Deserialize)]
 struct OllamaChatResponse {
+    #[serde(default)]
     model: String,
     #[serde(default)]
     message: Option<OllamaWireMessage>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    done_reason: Option<String>,
     #[serde(default)]
     prompt_eval_count: u64,
     #[serde(default)]
@@ -104,6 +121,8 @@ impl OllamaProvider {
             num_ctx,
             max_step_duration: DEFAULT_MAX_STEP_DURATION,
             max_thinking_chars: DEFAULT_MAX_THINKING_CHARS,
+            first_byte_timeout: None,
+            basic_think_only: std::sync::Arc::default(),
         }
     }
 
@@ -113,10 +132,10 @@ impl OllamaProvider {
     }
 
     /// Pulls `model` via streaming `POST /api/pull`, printing progress.
-    /// Returns once Ollama reports `status: done`.
+    /// Returns once Ollama reports `status: success`.
     pub async fn pull_model(&self, model: &str) -> Result<()> {
         let url = format!("{}/api/pull", self.base_url);
-        let resp = self
+        let mut resp = self
             .client
             .post(&url)
             .json(&serde_json::json!({ "model": model, "stream": true }))
@@ -125,14 +144,40 @@ impl OllamaProvider {
             .with_context(|| {
                 format!("failed to reach Ollama at {url} (is `ollama serve` running?)")
             })?;
-        let bytes = resp
-            .error_for_status()?
-            .bytes()
-            .await
-            .context("Ollama pull error")?;
-        let text = String::from_utf8_lossy(&bytes);
-        if text.contains("\"error\"") {
-            anyhow::bail!("Ollama pull failed: {text}");
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_text = resp.text().await.unwrap_or_default();
+            anyhow::bail!("Ollama pull failed ({status}): {err_text}");
+        }
+
+        let mut progress = PullProgress::default();
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            let chunk = tokio::time::timeout(PULL_IDLE_TIMEOUT, resp.chunk())
+                .await
+                .with_context(|| {
+                    format!(
+                        "Ollama pull stalled: no progress for {}s",
+                        PULL_IDLE_TIMEOUT.as_secs()
+                    )
+                })?
+                .context("Ollama pull error")?;
+            let Some(chunk) = chunk else {
+                break;
+            };
+            buf.extend_from_slice(&chunk);
+            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
+                if let Some(update) = progress.on_line(&String::from_utf8_lossy(&line_bytes))? {
+                    eprintln!("  {update}");
+                }
+            }
+        }
+        if let Some(update) = progress.on_line(&String::from_utf8_lossy(&buf))? {
+            eprintln!("  {update}");
+        }
+        if !progress.succeeded {
+            anyhow::bail!("Ollama pull of {model} ended before reporting success");
         }
         eprintln!("  pulled {model}");
         Ok(())
@@ -149,6 +194,11 @@ impl OllamaProvider {
     pub async fn ensure_server_running(&self) -> bool {
         if self.is_reachable().await {
             return true;
+        }
+        // `ollama serve` binds its own address, so spawning one cannot help a
+        // URL that points anywhere else.
+        if !local_serve_can_answer(&self.base_url, std::env::var("OLLAMA_HOST").ok().as_deref()) {
+            return false;
         }
         if std::process::Command::new("ollama")
             .arg("--version")
@@ -183,6 +233,21 @@ impl OllamaProvider {
             self.max_thinking_chars = max_thinking_chars;
         }
         self
+    }
+
+    /// Overrides how long a request may wait for Ollama to start responding
+    /// (model load + prompt prefill). Defaults to 3x the step timeout.
+    #[must_use]
+    pub fn with_first_byte_timeout(mut self, timeout: Duration) -> Self {
+        if !timeout.is_zero() {
+            self.first_byte_timeout = Some(timeout);
+        }
+        self
+    }
+
+    fn first_byte_timeout(&self) -> Duration {
+        self.first_byte_timeout
+            .unwrap_or(self.max_step_duration * FIRST_BYTE_TIMEOUT_FACTOR)
     }
 
     /// One row of `ollama ls` (from `GET /api/tags`).
@@ -221,6 +286,61 @@ impl OllamaProvider {
             .unwrap_or_default())
     }
 
+    /// Capabilities Ollama reports for `model` (`tools`, `thinking`, `vision`, ...).
+    /// Empty when the model is unknown or the server does not report them.
+    pub async fn model_capabilities(&self, model: &str) -> Vec<String> {
+        let url = format!("{}/api/show", self.base_url);
+        let Ok(resp) = self
+            .client
+            .post(&url)
+            .timeout(Duration::from_secs(6))
+            .json(&json!({ "model": model }))
+            .send()
+            .await
+        else {
+            return Vec::new();
+        };
+        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        body.get("capabilities")
+            .and_then(Value::as_array)
+            .map(|caps| {
+                caps.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Models currently loaded in memory with their resident size in bytes (`ollama ps`).
+    pub async fn loaded_models(&self) -> Vec<(String, u64)> {
+        let url = format!("{}/api/ps", self.base_url);
+        let Ok(resp) = self
+            .client
+            .get(&url)
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+        else {
+            return Vec::new();
+        };
+        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        body.get("models")
+            .and_then(Value::as_array)
+            .map(|models| {
+                models
+                    .iter()
+                    .filter_map(|m| {
+                        Some((
+                            m.get("name")?.as_str()?.to_string(),
+                            m.get("size").and_then(Value::as_u64).unwrap_or(0),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub async fn list_local_models(&self) -> Result<Vec<String>> {
         Ok(self
             .list_installed_models()
@@ -228,6 +348,40 @@ impl OllamaProvider {
             .into_iter()
             .map(|m| m.name)
             .collect())
+    }
+
+    /// Most Ollama models accept only `low | medium | high | max | true | false`
+    /// for `think`; the granular levels are downgraded once a model rejects them.
+    fn wire_think(&self, think: ThinkLevel) -> Value {
+        if !self
+            .basic_think_only
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return json!(think.as_ollama_str());
+        }
+        match think {
+            ThinkLevel::None => json!(false),
+            ThinkLevel::Minimal => json!("low"),
+            ThinkLevel::XHigh => json!("high"),
+            other => json!(other.as_ollama_str()),
+        }
+    }
+
+    /// True when `err_text` is Ollama rejecting the think level and re-sending
+    /// would use a different one. Decided from what this request sent, so
+    /// concurrent requests rejected together all retry (once each).
+    fn should_retry_with_basic_think(
+        &self,
+        err_text: &str,
+        sent_body: &Value,
+        think: ThinkLevel,
+    ) -> bool {
+        if !err_text.contains("invalid think value") {
+            return false;
+        }
+        self.basic_think_only
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        sent_body.get("think") != Some(&self.wire_think(think))
     }
 
     #[must_use]
@@ -247,7 +401,7 @@ impl OllamaProvider {
 
         let mut opts = json!({
             "num_ctx": self.num_ctx,
-            "num_predict": num_predict_for_think(req.think),
+            "num_predict": num_predict_for_request(req.think, !req.tools.is_empty()),
         });
         if let Some(temp) = req.temperature {
             opts["temperature"] = json!(temp);
@@ -257,7 +411,7 @@ impl OllamaProvider {
             model: &self.model,
             messages: wire_messages,
             stream,
-            think: req.think.as_ollama_str(),
+            think: self.wire_think(req.think),
             keep_alive: "30m",
             options: opts,
             tools: wire_tools,
@@ -298,6 +452,12 @@ impl ModelProvider for OllamaProvider {
         if !raw_resp.status().is_success() {
             let status = raw_resp.status();
             let err_text = raw_resp.text().await.unwrap_or_default();
+            if self.should_retry_with_basic_think(&err_text, &body, req.think) {
+                return self.complete(req).await;
+            }
+            if is_truncated_tool_call_error(&err_text) {
+                anyhow::bail!(tool_call_truncation_error());
+            }
             anyhow::bail!("Ollama returned {status}: {err_text}");
         }
 
@@ -310,6 +470,12 @@ impl ModelProvider for OllamaProvider {
                 )
             })?
             .context("failed decoding Ollama /api/chat response")?;
+        if let Some(msg) = parsed.error.as_deref() {
+            if is_truncated_tool_call_error(msg) {
+                anyhow::bail!(tool_call_truncation_error());
+            }
+            anyhow::bail!("Ollama error: {msg}");
+        }
 
         let wire_msg = parsed.message.unwrap_or(OllamaWireMessage {
             role: "assistant".to_string(),
@@ -339,6 +505,17 @@ impl ModelProvider for OllamaProvider {
             }
         }
 
+        if tool_calls.is_empty()
+            && is_truncated_before_output(
+                parsed.done_reason.as_deref(),
+                &wire_msg.content,
+                !req.tools.is_empty()
+                    && looks_like_potential_json_tool_call(wire_msg.content.trim_start()),
+            )
+        {
+            anyhow::bail!(truncation_error(parsed.eval_count));
+        }
+
         Ok(CompletionResponse {
             content: wire_msg.content,
             thinking: wire_msg.thinking,
@@ -359,16 +536,19 @@ impl ModelProvider for OllamaProvider {
     ) -> Result<CompletionResponse> {
         let url = format!("{}/api/chat", self.base_url);
         let body = self.build_wire_payload_with_stream(&req, true);
-        let started = Instant::now();
-        let deadline = self.max_step_duration;
+        let first_byte = self.first_byte_timeout();
+        let idle = self.max_step_duration;
 
+        // Deliberately not worded as a guard timeout: the model has not
+        // generated anything yet, so lowering think or compacting (which
+        // forces another full prefill) would only make this worse.
         let mut raw_resp =
-            tokio::time::timeout(deadline, self.client.post(&url).json(&body).send())
+            tokio::time::timeout(first_byte, self.client.post(&url).json(&body).send())
                 .await
                 .with_context(|| {
                     format!(
-                        "Ollama stream exceeded step guard timeout ({}s)",
-                        deadline.as_secs()
+                        "Ollama did not start responding within {}s (model load / prompt prefill) — check `ollama ps` for a competing model or a stalled runner, then retry",
+                        first_byte.as_secs()
                     )
                 })?
                 .with_context(|| format!("failed calling Ollama /api/chat at {url}"))?;
@@ -376,6 +556,12 @@ impl ModelProvider for OllamaProvider {
         if !raw_resp.status().is_success() {
             let status = raw_resp.status();
             let err_text = raw_resp.text().await.unwrap_or_default();
+            if self.should_retry_with_basic_think(&err_text, &body, req.think) {
+                return self.complete_streaming(req, sink).await;
+            }
+            if is_truncated_tool_call_error(&err_text) {
+                anyhow::bail!(tool_call_truncation_error());
+            }
             anyhow::bail!("Ollama returned {status}: {err_text}");
         }
 
@@ -384,35 +570,23 @@ impl ModelProvider for OllamaProvider {
             !req.tools.is_empty(),
             self.max_thinking_chars,
         );
-        // Idle timeout, not a total deadline: a 98k-context prefill on a
-        // contended GPU can take most of `deadline` before the first chunk,
-        // and a healthy stream may legitimately run longer than `deadline`
-        // in total. Abort only when no chunk arrives for `deadline`; the
-        // `num_predict` cap still bounds total generation. (`started` is kept
-        // for the initial `send` timeout above.)
-        let _ = started;
-        let mut last_activity = Instant::now();
+        // Idle timeout, not a total deadline: a healthy stream may run longer
+        // than the step timeout in total (`num_predict` bounds it). The
+        // allowance stays generous because Ollama buffers a tool call until
+        // it is complete, so a large edit is silent while it is generated.
         loop {
-            let remaining = deadline.saturating_sub(last_activity.elapsed());
-            if remaining.is_zero() {
-                anyhow::bail!(
-                    "Ollama stream idle for step guard timeout ({}s) — local model may be stuck reasoning",
-                    deadline.as_secs()
-                );
-            }
-            let next_chunk = tokio::time::timeout(remaining, raw_resp.chunk())
+            let next_chunk = tokio::time::timeout(idle, raw_resp.chunk())
                 .await
                 .with_context(|| {
                     format!(
-                        "Ollama stream idle for step guard timeout ({}s)",
-                        deadline.as_secs()
+                        "Ollama stream idle for step guard timeout ({}s) — local model may be stuck reasoning",
+                        idle.as_secs()
                     )
                 })?
                 .context("failed reading Ollama NDJSON stream chunk")?;
             let Some(chunk) = next_chunk else {
                 break;
             };
-            last_activity = Instant::now();
             assembler.push_bytes(&chunk, sink)?;
         }
 
@@ -452,6 +626,7 @@ struct NdjsonStreamAssembler {
     tool_calls: Vec<ToolCall>,
     prompt_eval_count: u64,
     eval_count: u64,
+    done_reason: Option<String>,
 }
 
 impl NdjsonStreamAssembler {
@@ -482,6 +657,7 @@ impl NdjsonStreamAssembler {
             tool_calls: Vec::new(),
             prompt_eval_count: 0,
             eval_count: 0,
+            done_reason: None,
         }
     }
 
@@ -502,6 +678,17 @@ impl NdjsonStreamAssembler {
         let frame: OllamaChatResponse = serde_json::from_str(trimmed_line)
             .with_context(|| "failed decoding Ollama NDJSON stream frame")?;
 
+        // Ollama reports a mid-stream failure (runner crash, out of memory)
+        // as a bare `{"error": "..."}` line.
+        if let Some(msg) = frame.error.as_deref() {
+            if is_truncated_tool_call_error(msg) {
+                anyhow::bail!(tool_call_truncation_error());
+            }
+            anyhow::bail!("Ollama error: {msg}");
+        }
+        if frame.done_reason.is_some() {
+            self.done_reason = frame.done_reason;
+        }
         if !frame.model.is_empty() {
             self.model = frame.model;
         }
@@ -576,6 +763,16 @@ impl NdjsonStreamAssembler {
                 self.tool_calls.push(fallback_call);
                 self.pending_content.clear();
             }
+        }
+
+        if self.tool_calls.is_empty()
+            && is_truncated_before_output(
+                self.done_reason.as_deref(),
+                &self.full_content,
+                self.has_declared_tools && !self.content_unlocked,
+            )
+        {
+            anyhow::bail!(truncation_error(self.eval_count));
         }
 
         if !self.pending_content.is_empty() && self.tool_calls.is_empty() {
@@ -682,8 +879,76 @@ pub fn num_predict_for_think(think: ThinkLevel) -> usize {
     }
 }
 
+fn num_predict_for_request(think: ThinkLevel, has_tools: bool) -> usize {
+    let reserve = if has_tools {
+        TOOL_CALL_OUTPUT_RESERVE
+    } else {
+        0
+    };
+    num_predict_for_think(think) + reserve
+}
+
+/// True when generation stopped at `num_predict` (`done_reason: "length"`)
+/// with nothing usable: either the whole budget went to thinking, or the cut
+/// landed inside a tool call (`partial_tool_call`: tools were declared and
+/// the content so far is an unfinished inline JSON call). A truncated prose
+/// answer is still returned as-is.
+fn is_truncated_before_output(
+    done_reason: Option<&str>,
+    content: &str,
+    partial_tool_call: bool,
+) -> bool {
+    done_reason == Some("length") && (content.trim().is_empty() || partial_tool_call)
+}
+
+/// Worded as a thinking-guard failure on purpose: callers that retry on the
+/// guard re-issue the step with less thinking, which frees the budget.
+fn truncation_error(eval_count: u64) -> String {
+    format!(
+        "local model hit the thinking guard: output truncated at num_predict after {eval_count} tokens before a tool call or answer was produced; lower /think or ask for smaller edits"
+    )
+}
+
+/// Ollama reports a native tool call cut off by `num_predict` as an error
+/// (a stream frame, or HTTP 500 when not streaming) instead of
+/// `done_reason: "length"`.
+fn is_truncated_tool_call_error(err_text: &str) -> bool {
+    err_text.contains("invalid tool call arguments")
+        && err_text.contains("unexpected end of JSON input")
+}
+
+/// Guard-worded like `truncation_error` so callers correct the model instead
+/// of re-sending the identical request.
+fn tool_call_truncation_error() -> String {
+    "local model hit the thinking guard: output truncated at num_predict inside a tool call's arguments; lower /think or split the edit into smaller tool calls".to_string()
+}
+
+/// True when a locally spawned `ollama serve` (which binds `OLLAMA_HOST`, or
+/// port 11434 by default) would answer on `base_url`.
+fn local_serve_can_answer(base_url: &str, ollama_host: Option<&str>) -> bool {
+    let Ok(url) = url::Url::parse(base_url) else {
+        return false;
+    };
+    let is_local = match url.host() {
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        None => false,
+    };
+    let serve_port = ollama_host
+        .and_then(|host| host.trim().trim_end_matches('/').rsplit_once(':'))
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+        .unwrap_or(11434);
+    is_local && url.port_or_known_default() == Some(serve_port)
+}
+
+const LOOP_WINDOW_CHARS: usize = 160;
+const LOOP_MIN_REPEATS: usize = 4;
+
 /// Detects runaway reasoning monologues: either exceeding `max_chars` or repeating
-/// the same 64-character phrase 4+ times inside the recent thinking window.
+/// the same 160-character passage 4+ times inside the recent thinking window.
+/// The passage is long enough that prose which merely re-uses a long path
+/// prefix or sentence stem (listing files in one directory) does not match.
 #[must_use]
 pub fn detect_thinking_loop(thinking: &str, max_chars: usize) -> Option<&'static str> {
     if max_chars > 0 && thinking.chars().count() > max_chars {
@@ -700,19 +965,74 @@ pub fn detect_thinking_loop(thinking: &str, max_chars: usize) -> Option<&'static
         .collect();
     let normalized: String = tail.split_whitespace().collect::<Vec<_>>().join(" ");
     let chars: Vec<char> = normalized.chars().collect();
-    let window = 64usize;
-    if chars.len() < window * 4 {
+    if chars.len() < LOOP_WINDOW_CHARS {
         return None;
     }
 
-    for start in (0..=chars.len() - window).step_by(32) {
-        let needle: String = chars[start..start + window].iter().collect();
-        if normalized.matches(&needle).count() >= 4 {
+    for start in (0..=chars.len() - LOOP_WINDOW_CHARS).step_by(32) {
+        let needle = &chars[start..start + LOOP_WINDOW_CHARS];
+        // Overlapping occurrences count, so a short sentence repeated back to
+        // back is caught as soon as it fills a few windows.
+        let repeats = chars
+            .windows(LOOP_WINDOW_CHARS)
+            .filter(|w| *w == needle)
+            .take(LOOP_MIN_REPEATS)
+            .count();
+        if repeats >= LOOP_MIN_REPEATS {
             return Some("repetitive thinking loop detected");
         }
     }
 
     None
+}
+
+/// Tracks `POST /api/pull` NDJSON progress and decides which lines are worth
+/// printing (a new stage, or another 5% of the current download).
+#[derive(Debug, Default)]
+struct PullProgress {
+    last_status: String,
+    last_percent: u64,
+    succeeded: bool,
+}
+
+impl PullProgress {
+    fn on_line(&mut self, line: &str) -> Result<Option<String>> {
+        let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
+            return Ok(None);
+        };
+        if let Some(err) = val.get("error") {
+            anyhow::bail!(
+                "Ollama pull failed: {}",
+                err.as_str().map_or_else(|| err.to_string(), str::to_string)
+            );
+        }
+        let Some(status) = val.get("status").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        if status == "success" {
+            self.succeeded = true;
+        }
+        let percent = match (
+            val.get("completed").and_then(Value::as_u64),
+            val.get("total").and_then(Value::as_u64),
+        ) {
+            (Some(done), Some(total)) if total > 0 => Some(done.saturating_mul(100) / total),
+            _ => None,
+        };
+        let new_stage = status != self.last_status;
+        if new_stage {
+            self.last_status = status.to_string();
+            self.last_percent = 0;
+        }
+        match percent {
+            Some(pct) if new_stage || pct >= self.last_percent + 5 => {
+                self.last_percent = pct;
+                Ok(Some(format!("{status} {pct}%")))
+            }
+            None if new_stage => Ok(Some(status.to_string())),
+            _ => Ok(None),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -813,6 +1133,68 @@ mod tests {
     }
 
     #[test]
+    fn downgrades_think_levels_after_a_rejection() {
+        let provider = OllamaProvider::new("http://localhost:11434", "ornith-1.5:9b", 8192);
+        assert_eq!(provider.wire_think(ThinkLevel::None), json!("none"));
+        let rejected = "{\"error\":\"invalid think value: \\\"none\\\"\"}";
+        // Two requests sent before the downgrade are rejected together.
+        let first = json!({ "think": provider.wire_think(ThinkLevel::None) });
+        let second = json!({ "think": provider.wire_think(ThinkLevel::XHigh) });
+        assert!(!provider.should_retry_with_basic_think(
+            "model not found",
+            &first,
+            ThinkLevel::None
+        ));
+        assert!(provider.should_retry_with_basic_think(rejected, &first, ThinkLevel::None));
+        assert!(provider.should_retry_with_basic_think(rejected, &second, ThinkLevel::XHigh));
+        // A request already sent with the basic level is not retried again.
+        let resent = json!({ "think": provider.wire_think(ThinkLevel::None) });
+        assert!(!provider.should_retry_with_basic_think(rejected, &resent, ThinkLevel::None));
+        assert_eq!(provider.wire_think(ThinkLevel::None), json!(false));
+        assert_eq!(provider.wire_think(ThinkLevel::Minimal), json!("low"));
+        assert_eq!(provider.wire_think(ThinkLevel::XHigh), json!("high"));
+        assert_eq!(provider.wire_think(ThinkLevel::Max), json!("max"));
+    }
+
+    #[test]
+    fn truncated_native_tool_call_error_is_a_guard_error() {
+        let mut asm = NdjsonStreamAssembler::new("m", true);
+        let err = asm
+            .push_bytes(
+                b"{\"error\":\"llama-server returned invalid tool call arguments for \\\"write_file\\\": unexpected end of JSON input\"}\n",
+                &devcode_core::NoopEventSink,
+            )
+            .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("thinking guard"), "{text}");
+        assert!(text.contains("truncated at num_predict"), "{text}");
+        // The HTTP 500 body carries the same text, JSON-escaped.
+        assert!(is_truncated_tool_call_error(
+            "{\"error\":\"llama-server returned invalid tool call arguments for \\\"write_file\\\": unexpected end of JSON input\"}"
+        ));
+        assert!(!is_truncated_tool_call_error(
+            "invalid tool call arguments for \"write_file\": invalid character 'x'"
+        ));
+    }
+
+    #[test]
+    fn serve_is_only_spawned_for_a_url_it_would_answer() {
+        assert!(local_serve_can_answer("http://localhost:11434", None));
+        assert!(local_serve_can_answer("http://127.0.0.1:11434/", None));
+        assert!(!local_serve_can_answer("http://127.0.0.1:9", None));
+        assert!(!local_serve_can_answer("http://gpu-box.lan:11434", None));
+        assert!(!local_serve_can_answer("not a url", None));
+        assert!(local_serve_can_answer(
+            "http://127.0.0.1:9000",
+            Some("0.0.0.0:9000")
+        ));
+        assert!(!local_serve_can_answer(
+            "http://127.0.0.1:11434",
+            Some("0.0.0.0:9000")
+        ));
+    }
+
+    #[test]
     fn scales_num_predict_by_think_level() {
         assert_eq!(num_predict_for_think(ThinkLevel::Low), 4_096);
         assert_eq!(num_predict_for_think(ThinkLevel::Medium), 8_192);
@@ -839,6 +1221,231 @@ mod tests {
             detect_thinking_loop(&repeated, 16_000),
             Some("repetitive thinking loop detected")
         );
+    }
+
+    #[test]
+    fn shared_path_prefixes_are_not_a_thinking_loop() {
+        let root = "/Users/dev/Documents/GitHub/devcode/.devcode/worktrees/session-4f2a/crates/devcode-providers/src";
+        let thinking = format!(
+            "The stall fixes touch several providers. I need to read {root}/ollama.rs for the stream loop, \
+             then I need to read {root}/codex_api.rs for the SSE parser, \
+             then I need to read {root}/cli_bridge.rs for the subprocess wait, \
+             then I need to read {root}/anthropic.rs for the stop reason, \
+             then I need to read {root}/gemini.rs for the finish reason, \
+             and finally I need to read {root}/auth/callback_server.rs for the login wait."
+        );
+        assert_eq!(detect_thinking_loop(&thinking, 32_000), None);
+
+        let short_loop = "I should check the file. ".repeat(12);
+        assert_eq!(
+            detect_thinking_loop(&short_loop, 32_000),
+            Some("repetitive thinking loop detected")
+        );
+    }
+
+    #[test]
+    fn reserves_tool_call_room_on_top_of_the_think_budget() {
+        let provider = OllamaProvider::new("http://127.0.0.1:11434", "m", 8_192);
+        let tool = ToolDefinition {
+            name: "write_file".to_string(),
+            description: "Write file".to_string(),
+            parameters: json!({"type": "object"}),
+        };
+        let mut req = CompletionRequest {
+            messages: vec![Message::user("edit")],
+            tools: vec![tool],
+            think: ThinkLevel::None,
+            temperature: None,
+        };
+        let with_tools = provider.build_wire_payload(&req);
+        assert_eq!(with_tools["options"]["num_predict"], 2_048 + 4_096);
+        req.tools.clear();
+        let without_tools = provider.build_wire_payload(&req);
+        assert_eq!(without_tools["options"]["num_predict"], 2_048);
+    }
+
+    #[test]
+    fn length_truncation_without_output_is_a_guard_error_not_a_final_answer() {
+        use devcode_core::NoopEventSink;
+
+        let declared = vec![ToolDefinition {
+            name: "write_file".to_string(),
+            description: "Write file".to_string(),
+            parameters: json!({"type": "object"}),
+        }];
+
+        // Whole budget spent thinking (or inside a buffered native tool call).
+        let mut assembler = NdjsonStreamAssembler::new("m", true);
+        assembler
+            .push_bytes(
+                concat!(
+                    "{\"model\":\"m\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"thinking\":\"Writing the file\"}}\n",
+                    "{\"model\":\"m\",\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"length\",\"eval_count\":6144}\n",
+                )
+                .as_bytes(),
+                &NoopEventSink,
+            )
+            .unwrap();
+        let err = format!(
+            "{:#}",
+            assembler.finish(&declared, &NoopEventSink).unwrap_err()
+        );
+        assert!(err.contains("thinking guard"));
+        assert!(err.contains("output truncated at num_predict after 6144 tokens"));
+
+        // Cut inside an inline JSON tool call.
+        let mut assembler = NdjsonStreamAssembler::new("m", true);
+        assembler
+            .push_bytes(
+                "{\"model\":\"m\",\"message\":{\"role\":\"assistant\",\"content\":\"{\\\"name\\\":\\\"write_file\\\",\\\"arguments\\\":{\\\"content\\\":\\\"fn main\"},\"done\":true,\"done_reason\":\"length\"}\n"
+                    .as_bytes(),
+                &NoopEventSink,
+            )
+            .unwrap();
+        assert!(assembler.finish(&declared, &NoopEventSink).is_err());
+
+        // A truncated prose answer is still an answer.
+        let mut assembler = NdjsonStreamAssembler::new("m", true);
+        assembler
+            .push_bytes(
+                "{\"model\":\"m\",\"message\":{\"role\":\"assistant\",\"content\":\"The fix is to\"},\"done\":true,\"done_reason\":\"length\"}\n"
+                    .as_bytes(),
+                &NoopEventSink,
+            )
+            .unwrap();
+        let resp = assembler.finish(&declared, &NoopEventSink).unwrap();
+        assert_eq!(resp.content, "The fix is to");
+
+        // A normal stop with a tool call is untouched.
+        let mut assembler = NdjsonStreamAssembler::new("m", true);
+        assembler
+            .push_bytes(
+                "{\"model\":\"m\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"write_file\",\"arguments\":{\"path\":\"a\"}}}]},\"done\":true,\"done_reason\":\"stop\"}\n"
+                    .as_bytes(),
+                &NoopEventSink,
+            )
+            .unwrap();
+        assert_eq!(
+            assembler
+                .finish(&declared, &NoopEventSink)
+                .unwrap()
+                .tool_calls
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn mid_stream_error_frame_surfaces_ollamas_own_message() {
+        use devcode_core::NoopEventSink;
+
+        let mut assembler = NdjsonStreamAssembler::new("m", true);
+        let err = assembler
+            .push_bytes(
+                b"{\"error\":\"llama runner process has terminated: signal: killed\"}\n",
+                &NoopEventSink,
+            )
+            .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("Ollama error: llama runner process has terminated"));
+        assert!(!text.contains("guard"));
+    }
+
+    #[test]
+    fn pull_progress_reports_stages_and_stops_on_error() {
+        let mut progress = PullProgress::default();
+        assert_eq!(
+            progress
+                .on_line("{\"status\":\"pulling manifest\"}")
+                .unwrap()
+                .as_deref(),
+            Some("pulling manifest")
+        );
+        let layer = |done: u64| {
+            format!("{{\"status\":\"pulling abc\",\"total\":1000,\"completed\":{done}}}")
+        };
+        assert_eq!(
+            progress.on_line(&layer(10)).unwrap().as_deref(),
+            Some("pulling abc 1%")
+        );
+        assert_eq!(progress.on_line(&layer(30)).unwrap(), None);
+        assert_eq!(
+            progress.on_line(&layer(500)).unwrap().as_deref(),
+            Some("pulling abc 50%")
+        );
+        assert!(!progress.succeeded);
+        progress.on_line("{\"status\":\"success\"}").unwrap();
+        assert!(progress.succeeded);
+
+        let err = progress
+            .on_line("{\"error\":\"pull model manifest: file does not exist\"}")
+            .unwrap_err();
+        assert!(err.to_string().contains("file does not exist"));
+    }
+
+    /// Accepts one connection, reads the request, writes `response`, then
+    /// holds the socket open without sending anything more.
+    async fn serve_then_stall(response: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 65_536];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.flush().await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        format!("http://{addr}")
+    }
+
+    fn user_request() -> CompletionRequest {
+        CompletionRequest {
+            messages: vec![Message::user("hi")],
+            tools: Vec::new(),
+            think: ThinkLevel::None,
+            temperature: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_first_byte_is_reported_as_load_not_as_a_guard_timeout() {
+        use devcode_core::NoopEventSink;
+
+        let base = serve_then_stall("").await;
+        let provider = OllamaProvider::new(&base, "m", 8_192)
+            .with_guards(Duration::from_secs(30), 0)
+            .with_first_byte_timeout(Duration::from_millis(200));
+        let err = provider
+            .complete_streaming(user_request(), &NoopEventSink)
+            .await
+            .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("did not start responding"));
+        assert!(!text.contains("step guard timeout") && !text.contains("thinking guard"));
+    }
+
+    #[tokio::test]
+    async fn stream_that_goes_silent_hits_the_idle_step_guard() {
+        use devcode_core::NoopEventSink;
+
+        let base = serve_then_stall(concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "54\r\n",
+            "{\"model\":\"m\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"thinking\":\"Let me think\"}}\n\r\n",
+        ))
+        .await;
+        let provider =
+            OllamaProvider::new(&base, "m", 8_192).with_guards(Duration::from_millis(200), 0);
+        let err = provider
+            .complete_streaming(user_request(), &NoopEventSink)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("step guard timeout"));
     }
 
     #[test]

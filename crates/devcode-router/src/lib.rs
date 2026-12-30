@@ -1,11 +1,12 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use devcode_core::{
     config::DevcodeConfig,
     prompt::{build_system_prompt, AgentRoleProfile, PromptContext},
+    scrub_secrets,
     session::{
         compact_messages, compact_stale_tool_outputs, estimate_history_tokens, LocalSessionRecorder,
     },
@@ -15,7 +16,7 @@ use devcode_core::{
     TurnEvent, UserQuestion,
 };
 use devcode_ox::{
-    plan::{slugify, PlanSpec, SavedPlanReceipt},
+    plan::{slugify, PlanEnrichment, PlanSpec, SavedPlanReceipt},
     repo_cache::{read_git_head_sha, RepoExplorationCache},
     OxRuntime,
 };
@@ -23,8 +24,38 @@ use devcode_providers::{
     build_agent_ollama_provider, ollama::OllamaProvider, resolve_cloud_provider, CompletionRequest,
     ModelProvider,
 };
-use devcode_tools::ToolExecutor;
+use devcode_tools::{is_verification_command, ToolExecutor};
 use serde::Deserialize;
+
+/// Background SageOx telemetry (`session log`, murmurs) must never hold a turn open.
+const OX_TELEMETRY_TIMEOUT: Duration = Duration::from_secs(15);
+/// SageOx calls whose result the turn needs (consult, redact, heartbeat).
+const OX_INLINE_TIMEOUT: Duration = Duration::from_secs(20);
+const OX_PLAN_ENRICH_TIMEOUT: Duration = Duration::from_secs(45);
+const OX_PLAN_SAVE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Backstop above the cloud providers' own budgets (CLI bridge 900s, HTTP idle timeouts).
+const CLOUD_CALL_TIMEOUT: Duration = Duration::from_secs(960);
+/// A local orchestrator shares the GPU with the coding model, so it gets longer.
+const LOCAL_LEAD_TIMEOUT: Duration = Duration::from_secs(900);
+const GUARD_STUCK_REASON: &str = "local model hit the thinking/timeout guard while reasoning";
+
+const EDIT_EXECUTION_SPEC: &str = "\n\n<execution_spec>\n\
+Execute the request above exactly as specified - do NOT re-plan, re-research, summarize, or ask for confirmation.\n\
+1. FIRST tool call: one batched turn of `read_file` for every file you will edit, using the line windows in `<relevant_cached_symbols>` / `<cached_exploration>` above (default +/-25 lines around the target symbol). Never read a file from line 1 to EOF, never `list_files` a directory already in `<repo_map>`.\n\
+2. Then `edit_file` per file, in request order: `target` copied verbatim from the read output (unique in the file), `replacement` the minimal change matching surrounding style. Never edit an unread file; `write_file` only for new files.\n\
+3. Then verify with `bash` immediately: `cargo check -p <crate>` for the touched crate, then `cargo test -p <crate> <filter>` for the affected test(s) - targeted only, never `cargo test --workspace` unless the request says so. Fix errors with one more edit + re-run.\n\
+4. Ambiguity: pick the minimal reading that satisfies the literal request and proceed; `ask_user` only when no safe default exists.\n\
+5. Finish with: `Done: <summary>` / `Edited: <path> (<symbol/line>)` per file / `Verified: <exact command> - <result>`.\n\
+</execution_spec>";
+
+/// Spec for turns that are not clearly edit tasks (follow-up questions, shell and skill workflows).
+const NEUTRAL_EXECUTION_SPEC: &str = "\n\n<execution_spec>\n\
+Act on the request above directly - do NOT re-plan or ask for confirmation.\n\
+- Question or status check: answer from the conversation and tool output already in context; run a read-only tool only if the answer is not there. Do not edit files.\n\
+- Command or skill workflow (run, test, commit, push, save, PR): run the needed `bash`/tool steps and report the result. Do not edit files unless a step requires it.\n\
+- Code change: `read_file` the target windows, `edit_file` with `target` copied verbatim from the read output, then verify with the narrowest `cargo check -p <crate>` / `cargo test -p <crate> <filter>`.\n\
+Finish with a short direct answer; if you changed files, end with `Done:` / `Edited: <path>` / `Verified: <command> - <result>` lines.\n\
+</execution_spec>";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskRouteKind {
@@ -34,6 +65,9 @@ pub enum TaskRouteKind {
     LocalBuilderWithEscalation,
     /// Explicit planning or multi-module architectural design -> Scout (`low`) + Architect (`Subscription` or `inkling:xhigh`).
     PlanFirst,
+    /// Orchestrator splits the task into detailed work orders; the coding agent executes
+    /// each one in a fresh context, then the orchestrator checks the verification result.
+    Swarm,
 }
 
 #[must_use]
@@ -213,6 +247,10 @@ pub struct HybridOrchestrator {
     pub local: OllamaProvider,
     /// Research agent (Scout) — setup-assigned `research` backend, read-only.
     pub research: OllamaProvider,
+    /// Local orchestrator (setup-assigned `orchestrator` with a `local` backend and a
+    /// model other than the coding model). Plans, writes swarm work orders and takes
+    /// escalations when no cloud lead is configured.
+    pub orchestrator_local: Option<OllamaProvider>,
     pub cloud: Option<Box<dyn ModelProvider>>,
     pub tools: ToolExecutor,
     pub prompt_ctx: PromptContext,
@@ -227,6 +265,11 @@ pub struct HybridOrchestrator {
     pub history: Vec<Message>,
     tool_step_counter: usize,
     seen_whisper_ids: HashSet<String>,
+    /// Tail of the ordered background SageOx telemetry chain (see `queue_ox_job`).
+    ox_telemetry_tail: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Progress of the swarm turn in flight. It lives here, not in the turn future,
+    /// so an interrupted turn (its future is dropped) can still be closed with a note.
+    swarm_in_flight: std::sync::Mutex<Option<SwarmInFlight>>,
 }
 
 #[derive(Debug, Clone)]
@@ -248,6 +291,34 @@ impl EventSink for ThinkingOnlySink<'_> {
     fn on_event(&self, event: TurnEvent) {
         if !matches!(event, TurnEvent::ContentDelta(_)) {
             self.0.on_event(event);
+        }
+    }
+}
+
+/// Hides streamed plan JSON but surfaces coarse progress so a long generation does not look hung.
+struct PlanProgressSink<'a> {
+    inner: &'a dyn EventSink,
+    role_label: &'static str,
+    chars: AtomicUsize,
+}
+
+impl EventSink for PlanProgressSink<'_> {
+    fn on_event(&self, event: TurnEvent) {
+        const STEP: usize = 3_000;
+        if let TurnEvent::ContentDelta(ref s) = event {
+            let before = self.chars.fetch_add(s.len(), Ordering::Relaxed);
+            let after = before + s.len();
+            if before / STEP != after / STEP {
+                self.inner.on_event(TurnEvent::PhaseStarted {
+                    label: format!(
+                        "{} drafting plan (~{}k chars so far)",
+                        self.role_label,
+                        after / 1_000
+                    ),
+                });
+            }
+        } else {
+            self.inner.on_event(event);
         }
     }
 }
@@ -297,6 +368,15 @@ impl HybridOrchestrator {
         let local = build_agent_ollama_provider(&config, config.coding_model());
         let research = build_agent_ollama_provider(&config, config.research_model());
         let cloud = resolve_cloud_provider(&config);
+        let orchestrator_local = {
+            let orch = &config.agents.orchestrator;
+            orch.model
+                .as_deref()
+                .filter(|m| {
+                    orch.backend.eq_ignore_ascii_case("local") && *m != config.coding_model()
+                })
+                .map(|m| build_agent_ollama_provider(&config, m))
+        };
         let tools = ToolExecutor::new(active_root.clone(), ox.clone(), config.sandbox_bash);
 
         let head_sha = read_git_head_sha(&active_root);
@@ -340,6 +420,7 @@ impl HybridOrchestrator {
             skills,
             local,
             research,
+            orchestrator_local,
             cloud,
             tools,
             prompt_ctx,
@@ -351,6 +432,8 @@ impl HybridOrchestrator {
             history: vec![Message::system(builder_sys)],
             tool_step_counter: 0,
             seen_whisper_ids: HashSet::new(),
+            ox_telemetry_tail: std::sync::Mutex::new(None),
+            swarm_in_flight: std::sync::Mutex::new(None),
         })
     }
 
@@ -401,8 +484,59 @@ impl HybridOrchestrator {
 
     /// Finalizes the active SageOx recording session (`ox agent <id> session stop`)
     /// so recorded turns sync cleanly to the team ledger on exit.
-    pub async fn finalize_session(&self) {
-        let _ = self.ox.stop_session().await;
+    /// Flushes telemetry, stops the ox recording and drops a session worktree that
+    /// was never used. The error is the recording's: it was not confirmed saved.
+    pub async fn finalize_session(&self) -> Result<()> {
+        let tail = self
+            .ox_telemetry_tail
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(handle) = tail {
+            let _ = tokio::time::timeout(OX_INLINE_TIMEOUT, handle).await;
+        }
+        let stopped = self.ox.stop_session().await;
+        if let Some(wt) = self.worktree.clone() {
+            // Refuses anything dirty or with commits, so only idle sessions are dropped.
+            let _ = tokio::task::spawn_blocking(move || wt.remove_if_unused()).await;
+        }
+        stopped
+    }
+
+    /// Runs a SageOx telemetry call off the turn's critical path. Jobs run one at a
+    /// time in submission order, each bounded by `OX_TELEMETRY_TIMEOUT`.
+    fn queue_ox_job<F>(&self, job: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let Ok(mut tail) = self.ox_telemetry_tail.lock() else {
+            return;
+        };
+        let prev = tail.take();
+        *tail = Some(tokio::spawn(async move {
+            if let Some(prev) = prev {
+                let _ = prev.await;
+            }
+            let _ = tokio::time::timeout(OX_TELEMETRY_TIMEOUT, job).await;
+        }));
+    }
+
+    fn queue_ox_log(&self, role: &'static str, content: &str) {
+        if !self.ox.is_recording() {
+            return;
+        }
+        let ox = self.ox.clone();
+        let content = content.to_string();
+        self.queue_ox_job(async move {
+            ox.log_session_entry(role, &content).await;
+        });
+    }
+
+    async fn redact_for_cloud(&self, text: &str) -> String {
+        match tokio::time::timeout(OX_INLINE_TIMEOUT, self.ox.redact_before_cloud(text)).await {
+            Ok(redacted) => redacted,
+            Err(_) => scrub_secrets(text).0,
+        }
     }
 
     /// Sets the route override for the next turn only (consumed by the next `run_turn_with_sink`).
@@ -427,11 +561,43 @@ impl HybridOrchestrator {
         self.history.len()
     }
 
-    /// Rolls back any uncommitted or unpaired messages pushed after `checkpoint`
-    /// when an in-flight turn is cancelled via `Esc` or `Ctrl+C`.
+    /// Settles history after an in-flight turn is cancelled via `Esc` or `Ctrl+C`.
+    /// A turn with no completed tool step is dropped entirely; otherwise its request
+    /// and completed steps are kept (their side effects are on disk) and closed with a note.
     pub fn rollback_interrupted_turn(&mut self, checkpoint: usize) {
-        let safe_len = checkpoint.max(1).min(self.history.len());
-        self.history.truncate(safe_len);
+        let flight = self.swarm_flight().take();
+        if let Some(flight) = flight {
+            self.close_interrupted_swarm(&flight);
+            return;
+        }
+        self.settle_unfinished_turn(checkpoint, "interrupted by the user");
+    }
+
+    fn swarm_flight(&self) -> std::sync::MutexGuard<'_, Option<SwarmInFlight>> {
+        self.swarm_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A swarm turn that never started a worker is dropped; otherwise the request is
+    /// kept and closed with a note, because the workers' edits are on disk.
+    fn close_interrupted_swarm(&mut self, flight: &SwarmInFlight) {
+        let Some(note) = flight.interrupt_note() else {
+            return;
+        };
+        let note = Message::assistant(note, Vec::new());
+        let _ = self.session_recorder.append(&note, Some("swarm"));
+        self.history.push(Message::user(flight.user_input.clone()));
+        self.history.push(note);
+    }
+
+    fn settle_unfinished_turn(&mut self, checkpoint: usize, cause: &str) {
+        let start = checkpoint.max(1).min(self.history.len());
+        let Some(note) = settle_unfinished_messages(&mut self.history, start, cause) else {
+            return;
+        };
+        let _ = self.session_recorder.append(&note, None);
+        self.history.push(note);
     }
 
     fn recent_dialogue_context(&self) -> Vec<Message> {
@@ -485,6 +651,10 @@ impl HybridOrchestrator {
             ));
         }
 
+        // The Scout transcript is private to this call, so slices returned in an
+        // earlier turn are not "already in context" here.
+        self.tools.read_tracker.clear_turn_slices();
+
         let mut msgs = Vec::with_capacity(prior_dialogue.len() + 2);
         msgs.push(Message::system(sys));
         msgs.extend_from_slice(prior_dialogue);
@@ -492,15 +662,35 @@ impl HybridOrchestrator {
         let defs = ToolExecutor::scout_definitions();
         let mut total_usage = TokenUsage::default();
         let max_steps = self.config.scout_max_steps.max(3);
+        let scout_think = self.config.research_think();
 
         let max_ctx_tokens = u64::try_from(self.config.local_num_ctx).unwrap_or(98_304);
+        let compact_threshold = 36_000u64.min((max_ctx_tokens * 60) / 100);
+        let mut next_compact_at = compact_threshold;
+        let mut evidence: Vec<String> = Vec::new();
+        let mut last_notes = String::new();
 
         for step in 0..max_steps {
-            let est_input_tokens = estimate_history_tokens(&msgs);
+            let mut est_input_tokens = estimate_history_tokens(&msgs);
+            if est_input_tokens > next_compact_at {
+                let (compacted, compacted_count) = compact_stale_tool_outputs(&msgs, 6);
+                if compacted_count > 0 {
+                    let after_tokens = estimate_history_tokens(&compacted);
+                    msgs = compacted;
+                    self.tools.read_tracker.clear_turn_slices();
+                    sink.on_event(TurnEvent::ContextCompacted {
+                        before_tokens: est_input_tokens,
+                        after_tokens,
+                        compacted_count,
+                    });
+                    est_input_tokens = after_tokens;
+                }
+                next_compact_at = compact_threshold.max(est_input_tokens + compact_threshold / 4);
+            }
             sink.on_event(TurnEvent::ModelTurnStarted {
                 role_label: "Scout".to_string(),
                 model: self.research.model_id().to_string(),
-                think: self.config.research_think(),
+                think: scout_think,
                 is_cloud: false,
                 step: step + 1,
                 max_steps,
@@ -509,48 +699,83 @@ impl HybridOrchestrator {
             });
             let step_start = Instant::now();
             let tracker = ContentTrackingSink::new(sink);
-            let resp = match self
+            let first = self
                 .research
                 .complete_streaming(
                     CompletionRequest {
                         messages: msgs.clone(),
                         tools: defs.clone(),
-                        think: self.config.research_think(),
+                        think: scout_think,
                         temperature: Some(self.config.local_temperature),
                     },
                     &tracker,
                 )
-                .await
-            {
+                .await;
+            let resp = match first {
                 Ok(r) => r,
-                Err(err)
-                    if format!("{err:#}").contains("thinking guard")
-                        || format!("{err:#}").contains("step guard timeout") =>
-                {
-                    // One retry with thinking off: the cached symbols above
-                    // already pinpoint the targets, so a fresh low-effort
-                    // pass usually completes instead of cutting the Scout off.
-                    sink.on_event(TurnEvent::PhaseStarted {
-                        label:
-                            "Scout hit the thinking/timeout guard - retrying once with thinking off"
-                                .to_string(),
-                    });
-                    msgs.push(Message::user(
-                        "[System correction: your previous pass was cut off by a thinking/timeout guard. Do not reason at length - call `read_file` on the pinpointed targets now, then answer.]",
-                    ));
-                    self.research
+                Err(err) => {
+                    let retry_think = if is_guard_error(&format!("{err:#}")) {
+                        // One retry with thinking off: the cached symbols above
+                        // already pinpoint the targets, so a fresh low-effort
+                        // pass usually completes instead of cutting the Scout off.
+                        sink.on_event(TurnEvent::PhaseStarted {
+                            label:
+                                "Scout hit the thinking/timeout guard - retrying once with thinking off"
+                                    .to_string(),
+                        });
+                        msgs.push(Message::user(
+                            "[System correction: your previous pass was cut off by a thinking/timeout guard. Do not reason at length - call `read_file` on the pinpointed targets now, then answer.]",
+                        ));
+                        let (compacted, compacted_count) = compact_stale_tool_outputs(&msgs, 2);
+                        if compacted_count > 0 {
+                            msgs = compacted;
+                            self.tools.read_tracker.clear_turn_slices();
+                        }
+                        ThinkLevel::None
+                    } else if let Some(hint) =
+                        model_not_installed_hint(&err, self.research.model_id())
+                    {
+                        return Err(err.context(hint));
+                    } else {
+                        sink.on_event(TurnEvent::PhaseStarted {
+                            label: format!(
+                                "Scout model request failed ({}) - retrying once",
+                                short_error(&err)
+                            ),
+                        });
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        scout_think
+                    };
+                    let retry = self
+                        .research
                         .complete_streaming(
                             CompletionRequest {
                                 messages: msgs.clone(),
                                 tools: defs.clone(),
-                                think: ThinkLevel::None,
+                                think: retry_think,
                                 temperature: Some(self.config.local_temperature),
                             },
                             &tracker,
                         )
-                        .await?
+                        .await;
+                    match retry {
+                        Ok(r) => r,
+                        Err(retry_err) if !evidence.is_empty() => {
+                            let reason = short_error(&retry_err);
+                            sink.on_event(TurnEvent::PhaseStarted {
+                                label: format!(
+                                    "Scout stopped early ({reason}) - returning gathered evidence"
+                                ),
+                            });
+                            return Ok((
+                                degraded_scout_answer(&reason, &evidence, &last_notes),
+                                total_usage,
+                                false,
+                            ));
+                        }
+                        Err(retry_err) => return Err(retry_err),
+                    }
                 }
-                Err(err) => return Err(err),
             };
             let step_ms = u64::try_from(step_start.elapsed().as_millis()).unwrap_or(u64::MAX);
             total_usage.input_tokens += resp.usage.input_tokens;
@@ -573,6 +798,9 @@ impl HybridOrchestrator {
                 break;
             }
 
+            if !resp.content.trim().is_empty() {
+                last_notes.clone_from(&resp.content);
+            }
             msgs.push(Message::assistant(
                 resp.content.clone(),
                 resp.tool_calls.clone(),
@@ -589,6 +817,9 @@ impl HybridOrchestrator {
                 let tool_ms = u64::try_from(tool_start.elapsed().as_millis()).unwrap_or(u64::MAX);
                 let out_bytes = out.output.len();
                 let out_lines = out.output.lines().count();
+                if !out.is_error && evidence.len() < 40 {
+                    evidence.push(format!("{} {summary}", tc.name));
+                }
                 sink.on_event(TurnEvent::ToolFinished {
                     call_id: tc.id.clone(),
                     name: tc.name.clone(),
@@ -610,11 +841,23 @@ impl HybridOrchestrator {
         }
 
         // Request final synthesis without tools if step cap reached
+        if estimate_history_tokens(&msgs) > compact_threshold {
+            let (compacted, compacted_count) = compact_stale_tool_outputs(&msgs, 6);
+            if compacted_count > 0 {
+                let before_tokens = estimate_history_tokens(&msgs);
+                msgs = compacted;
+                sink.on_event(TurnEvent::ContextCompacted {
+                    before_tokens,
+                    after_tokens: estimate_history_tokens(&msgs),
+                    compacted_count,
+                });
+            }
+        }
         let synth_est = estimate_history_tokens(&msgs);
         sink.on_event(TurnEvent::ModelTurnStarted {
             role_label: "Scout".to_string(),
             model: self.research.model_id().to_string(),
-            think: self.config.research_think(),
+            think: scout_think,
             is_cloud: false,
             step: max_steps,
             max_steps,
@@ -623,18 +866,51 @@ impl HybridOrchestrator {
         });
         let step_start = Instant::now();
         let tracker = ContentTrackingSink::new(sink);
-        let final_resp = self
-            .local
+        let mut synth = self
+            .research
             .complete_streaming(
                 CompletionRequest {
-                    messages: msgs,
+                    messages: msgs.clone(),
                     tools: Vec::new(),
-                    think: self.config.research_think(),
+                    think: scout_think,
                     temperature: Some(self.config.local_temperature),
                 },
                 &tracker,
             )
-            .await?;
+            .await;
+        if synth
+            .as_ref()
+            .is_err_and(|err| is_guard_error(&format!("{err:#}")))
+        {
+            sink.on_event(TurnEvent::PhaseStarted {
+                label: "Scout synthesis hit the thinking/timeout guard - retrying once with thinking off"
+                    .to_string(),
+            });
+            let (compacted, _) = compact_stale_tool_outputs(&msgs, 2);
+            synth = self
+                .research
+                .complete_streaming(
+                    CompletionRequest {
+                        messages: compacted,
+                        tools: Vec::new(),
+                        think: ThinkLevel::None,
+                        temperature: Some(self.config.local_temperature),
+                    },
+                    &tracker,
+                )
+                .await;
+        }
+        let final_resp = match synth {
+            Ok(r) => r,
+            Err(err) if !evidence.is_empty() => {
+                return Ok((
+                    degraded_scout_answer(&short_error(&err), &evidence, &last_notes),
+                    total_usage,
+                    false,
+                ));
+            }
+            Err(err) => return Err(err),
+        };
         let step_ms = u64::try_from(step_start.elapsed().as_millis()).unwrap_or(u64::MAX);
         total_usage.input_tokens += final_resp.usage.input_tokens;
         total_usage.output_tokens += final_resp.usage.output_tokens;
@@ -644,13 +920,19 @@ impl HybridOrchestrator {
             has_tool_calls: false,
             usage: final_resp.usage,
         });
-        let streamed = tracker.did_emit_content();
-        let final_text = if final_resp.content.trim().is_empty() {
-            final_resp.thinking.unwrap_or_default()
-        } else {
-            final_resp.content
-        };
-        Ok((final_text, total_usage, streamed))
+        if final_resp.content.trim().is_empty() {
+            if evidence.is_empty() {
+                anyhow::bail!(
+                    "Scout model returned no answer text (its output budget may have gone to reasoning) - retry, rephrase, or lower the research think level"
+                );
+            }
+            return Ok((
+                degraded_scout_answer("the model returned no answer text", &evidence, &last_notes),
+                total_usage,
+                false,
+            ));
+        }
+        Ok((final_resp.content, total_usage, tracker.did_emit_content()))
     }
 
     /// Adaptive Ox-First Plan Creation:
@@ -675,10 +957,13 @@ impl HybridOrchestrator {
                 label: "Enriching plan with SageOx team context".to_string(),
             });
         }
-        let enrichment = self.ox.enrich_plan(topic, &[]).await;
+        let enrichment: PlanEnrichment =
+            tokio::time::timeout(OX_PLAN_ENRICH_TIMEOUT, self.ox.enrich_plan(topic, &[]))
+                .await
+                .unwrap_or_default();
 
         let quiet_sink = ThinkingOnlySink(sink);
-        let scout_brief = self
+        let scout_result = self
             .run_scout_with_sink(
                 &format!(
                     "Produce a Builder-ready evidence brief for planning: {topic}\n\
@@ -692,8 +977,30 @@ Return ONLY the Scout output format: ## Answer, ## Evidence, ## Callers / Depend
                 ),
                 &quiet_sink,
             )
-            .await
-            .unwrap_or_else(|_| "(scout skipped — local model unavailable)".to_string());
+            .await;
+        let scout_brief = match scout_result {
+            Ok(brief) if !brief.trim().is_empty() => {
+                if brief.starts_with(DEGRADED_SCOUT_PREFIX) {
+                    sink.on_event(TurnEvent::PhaseStarted {
+                        label: "Scout brief is incomplete — planning from partial evidence"
+                            .to_string(),
+                    });
+                }
+                brief
+            }
+            other => {
+                let why = match other {
+                    Err(err) => short_error(&err),
+                    Ok(_) => "empty brief".to_string(),
+                };
+                sink.on_event(TurnEvent::PhaseStarted {
+                    label: format!("Scout failed ({why}) — planning without repository evidence"),
+                });
+                format!(
+                    "(NO SCOUT EVIDENCE - the Scout failed: {why}. Nothing in the repository was read. Do NOT invent file paths, symbols, line numbers or Old/New text. For every step name the read window the Builder must inspect first, use `Old text: (read window above, replace <symbol> only)`, and list everything unverified under `biggest_risk`.)"
+                )
+            }
+        };
 
         let architect_sys = build_system_prompt(AgentRoleProfile::Architect, &self.prompt_ctx);
         let plan_prompt = format!(
@@ -713,15 +1020,90 @@ Respond ONLY with a valid JSON object matching this schema:\n\
             }
         );
 
-        let raw_plan_json = if let Some(cloud) = &self.cloud {
+        let mut plan_dialogue = vec![Message::user(plan_prompt)];
+        let raw_plan_json = self
+            .architect_complete(&architect_sys, &plan_dialogue, sink)
+            .await?;
+        let spec = match parse_plan_spec(topic, &raw_plan_json) {
+            Ok(spec) => spec,
+            Err(parse_err) => {
+                sink.on_event(TurnEvent::PhaseStarted {
+                    label: format!(
+                        "Architect output was not a usable plan ({parse_err}) — retrying once, JSON only"
+                    ),
+                });
+                if !raw_plan_json.trim().is_empty() {
+                    plan_dialogue.push(Message::assistant(
+                        tail_chars(&raw_plan_json, 6_000),
+                        Vec::new(),
+                    ));
+                }
+                plan_dialogue.push(Message::user(format!(
+                    "[System correction: your previous reply could not be used ({parse_err}). Respond again with ONLY the complete JSON object in the schema above - no prose, no markdown fences, no reasoning. Keep `implementation_notes` concise enough to finish the object.]"
+                )));
+                let retry_json = self
+                    .architect_complete(&architect_sys, &plan_dialogue, sink)
+                    .await?;
+                parse_plan_spec(topic, &retry_json).map_err(|err| {
+                    anyhow::anyhow!(
+                        "Architect did not return a usable plan after one retry ({err}); nothing was saved. Raw output:\n{}",
+                        head_chars(&retry_json, 2_000)
+                    )
+                })?
+            }
+        };
+
+        sink.on_event(TurnEvent::PhaseStarted {
+            label: "Saving plan artifact".to_string(),
+        });
+        let receipt = tokio::time::timeout(
+            OX_PLAN_SAVE_TIMEOUT,
+            self.ox.save_adaptive_plan(&spec, Some(&enrichment)),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "saving the plan timed out after {}s",
+                OX_PLAN_SAVE_TIMEOUT.as_secs()
+            )
+        })?
+        .context("failed saving adaptive plan")?;
+
+        Ok((spec, receipt))
+    }
+
+    /// One tool-free Architect completion: the cloud Architect when configured,
+    /// falling back to the local Architect if the cloud call fails or times out.
+    async fn architect_complete(
+        &self,
+        architect_sys: &str,
+        dialogue: &[Message],
+        sink: &dyn EventSink,
+    ) -> Result<String> {
+        self.architect_complete_at(architect_sys, dialogue, None, sink)
+            .await
+    }
+
+    /// `local_think` overrides the orchestrator's configured thinking level for a local Architect.
+    async fn architect_complete_at(
+        &self,
+        architect_sys: &str,
+        dialogue: &[Message],
+        local_think: Option<ThinkLevel>,
+        sink: &dyn EventSink,
+    ) -> Result<String> {
+        if let Some(cloud) = &self.cloud {
             if self.ox.is_active() {
                 sink.on_event(TurnEvent::PhaseStarted {
                     label: "Redacting secrets before Cloud Architect synthesis".to_string(),
                 });
             }
-            let redacted_sys = self.ox.redact_before_cloud(&architect_sys).await;
-            let redacted_user = self.ox.redact_before_cloud(&plan_prompt).await;
-            let plan_msgs = vec![Message::system(redacted_sys), Message::user(redacted_user)];
+            let mut plan_msgs = vec![Message::system(self.redact_for_cloud(architect_sys).await)];
+            for msg in dialogue {
+                let mut redacted = msg.clone();
+                redacted.content = self.redact_for_cloud(&msg.content).await;
+                plan_msgs.push(redacted);
+            }
             let plan_est = estimate_history_tokens(&plan_msgs);
             sink.on_event(TurnEvent::ModelTurnStarted {
                 role_label: "Architect".to_string(),
@@ -734,71 +1116,87 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                 max_ctx_tokens: 0,
             });
             let step_start = Instant::now();
-            let resp = cloud
-                .complete_streaming(
+            let progress = PlanProgressSink {
+                inner: sink,
+                role_label: "Cloud Architect",
+                chars: AtomicUsize::new(0),
+            };
+            let outcome = tokio::time::timeout(
+                CLOUD_CALL_TIMEOUT,
+                cloud.complete_streaming(
                     CompletionRequest {
                         messages: plan_msgs,
                         tools: Vec::new(),
                         think: ThinkLevel::High,
                         temperature: Some(0.2),
                     },
-                    &quiet_sink,
-                )
-                .await?;
-            sink.on_event(TurnEvent::ModelTurnFinished {
-                thinking_chars: resp.thinking.as_ref().map_or(0, String::len),
-                elapsed_ms: u64::try_from(step_start.elapsed().as_millis()).unwrap_or(u64::MAX),
-                has_tool_calls: false,
-                usage: resp.usage,
+                    &progress,
+                ),
+            )
+            .await;
+            let failure = match outcome {
+                Ok(Ok(resp)) => {
+                    sink.on_event(TurnEvent::ModelTurnFinished {
+                        thinking_chars: resp.thinking.as_ref().map_or(0, String::len),
+                        elapsed_ms: u64::try_from(step_start.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                        has_tool_calls: false,
+                        usage: resp.usage,
+                    });
+                    return Ok(resp.content);
+                }
+                Ok(Err(err)) => short_error(&err),
+                Err(_) => format!("no response after {}s", CLOUD_CALL_TIMEOUT.as_secs()),
+            };
+            sink.on_event(TurnEvent::PhaseStarted {
+                label: format!(
+                    "Cloud Architect failed ({failure}) — falling back to the local Architect"
+                ),
             });
-            resp.content
-        } else {
-            let plan_msgs = vec![Message::system(architect_sys), Message::user(plan_prompt)];
-            let plan_est = estimate_history_tokens(&plan_msgs);
-            let max_ctx_tokens = u64::try_from(self.config.local_num_ctx).unwrap_or(98_304);
-            sink.on_event(TurnEvent::ModelTurnStarted {
-                role_label: "Architect".to_string(),
-                model: self.local.model_id().to_string(),
-                think: ThinkLevel::XHigh,
-                is_cloud: false,
-                step: 1,
-                max_steps: 1,
-                est_input_tokens: plan_est,
-                max_ctx_tokens,
-            });
-            let step_start = Instant::now();
-            let resp = self
-                .local
-                .complete_streaming(
-                    CompletionRequest {
-                        messages: plan_msgs,
-                        tools: Vec::new(),
-                        think: ThinkLevel::XHigh,
-                        temperature: Some(self.config.local_temperature),
-                    },
-                    &quiet_sink,
-                )
-                .await?;
-            sink.on_event(TurnEvent::ModelTurnFinished {
-                thinking_chars: resp.thinking.as_ref().map_or(0, String::len),
-                elapsed_ms: u64::try_from(step_start.elapsed().as_millis()).unwrap_or(u64::MAX),
-                has_tool_calls: false,
-                usage: resp.usage,
-            });
-            resp.content
-        };
+        }
 
-        sink.on_event(TurnEvent::PhaseStarted {
-            label: "Saving plan artifact".to_string(),
+        let architect = self.orchestrator_local.as_ref().unwrap_or(&self.local);
+        let architect_think = local_think
+            .or(self.config.agents.orchestrator.think)
+            .unwrap_or(ThinkLevel::XHigh);
+        let mut plan_msgs = vec![Message::system(architect_sys)];
+        plan_msgs.extend_from_slice(dialogue);
+        let plan_est = estimate_history_tokens(&plan_msgs);
+        let max_ctx_tokens = u64::try_from(self.config.local_num_ctx).unwrap_or(98_304);
+        sink.on_event(TurnEvent::ModelTurnStarted {
+            role_label: "Architect".to_string(),
+            model: architect.model_id().to_string(),
+            think: architect_think,
+            is_cloud: false,
+            step: 1,
+            max_steps: 1,
+            est_input_tokens: plan_est,
+            max_ctx_tokens,
         });
-        let spec = parse_plan_spec(topic, &raw_plan_json);
-        let receipt = self
-            .ox
-            .save_adaptive_plan(&spec, Some(&enrichment))
-            .await
-            .context("failed saving adaptive plan")?;
-
-        Ok((spec, receipt))
+        let step_start = Instant::now();
+        let progress = PlanProgressSink {
+            inner: sink,
+            role_label: "Architect",
+            chars: AtomicUsize::new(0),
+        };
+        let resp = architect
+            .complete_streaming(
+                CompletionRequest {
+                    messages: plan_msgs,
+                    tools: Vec::new(),
+                    think: architect_think,
+                    temperature: Some(self.config.local_temperature),
+                },
+                &progress,
+            )
+            .await?;
+        sink.on_event(TurnEvent::ModelTurnFinished {
+            thinking_chars: resp.thinking.as_ref().map_or(0, String::len),
+            elapsed_ms: u64::try_from(step_start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            has_tool_calls: false,
+            usage: resp.usage,
+        });
+        Ok(resp.content)
     }
 
     /// Executes a user turn through the 3-tier hybrid router with automatic 2-strike cloud escalation.
@@ -807,6 +1205,41 @@ Respond ONLY with a valid JSON object matching this schema:\n\
     }
 
     pub async fn run_turn_with_sink(
+        &mut self,
+        user_input: &str,
+        sink: &dyn EventSink,
+    ) -> Result<TurnReport> {
+        let checkpoint = self.history.len();
+        *self.swarm_flight() = None;
+        let sticky_swarm = self.session_mode == Some(TaskRouteKind::Swarm)
+            && self.next_turn_override.is_none()
+            && !user_input.trim_start().starts_with('/');
+        let result = match self.take_swarm_request(user_input) {
+            SwarmRequest::Task(task) => self.run_swarm_turn(&task, user_input, sink).await,
+            SwarmRequest::MissingTask => Err(anyhow::anyhow!(
+                "usage: /swarm <task> - describe the change the swarm should make"
+            )),
+            SwarmRequest::No => {
+                if sticky_swarm {
+                    sink.on_event(TurnEvent::PhaseStarted {
+                        label: "Swarm mode: this does not read as an edit request - answering without the swarm (`/swarm <task>` forces it)".to_string(),
+                    });
+                }
+                self.run_turn_inner(user_input, sink).await
+            }
+        };
+        if let Err(err) = &result {
+            // Never leave a dangling request (with its execution spec) or an
+            // unanswered tool call for the next turn to trip over.
+            self.settle_unfinished_turn(
+                checkpoint,
+                &format!("aborted by an error ({})", short_error(err)),
+            );
+        }
+        result
+    }
+
+    async fn run_turn_inner(
         &mut self,
         user_input: &str,
         sink: &dyn EventSink,
@@ -825,7 +1258,8 @@ Respond ONLY with a valid JSON object matching this schema:\n\
             TaskRouteKind::LocalBuilderWithEscalation
         } else if let Some(override_route) = one_shot {
             override_route
-        } else if let Some(session_route) = self.session_mode {
+        } else if let Some(session_route) = self.session_mode.filter(|r| *r != TaskRouteKind::Swarm)
+        {
             session_route
         } else {
             let base = classify_prompt(user_input);
@@ -841,6 +1275,12 @@ Respond ONLY with a valid JSON object matching this schema:\n\
             } else {
                 base
             }
+        };
+        // Swarm turns are dispatched before this function; a worker is a Builder turn.
+        let route = if route == TaskRouteKind::Swarm {
+            TaskRouteKind::LocalBuilderWithEscalation
+        } else {
+            route
         };
         let mut whispers = Vec::new();
         let mut total_usage = TokenUsage::default();
@@ -858,14 +1298,22 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                 .cloud
                 .as_ref()
                 .map(|c| format!("{} ({})", c.name(), c.model_id()))
-                .unwrap_or_else(|| format!("ollama-local ({})", self.local.model_id()));
+                .unwrap_or_else(|| {
+                    format!(
+                        "ollama-local ({})",
+                        self.orchestrator_local
+                            .as_ref()
+                            .unwrap_or(&self.local)
+                            .model_id()
+                    )
+                });
 
             let u_msg = Message::user(user_input);
             let a_msg = Message::assistant(formatted.clone(), Vec::new());
             let _ = self.session_recorder.append(&u_msg, None);
             let _ = self.session_recorder.append(&a_msg, Some(&model_used));
-            self.ox.log_session_entry("user", user_input).await;
-            self.ox.log_session_entry("assistant", &formatted).await;
+            self.queue_ox_log("user", user_input);
+            self.queue_ox_log("assistant", &formatted);
             self.history.push(u_msg);
             self.history.push(a_msg);
 
@@ -887,16 +1335,18 @@ Respond ONLY with a valid JSON object matching this schema:\n\
             let prior = self.recent_dialogue_context();
             let (answer, usage, streamed_answer) =
                 self.run_scout_tracked(user_input, &prior, sink).await?;
-            self.repo_cache.record_exploration_note(user_input, &answer);
+            if !answer.starts_with(DEGRADED_SCOUT_PREFIX) {
+                self.repo_cache.record_exploration_note(user_input, &answer);
+            }
 
             let u_msg = Message::user(user_input);
             let a_msg = Message::assistant(answer.clone(), Vec::new());
             let _ = self.session_recorder.append(&u_msg, None);
             let _ = self
                 .session_recorder
-                .append(&a_msg, Some(self.local.model_id()));
-            self.ox.log_session_entry("user", user_input).await;
-            self.ox.log_session_entry("assistant", &answer).await;
+                .append(&a_msg, Some(self.research.model_id()));
+            self.queue_ox_log("user", user_input);
+            self.queue_ox_log("assistant", &answer);
             self.history.push(u_msg);
             self.history.push(a_msg);
 
@@ -905,8 +1355,8 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                 route,
                 model_used: format!(
                     "{} (think={})",
-                    self.local.model_id(),
-                    self.config.scout_think.as_ollama_str()
+                    self.research.model_id(),
+                    self.config.research_think().as_ollama_str()
                 ),
                 escalated_to_cloud: false,
                 whispers,
@@ -958,26 +1408,20 @@ Respond ONLY with a valid JSON object matching this schema:\n\
             sink.on_event(TurnEvent::PhaseStarted {
                 label: "Consulting SageOx team memory".to_string(),
             });
-            if let Some(mem_hits) = self.ox.consult_team_memory(user_input).await {
+            let consult =
+                tokio::time::timeout(OX_INLINE_TIMEOUT, self.ox.consult_team_memory(user_input))
+                    .await;
+            if consult.is_err() {
+                sink.on_event(TurnEvent::PhaseStarted {
+                    label: "SageOx consult timed out — continuing without it".to_string(),
+                });
+            }
+            if let Some(mem_hits) = consult.ok().flatten() {
                 enriched_input.push_str(&format!(
                     "\n\n<sageox_consult_hits>\n{mem_hits}\n</sageox_consult_hits>"
                 ));
             }
         }
-
-        // Detailed execution spec: the Builder applies, it does not re-think.
-        // Pre-filled from the cached symbols/notes gathered above so the first
-        // tool call can be a batched read_file, not orientation prose.
-        enriched_input.push_str(
-            "\n\n<execution_spec>\n\
-Execute the request above exactly as specified - do NOT re-plan, re-research, summarize, or ask for confirmation.\n\
-1. FIRST tool call: one batched turn of `read_file` for every file you will edit, using the line windows in `<relevant_cached_symbols>` / `<cached_exploration>` above (default +/-25 lines around the target symbol). Never read a file from line 1 to EOF, never `list_files` a directory already in `<repo_map>`.\n\
-2. Then `edit_file` per file, in request order: `target` copied verbatim from the read output (unique in the file), `replacement` the minimal change matching surrounding style. Never edit an unread file; `write_file` only for new files.\n\
-3. Then verify with `bash` immediately: `cargo check -p <crate>` for the touched crate, then `cargo test -p <crate> <filter>` for the affected test(s) - targeted only, never `cargo test --workspace` unless the request says so. Fix errors with one more edit + re-run.\n\
-4. Ambiguity: pick the minimal reading that satisfies the literal request and proceed; `ask_user` only when no safe default exists.\n\
-5. Finish with: `Done: <summary>` / `Edited: <path> (<symbol/line>)` per file / `Verified: <exact command> - <result>`.\n\
-</execution_spec>",
-        );
 
         let prev_assistant_reply: Option<String> = self
             .history
@@ -990,6 +1434,26 @@ Execute the request above exactly as specified - do NOT re-plan, re-research, su
 
         let user_confirmed_approach =
             is_user_confirmation_reply(user_input, prev_assistant_reply.as_deref());
+        let lower_input = user_input.trim().to_ascii_lowercase();
+        let resumes_edit_turn = is_bare_resume_reply(&lower_input)
+            && self.history.iter().any(|m| {
+                m.tool_calls
+                    .iter()
+                    .any(|tc| matches!(tc.name.as_str(), "edit_file" | "write_file"))
+            });
+        // Edit pressure (the edit spec and the "stop reading, start editing" pacing
+        // notes) only applies to turns that actually ask for code changes.
+        let edit_task = invoked_skill.is_none()
+            && (user_confirmed_approach || resumes_edit_turn || is_edit_request(&lower_input));
+
+        // Detailed execution spec: the Builder applies, it does not re-think.
+        // Pre-filled from the cached symbols/notes gathered above so the first
+        // tool call can be a batched read_file, not orientation prose.
+        enriched_input.push_str(if edit_task {
+            EDIT_EXECUTION_SPEC
+        } else {
+            NEUTRAL_EXECUTION_SPEC
+        });
         if user_confirmed_approach {
             enriched_input.push_str(
                 "\n\n[Execution directive: The user has confirmed the approach. Do NOT re-summarize findings or ask for confirmation again — proceed directly to implementing the changes with `edit_file`/`write_file` and verifying them.]",
@@ -998,7 +1462,8 @@ Execute the request above exactly as specified - do NOT re-plan, re-research, su
 
         let user_msg = Message::user(enriched_input);
         let _ = self.session_recorder.append(&user_msg, None);
-        self.ox.log_session_entry("user", user_input).await;
+        self.queue_ox_log("user", user_input);
+        let turn_start_idx = self.history.len();
         self.history.push(user_msg);
 
         // Reset per-turn duplicate-read slice tracker so new turns always read fresh content
@@ -1006,58 +1471,97 @@ Execute the request above exactly as specified - do NOT re-plan, re-research, su
 
         let defs = ToolExecutor::builder_definitions();
         let mut consecutive_verif_failures = 0usize;
+        let mut consecutive_failed_edits = 0usize;
         let mut consecutive_read_steps = 0usize;
         let mut unproductive_steps = 0usize;
         let mut duplicate_tool_calls = 0usize;
         let mut retried_verbatim_repeat = false;
-        let mut guard_retries: usize = 0;
+        // Guard and transient-error retries count consecutive failures; a healthy
+        // step resets them. `total_guard_retries` is the whole-turn backstop.
+        let mut guard_retries = 0usize;
+        let mut total_guard_retries = 0usize;
+        let mut transient_retries = 0usize;
+        let mut empty_response_retries = 0usize;
         let mut force_low_think = false;
         let mut force_none_think = false;
-        let mut seen_tool_signatures: HashSet<String> = HashSet::new();
-        // Exact read_file outputs for this turn, keyed by `name:arguments`.
-        // Compaction replaces stale read outputs with a placeholder telling
-        // the model to re-read, so an identical re-read is usually the model
-        // obeying that hint - serve it from here instead of re-executing and
-        // counting it as a stuck-loop duplicate.
-        let mut read_cache: HashMap<String, String> = HashMap::new();
-        let mut stuck_reason: Option<&'static str> = None;
+        let mut low_think_until_step = 0usize;
+        let mut tool_runs = ToolRunLedger::default();
+        let mut stuck_reason: Option<String> = None;
+        let mut skip_model_summary = false;
         let mut has_edited = false;
         let mut escalated = false;
+        let mut escalation_attempts = 0usize;
+        let mut next_escalation_step = 0usize;
         let mut published_wip_murmur = false;
+        let mut progress = TurnProgress::default();
         let mut last_step_think = self.config.builder_think;
         let max_steps = self.config.builder_max_steps.max(4);
         let max_ctx_tokens = u64::try_from(self.config.local_num_ctx).unwrap_or(98_304);
         let soft_compact_threshold = 36_000u64.min((max_ctx_tokens * 60) / 100);
+        let hard_ctx_limit = (max_ctx_tokens * 80) / 100;
+        let mut next_compact_at = soft_compact_threshold;
 
         for step in 0..max_steps {
             let mut est_tokens = estimate_history_tokens(&self.history);
-            if est_tokens > soft_compact_threshold {
-                let (compacted, compacted_count) = compact_stale_tool_outputs(&self.history, 8);
+            // Compact in batches: rewriting history on every step would force Ollama
+            // to re-evaluate everything after the rewritten message each time.
+            if est_tokens > next_compact_at {
+                let (compacted, mut compacted_count) = compact_stale_tool_outputs(&self.history, 8);
                 if compacted_count > 0 {
-                    let after_tokens = estimate_history_tokens(&compacted);
                     self.history = compacted;
+                }
+                if estimate_history_tokens(&self.history) > hard_ctx_limit {
+                    compacted_count += trim_context_hard(&mut self.history, turn_start_idx);
+                }
+                if compacted_count > 0 {
+                    let after_tokens = estimate_history_tokens(&self.history);
                     sink.on_event(TurnEvent::ContextCompacted {
                         before_tokens: est_tokens,
                         after_tokens,
                         compacted_count,
                     });
                     est_tokens = after_tokens;
+                    // Compacted output is no longer "already in context".
+                    tool_runs.forget_all();
+                    self.tools.read_tracker.clear_turn_slices();
                 }
+                next_compact_at =
+                    soft_compact_threshold.max(est_tokens + soft_compact_threshold / 4);
             }
 
-            let step_think = if force_none_think {
+            let mut step_think = if force_none_think {
                 ThinkLevel::None
             } else if force_low_think {
                 ThinkLevel::Low
             } else {
-                select_builder_step_think(
+                let selected = select_builder_step_think(
                     self.config.builder_think,
                     step,
                     has_edited,
                     consecutive_verif_failures,
                     est_tokens,
-                )
+                );
+                if step < low_think_until_step
+                    && consecutive_verif_failures == 0
+                    && think_rank(selected) > think_rank(ThinkLevel::Low)
+                {
+                    ThinkLevel::Low
+                } else {
+                    selected
+                }
             };
+            // Output budget is tied to think level in the provider, so a step that came
+            // back empty (or edits that keep failing) retries at a higher tier.
+            let think_floor = builder_think_floor(
+                empty_response_retries,
+                consecutive_failed_edits,
+                force_low_think || force_none_think,
+            );
+            if let Some(floor) = think_floor {
+                if think_rank(step_think) < think_rank(floor) {
+                    step_think = floor;
+                }
+            }
             last_step_think = step_think;
 
             sink.on_event(TurnEvent::ModelTurnStarted {
@@ -1087,10 +1591,10 @@ Execute the request above exactly as specified - do NOT re-plan, re-research, su
             {
                 Ok(r) => r,
                 Err(err) => {
-                    let msg = format!("{err:#}");
-                    if msg.contains("thinking guard") || msg.contains("step guard timeout") {
-                        if guard_retries < 2 {
+                    if is_guard_error(&format!("{err:#}")) {
+                        if guard_retries < 2 && total_guard_retries < 6 {
                             guard_retries += 1;
+                            total_guard_retries += 1;
                             // First retry: same work at low think. Second: no
                             // thinking at all - the spec above is complete
                             // enough to apply mechanically.
@@ -1105,25 +1609,72 @@ Execute the request above exactly as specified - do NOT re-plan, re-research, su
                             if compacted_count > 0 {
                                 let after = estimate_history_tokens(&compacted);
                                 self.history = compacted;
+                                tool_runs.forget_all();
+                                self.tools.read_tracker.clear_turn_slices();
                                 sink.on_event(TurnEvent::ContextCompacted {
                                     before_tokens: before,
                                     after_tokens: after,
                                     compacted_count,
                                 });
+                                next_compact_at =
+                                    soft_compact_threshold.max(after + soft_compact_threshold / 4);
                             }
                             sink.on_event(TurnEvent::PhaseStarted {
-                                label: format!("Hit step timeout/thinking guard - compacting context and retrying (attempt {guard_retries}/2)")
-                                    .to_string(),
+                                label: format!("Hit step timeout/thinking guard - compacting context and retrying (attempt {guard_retries}/2)"),
                             });
+                            if guard_retries == 1 {
+                                self.history.push(Message::user(GUARD_RETRY_CORRECTION));
+                            }
                             continue;
                         }
-                        stuck_reason =
-                            Some("local model hit the thinking/timeout guard while reasoning");
+                        stuck_reason = Some(GUARD_STUCK_REASON.to_string());
+                        skip_model_summary = true;
                         break;
                     }
-                    return Err(err);
+                    // A model that is not installed stays missing however often it is asked.
+                    let err = match model_not_installed_hint(&err, self.local.model_id()) {
+                        Some(hint) => {
+                            transient_retries = 2;
+                            err.context(hint)
+                        }
+                        None => err,
+                    };
+                    // Any other provider error (HTTP 5xx, connection reset, bad
+                    // stream chunk) is usually transient: retry before giving up.
+                    if transient_retries < 2 {
+                        transient_retries += 1;
+                        sink.on_event(TurnEvent::PhaseStarted {
+                            label: format!(
+                                "Local model request failed ({}) - retrying ({transient_retries}/2)",
+                                short_error(&err)
+                            ),
+                        });
+                        tokio::time::sleep(Duration::from_secs(if transient_retries == 1 {
+                            2
+                        } else {
+                            5
+                        }))
+                        .await;
+                        continue;
+                    }
+                    if progress.tool_steps == 0 {
+                        return Err(err);
+                    }
+                    stuck_reason =
+                        Some(format!("local model request failed: {}", short_error(&err)));
+                    skip_model_summary = true;
+                    break;
                 }
             };
+            if guard_retries > 0 {
+                low_think_until_step = step + 4;
+            }
+            guard_retries = 0;
+            transient_retries = 0;
+            force_low_think = false;
+            force_none_think = false;
+            progress.model_steps += 1;
+
             let step_ms = u64::try_from(step_start.elapsed().as_millis()).unwrap_or(u64::MAX);
             total_usage.input_tokens += resp.usage.input_tokens;
             total_usage.output_tokens += resp.usage.output_tokens;
@@ -1135,6 +1686,32 @@ Execute the request above exactly as specified - do NOT re-plan, re-research, su
                 usage: resp.usage.clone(),
             });
 
+            if resp.tool_calls.is_empty() && resp.content.trim().is_empty() {
+                // No tool call and no answer: typically the output cap was spent on
+                // reasoning or cut a tool call short. Never treat it (or the raw
+                // thinking) as the final answer.
+                if empty_response_retries < 2 {
+                    empty_response_retries += 1;
+                    sink.on_event(TurnEvent::PhaseStarted {
+                        label: format!(
+                            "Builder returned no tool call or answer - retrying with a larger output budget ({empty_response_retries}/2)"
+                        ),
+                    });
+                    if self.history.last().map(|m| m.content.as_str())
+                        != Some(EMPTY_RESPONSE_CORRECTION)
+                    {
+                        self.history.push(Message::user(EMPTY_RESPONSE_CORRECTION));
+                    }
+                    continue;
+                }
+                stuck_reason = Some(
+                    "local model returned no tool call or answer 3 times in a row".to_string(),
+                );
+                skip_model_summary = true;
+                break;
+            }
+            empty_response_retries = 0;
+
             let assistant_msg = Message::assistant(resp.content.clone(), resp.tool_calls.clone());
             let _ = self
                 .session_recorder
@@ -1143,11 +1720,7 @@ Execute the request above exactly as specified - do NOT re-plan, re-research, su
 
             if resp.tool_calls.is_empty() {
                 let streamed = tracker.did_emit_content();
-                let answer = if resp.content.trim().is_empty() {
-                    resp.thinking.unwrap_or_default()
-                } else {
-                    resp.content
-                };
+                let answer = resp.content;
 
                 // Detect small-model in-context repetition lock-in where the model copy-pastes
                 // its previous question/check-in verbatim, OR re-asks for confirmation after
@@ -1164,15 +1737,17 @@ Execute the request above exactly as specified - do NOT re-plan, re-research, su
                         let phase_label = if reasked_confirmation {
                             "Builder asked to confirm again — nudging to start implementing"
                         } else {
-                            "Detected repeated reply — nudging Builder to act on your answer"
+                            "Detected repeated reply — nudging Builder to respond to your latest message"
                         };
                         sink.on_event(TurnEvent::PhaseStarted {
                             label: phase_label.to_string(),
                         });
                         let correction = if reasked_confirmation {
                             "[System correction: The user ALREADY confirmed the approach. Do NOT re-summarize findings or ask for confirmation again — immediately call `edit_file`/`write_file` to implement the changes now.]"
-                        } else {
+                        } else if user_confirmed_approach {
                             "[System correction: Your reply repeated your previous message verbatim without taking action. The user ALREADY answered your questions above. Do NOT repeat those questions — immediately apply the requested code edits with `edit_file` now.]"
+                        } else {
+                            "[System correction: Your reply repeated your previous message verbatim. Do NOT repeat it. Respond to the user's latest message: answer it directly, or carry out what it asks with tools.]"
                         };
                         self.history.push(Message::user(correction));
                         continue;
@@ -1186,7 +1761,7 @@ Execute the request above exactly as specified - do NOT re-plan, re-research, su
                     };
                     let notice = Message::assistant(msg.clone(), Vec::new());
                     let _ = self.session_recorder.append(&notice, Some(&resp.model));
-                    self.ox.log_session_entry("assistant", &msg).await;
+                    self.queue_ox_log("assistant", &msg);
                     self.history.push(notice);
                     return Ok(TurnReport {
                         answer: msg,
@@ -1213,7 +1788,7 @@ Execute the request above exactly as specified - do NOT re-plan, re-research, su
                 } else {
                     None
                 };
-                self.ox.log_session_entry("assistant", &answer).await;
+                self.queue_ox_log("assistant", &answer);
                 return Ok(TurnReport {
                     answer,
                     route,
@@ -1230,47 +1805,34 @@ Execute the request above exactly as specified - do NOT re-plan, re-research, su
             if !published_wip_murmur && self.ox.is_active() {
                 published_wip_murmur = true;
                 let summary: String = user_input.chars().take(160).collect();
-                let _ = self
-                    .ox
-                    .publish_murmur("wip", &format!("devcode working on: {summary}"), &[])
-                    .await;
+                let ox = self.ox.clone();
+                self.queue_ox_job(async move {
+                    let _ = ox
+                        .publish_murmur("wip", &format!("devcode working on: {summary}"), &[])
+                        .await;
+                });
             }
 
-            let step_had_mutation = resp
-                .tool_calls
-                .iter()
-                .any(|tc| matches!(tc.name.as_str(), "edit_file" | "write_file"));
-            if step_had_mutation {
-                has_edited = true;
-                consecutive_read_steps = 0;
-            } else {
-                consecutive_read_steps += 1;
-            }
-            let mut step_was_productive = step_had_mutation;
+            let mut step_was_productive = false;
+            let mut step_had_duplicate = false;
+            // Resets the "you have only been reading" pacing counter.
+            let mut step_advanced = false;
 
             let call_count = resp.tool_calls.len();
             for (tc_idx, tc) in resp.tool_calls.iter().enumerate() {
                 let sig = format!("{}:{}", tc.name, tc.arguments);
-                let is_duplicate = !seen_tool_signatures.insert(sig.clone());
-                let read_cache_hit =
-                    is_duplicate && tc.name == "read_file" && read_cache.contains_key(&sig);
-                if is_duplicate && !read_cache_hit {
+                let is_duplicate = tool_runs.is_duplicate(&sig);
+                if is_duplicate {
                     duplicate_tool_calls += 1;
+                    step_had_duplicate = true;
                 }
-                if !is_duplicate
-                    && (matches!(
-                        tc.name.as_str(),
-                        "read_file"
-                            | "edit_file"
-                            | "write_file"
-                            | "ask_user"
-                            | "load_skill"
-                            | "create_pr"
-                            | "update_pr"
-                    ) || (tc.name == "bash" && is_productive_bash_command(&tc.arguments)))
-                {
-                    step_was_productive = true;
-                }
+                let is_edit_tool = matches!(tc.name.as_str(), "edit_file" | "write_file");
+                let bash_cmd = (tc.name == "bash")
+                    .then(|| bash_command(&tc.arguments))
+                    .flatten();
+                let is_verification = bash_cmd.is_some_and(is_verification_command);
+                let bash_productive = tc.name == "bash"
+                    && (is_verification || is_productive_bash_command(&tc.arguments));
                 let summary = summarize_tool_call(tc);
                 sink.on_event(TurnEvent::ToolStarted {
                     call_id: tc.id.clone(),
@@ -1278,26 +1840,22 @@ Execute the request above exactly as specified - do NOT re-plan, re-research, su
                     summary: summary.clone(),
                 });
                 let tool_start = Instant::now();
-                let out = if read_cache_hit {
-                    devcode_tools::ToolOutcome {
-                        output: read_cache.get(&sig).cloned().unwrap_or_else(|| {
-                            "(duplicate read_file - output already in context)".to_string()
-                        }),
-                        is_error: false,
-                        is_verification_failure: false,
-                    }
-                } else if tc.name == "ask_user" {
+                let out = if tc.name == "ask_user" {
                     let result_str = handle_ask_user_tool(&tc.arguments, sink).await;
-                    consecutive_read_steps = 0;
+                    step_advanced = true;
                     devcode_tools::ToolOutcome {
                         output: result_str,
                         is_error: false,
                         is_verification_failure: false,
                     }
-                } else if is_duplicate && matches!(tc.name.as_str(), "search_code" | "bash") {
+                } else if is_duplicate
+                    && (tc.name == "search_code" || (tc.name == "bash" && !bash_productive))
+                {
+                    // Only read-only calls are short-circuited, and only while nothing
+                    // has been mutated or compacted since their last run.
                     devcode_tools::ToolOutcome {
                         output: format!(
-                            "[Already ran this exact `{}` call earlier in this turn — use the output already in context and proceed to read_file or edit_file.]",
+                            "[Already ran this exact `{}` call and nothing has changed since — use the output already in context and proceed.]",
                             tc.name
                         ),
                         is_error: false,
@@ -1319,24 +1877,76 @@ Execute the request above exactly as specified - do NOT re-plan, re-research, su
                     output_bytes: out_bytes,
                     output_lines: out_lines,
                 });
+                progress.tool_steps += 1;
 
-                if !out.is_error && tc.name == "read_file" {
-                    read_cache.insert(sig.clone(), out.output.clone());
+                let mutated = !out.is_error
+                    && (is_edit_tool
+                        || (bash_productive
+                            && !is_verification
+                            && !is_duplicate
+                            && !bash_cmd.is_some_and(is_read_only_vcs_command)));
+                tool_runs.record(sig, out.is_error, mutated);
+                if mutated {
+                    duplicate_tool_calls = 0;
+                    step_advanced = true;
                 }
-                if read_cache_hit {
+
+                let mut edit_failure_nudge = false;
+                if is_edit_tool {
+                    if out.is_error {
+                        consecutive_failed_edits += 1;
+                        edit_failure_nudge = consecutive_failed_edits == 2;
+                    } else {
+                        consecutive_failed_edits = 0;
+                        has_edited = true;
+                        step_was_productive = true;
+                        if let Some(path) = tc.arguments.get("path").and_then(|v| v.as_str()) {
+                            progress.record_modified(path);
+                        }
+                    }
+                } else if !is_duplicate
+                    && (matches!(
+                        tc.name.as_str(),
+                        "read_file" | "ask_user" | "load_skill" | "create_pr" | "update_pr"
+                    ) || bash_productive)
+                {
                     step_was_productive = true;
                 }
+
                 if out.is_verification_failure {
                     consecutive_verif_failures += 1;
-                } else if tc.name == "bash" && !out.is_error {
+                } else if is_verification && !out.is_error {
+                    // Only a passing verification clears the strike count; `git status`
+                    // or `ls` between two failing runs must not.
                     consecutive_verif_failures = 0;
                 }
-                if !out.is_error && matches!(tc.name.as_str(), "edit_file" | "write_file" | "bash")
-                {
-                    let _ = self.repo_cache.refresh_incremental();
+                if is_verification {
+                    if let Some(cmd) = bash_cmd {
+                        progress.last_verification =
+                            Some((collapse_inline(cmd, 120), !out.is_error));
+                    }
+                }
+                if !out.is_error {
+                    let edited = is_edit_tool
+                        .then(|| tc.arguments.get("path").and_then(serde_json::Value::as_str))
+                        .flatten();
+                    if let Some(path) = edited {
+                        // Exact and O(1); the walk below is throttled and may skip.
+                        let _ = self.repo_cache.refresh_paths(&[path]);
+                    } else if is_edit_tool || tc.name == "bash" {
+                        let _ = self.repo_cache.refresh_incremental();
+                    }
                 }
 
                 let mut tool_output = out.output;
+                if edit_failure_nudge {
+                    // Let the re-read below return real content instead of "already in context".
+                    self.tools.read_tracker.clear_turn_slices();
+                    tool_runs.forget_reads();
+                    tool_output.push_str(
+                        "\n[Two edits in a row failed. Call `read_file` on the exact line window again, then copy `target` verbatim from that output (whitespace and indentation included) and keep it short and unique. Do not retry from memory.]",
+                    );
+                }
                 if !has_edited && tc.name == "bash" && is_shell_file_read_command(&tc.arguments) {
                     tool_output.push_str(
                         "\n[Tip: Use `read_file(path, start_line, end_line)` instead of `bash` `sed`/`cat`/`head` — `read_file` is required before `edit_file` and avoids the shell-loop guard.]",
@@ -1344,8 +1954,11 @@ Execute the request above exactly as specified - do NOT re-plan, re-research, su
                 }
 
                 self.tool_step_counter += 1;
-                if self.tool_step_counter.is_multiple_of(10) {
-                    let entries = self.ox.heartbeat_entries().await;
+                if self.tool_step_counter.is_multiple_of(10) && self.ox.is_active() {
+                    let entries =
+                        tokio::time::timeout(OX_INLINE_TIMEOUT, self.ox.heartbeat_entries())
+                            .await
+                            .unwrap_or_default();
                     let mut coworker_notes = Vec::new();
                     for entry in entries {
                         if !entry.id.is_empty() && !self.seen_whisper_ids.insert(entry.id.clone()) {
@@ -1366,12 +1979,17 @@ Execute the request above exactly as specified - do NOT re-plan, re-research, su
                 }
 
                 if tc_idx + 1 == call_count {
-                    if !has_edited && consecutive_read_steps == 4 {
+                    if step_advanced {
+                        consecutive_read_steps = 0;
+                    } else {
+                        consecutive_read_steps += 1;
+                    }
+                    if edit_task && !has_edited && consecutive_read_steps == 4 {
                         let cur_k = estimate_history_tokens(&self.history) / 1000;
                         tool_output.push_str(&format!(
                             "\n[Builder pacing note: You have spent 4 steps exploring (~{cur_k}k tokens in context). Start applying changes with `edit_file`/`write_file` now, or call `ask_user` ONLY if a requirement is genuinely ambiguous.]"
                         ));
-                    } else if !has_edited && consecutive_read_steps == 8 {
+                    } else if edit_task && !has_edited && consecutive_read_steps == 8 {
                         tool_output.push_str(
                             "\n[Builder pacing note: You have spent 8 steps exploring without editing any files. Stop reading and immediately apply your first edit with `edit_file` or `write_file` now.]",
                         );
@@ -1390,131 +2008,198 @@ Execute the request above exactly as specified - do NOT re-plan, re-research, su
 
             if step_was_productive {
                 unproductive_steps = 0;
+                if !step_had_duplicate {
+                    // Only back-to-back repeats mean "stuck"; stray repeats spread
+                    // over a long turn must not add up to a pause.
+                    duplicate_tool_calls = 0;
+                }
             } else {
                 unproductive_steps += 1;
             }
 
+            if consecutive_failed_edits >= 6 {
+                stuck_reason = Some(format!(
+                    "{consecutive_failed_edits} consecutive `edit_file`/`write_file` attempts failed"
+                ));
+                break;
+            }
             if let Some(reason) =
                 detect_stuck_builder_loop(unproductive_steps, has_edited, duplicate_tool_calls)
             {
-                stuck_reason = Some(reason);
+                stuck_reason = Some(reason.to_string());
                 break;
             }
 
             // 2-Strike Escalation to Cloud Subscription Architect
-            if consecutive_verif_failures >= self.config.max_local_retries && !escalated {
-                if let Some(cloud) = &self.cloud {
-                    let cloud_label = format!("{} ({})", cloud.name(), cloud.model_id());
+            let verif_strikes = consecutive_verif_failures >= self.config.max_local_retries;
+            let edit_strikes = consecutive_failed_edits >= 3;
+            if (verif_strikes || edit_strikes)
+                && !escalated
+                && escalation_attempts < 2
+                && step >= next_escalation_step
+            {
+                if let Some(cloud_label) = self.lead_label() {
+                    escalation_attempts += 1;
                     sink.on_event(TurnEvent::Escalating {
-                        reason: format!(
-                            "{} consecutive verification failures",
-                            consecutive_verif_failures
-                        ),
+                        reason: if verif_strikes {
+                            format!(
+                                "{consecutive_verif_failures} consecutive verification failures"
+                            )
+                        } else {
+                            format!("{consecutive_failed_edits} consecutive failed edits")
+                        },
                         cloud_provider: cloud_label,
                     });
-                    if let Ok(guidance) = self.request_cloud_escalation(cloud.as_ref(), sink).await
-                    {
-                        escalated = true;
-                        consecutive_verif_failures = 0;
-                        self.history.push(Message::user(format!(
-                            "[Cloud Architect Escalation Guidance]\n{guidance}\n\nApply this fix cleanly and re-run verification."
-                        )));
+                    let failure = match self.request_lead_escalation(sink).await {
+                        Ok(guidance) if !guidance.trim().is_empty() => {
+                            escalated = true;
+                            consecutive_verif_failures = 0;
+                            self.history.push(Message::user(format!(
+                                "[Lead Escalation Guidance]\n{guidance}\n\nApply this fix cleanly and re-run verification."
+                            )));
+                            None
+                        }
+                        Ok(_) => Some("empty reply".to_string()),
+                        Err(err) => Some(short_error(&err)),
+                    };
+                    if let Some(failure) = failure {
+                        // Back off instead of re-escalating after every step.
+                        next_escalation_step = step + 6;
+                        sink.on_event(TurnEvent::PhaseStarted {
+                            label: format!(
+                                "Escalation failed ({failure}) — continuing with the coding model"
+                            ),
+                        });
                     }
                 }
             }
         }
 
         // Graceful tool-free status summary (if stuck) or final synthesis (if `max_steps` reached).
-        // Compact stale tool outputs first so synthesis never re-hits the same prompt-prefill timeout.
-        let (mut synth_msgs, synth_compacted) = compact_stale_tool_outputs(&self.history, 2);
-        if synth_compacted > 0 {
-            let before = estimate_history_tokens(&self.history);
-            let after = estimate_history_tokens(&synth_msgs);
-            self.history = synth_msgs.clone();
-            sink.on_event(TurnEvent::ContextCompacted {
-                before_tokens: before,
-                after_tokens: after,
-                compacted_count: synth_compacted,
-            });
-        }
-        if let Some(reason) = stuck_reason {
+        let reason_text = stuck_reason
+            .clone()
+            .unwrap_or_else(|| "tool step limit reached".to_string());
+        let (answer, model_name, streamed) = if skip_model_summary {
+            // The local model is the thing that is failing: asking it for a summary
+            // would only add another full step timeout to the wait.
             sink.on_event(TurnEvent::PhaseStarted {
-                label: format!("Agent paused ({reason}) — summarizing progress"),
+                label: format!("Agent paused ({reason_text})"),
             });
-            synth_msgs.push(Message::user(format!(
-                "Execution paused automatically because: {reason}. Do NOT call any more tools. Do NOT ask the user to confirm an approach they already approved. In 3–5 concise bullets, state only (1) which files you inspected or modified so far and (2) the exact next edit you will make when resumed."
-            )));
-        } else {
-            synth_msgs.push(Message::user(
-                "You have reached the tool step limit for this turn. Do not call any more tools. Clearly summarize what you found or completed so far, citing relevant file paths and any remaining next steps.",
-            ));
-        }
-        let synth_est = estimate_history_tokens(&synth_msgs);
-        sink.on_event(TurnEvent::ModelTurnStarted {
-            role_label: "Builder".to_string(),
-            model: self.local.model_id().to_string(),
-            think: ThinkLevel::Low,
-            is_cloud: false,
-            step: max_steps,
-            max_steps,
-            est_input_tokens: synth_est,
-            max_ctx_tokens,
-        });
-        let step_start = Instant::now();
-        let tracker = ContentTrackingSink::new(sink);
-        let (answer, model_name, streamed) = match self
-            .local
-            .complete_streaming(
-                CompletionRequest {
-                    messages: synth_msgs,
-                    tools: Vec::new(),
-                    think: ThinkLevel::Low,
-                    temperature: Some(self.config.local_temperature),
-                },
-                &tracker,
+            (
+                render_pause_message(&reason_text, &progress),
+                self.local.model_id().to_string(),
+                false,
             )
-            .await
-        {
-            Ok(final_resp) => {
-                let step_ms = u64::try_from(step_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                total_usage.input_tokens += final_resp.usage.input_tokens;
-                total_usage.output_tokens += final_resp.usage.output_tokens;
-                sink.on_event(TurnEvent::ModelTurnFinished {
-                    thinking_chars: final_resp.thinking.as_ref().map_or(0, String::len),
-                    elapsed_ms: step_ms,
-                    has_tool_calls: false,
-                    usage: final_resp.usage,
-                });
-
-                let streamed = tracker.did_emit_content();
-                let mut answer = if final_resp.content.trim().is_empty() {
-                    final_resp.thinking.unwrap_or_default()
-                } else {
-                    final_resp.content
-                };
-                // Guard against the synthesis call parroting a prior check-in / confirmation prompt.
-                let synth_repeated = prev_assistant_reply
-                    .as_deref()
-                    .is_some_and(|prev| is_near_verbatim_repeat(prev, &answer))
-                    || (user_confirmed_approach && looks_like_confirmation_request(&answer));
-                if !has_edited && synth_repeated {
-                    let reason_str = stuck_reason.unwrap_or("tool step limit reached");
-                    answer = format!(
-                        "Paused automatically ({reason_str}). Your confirmation is already recorded — run `/compact` to trim context or reply `continue` to resume editing without re-confirming."
-                    );
+        } else {
+            // Compact stale tool outputs first so synthesis never re-hits a prompt-prefill timeout.
+            let before = estimate_history_tokens(&self.history);
+            if before > soft_compact_threshold {
+                let (compacted, synth_compacted) = compact_stale_tool_outputs(&self.history, 2);
+                if synth_compacted > 0 {
+                    let after = estimate_history_tokens(&compacted);
+                    self.history = compacted;
+                    sink.on_event(TurnEvent::ContextCompacted {
+                        before_tokens: before,
+                        after_tokens: after,
+                        compacted_count: synth_compacted,
+                    });
                 }
-                (answer, final_resp.model, streamed)
             }
-            Err(err) => {
-                let msg = format!("{err:#}");
-                if msg.contains("thinking guard") || msg.contains("step guard timeout") {
-                    let reason_str = stuck_reason.unwrap_or("local model step guard timeout");
-                    let fallback = format!(
-                        "Paused: local Ollama timed out ({reason_str}). Context has been compacted — try `/compact`, lower `/think`, close competing local Ollama sessions, or switch to `/cloud` and reply `continue`."
-                    );
-                    (fallback, self.local.model_id().to_string(), false)
-                } else {
-                    return Err(err);
+            let mut synth_msgs = self.history.clone();
+            if stuck_reason.is_some() {
+                sink.on_event(TurnEvent::PhaseStarted {
+                    label: format!("Agent paused ({reason_text}) — summarizing progress"),
+                });
+                synth_msgs.push(Message::user(format!(
+                    "Execution paused automatically because: {reason_text}. Do NOT call any more tools. Do NOT ask the user to confirm an approach they already approved. In 3–5 concise bullets, state only (1) which files you inspected or modified so far and (2) the exact next edit you will make when resumed."
+                )));
+            } else {
+                synth_msgs.push(Message::user(
+                    "You have reached the tool step limit for this turn. Do not call any more tools. Clearly summarize what you found or completed so far, citing relevant file paths and any remaining next steps.",
+                ));
+            }
+            let synth_est = estimate_history_tokens(&synth_msgs);
+            sink.on_event(TurnEvent::ModelTurnStarted {
+                role_label: "Builder".to_string(),
+                model: self.local.model_id().to_string(),
+                think: ThinkLevel::Low,
+                is_cloud: false,
+                step: max_steps,
+                max_steps,
+                est_input_tokens: synth_est,
+                max_ctx_tokens,
+            });
+            let step_start = Instant::now();
+            let tracker = ContentTrackingSink::new(sink);
+            let synth_timeout =
+                Duration::from_secs(self.config.local_step_timeout_secs.clamp(30, 150));
+            let synth = tokio::time::timeout(
+                synth_timeout,
+                self.local.complete_streaming(
+                    CompletionRequest {
+                        messages: synth_msgs,
+                        tools: Vec::new(),
+                        think: ThinkLevel::Low,
+                        temperature: Some(self.config.local_temperature),
+                    },
+                    &tracker,
+                ),
+            )
+            .await;
+            match synth {
+                Ok(Ok(final_resp)) => {
+                    let step_ms =
+                        u64::try_from(step_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    total_usage.input_tokens += final_resp.usage.input_tokens;
+                    total_usage.output_tokens += final_resp.usage.output_tokens;
+                    sink.on_event(TurnEvent::ModelTurnFinished {
+                        thinking_chars: final_resp.thinking.as_ref().map_or(0, String::len),
+                        elapsed_ms: step_ms,
+                        has_tool_calls: false,
+                        usage: final_resp.usage,
+                    });
+
+                    // Guard against the synthesis call parroting a prior check-in / confirmation prompt.
+                    let synth_repeated = prev_assistant_reply
+                        .as_deref()
+                        .is_some_and(|prev| is_near_verbatim_repeat(prev, &final_resp.content))
+                        || (user_confirmed_approach
+                            && looks_like_confirmation_request(&final_resp.content));
+                    if final_resp.content.trim().is_empty() {
+                        (
+                            render_pause_message(&reason_text, &progress),
+                            final_resp.model,
+                            false,
+                        )
+                    } else if !has_edited && synth_repeated {
+                        (
+                            format!(
+                                "Paused automatically ({reason_text}). Your confirmation is already recorded — run `/compact` to trim context or reply `continue` to resume editing without re-confirming."
+                            ),
+                            final_resp.model,
+                            tracker.did_emit_content(),
+                        )
+                    } else {
+                        (
+                            final_resp.content,
+                            final_resp.model,
+                            tracker.did_emit_content(),
+                        )
+                    }
+                }
+                failed => {
+                    let why = match failed {
+                        Ok(Err(err)) => short_error(&err),
+                        _ => format!("no summary after {}s", synth_timeout.as_secs()),
+                    };
+                    (
+                        render_pause_message(
+                            &format!("{reason_text}; the summary call also failed: {why}"),
+                            &progress,
+                        ),
+                        self.local.model_id().to_string(),
+                        false,
+                    )
                 }
             }
         };
@@ -1522,7 +2207,7 @@ Execute the request above exactly as specified - do NOT re-plan, re-research, su
         let _ = self
             .session_recorder
             .append(&final_assistant, Some(&model_name));
-        self.ox.log_session_entry("assistant", &answer).await;
+        self.queue_ox_log("assistant", &answer);
         self.history.push(final_assistant);
 
         let auto_commit_sha = if self.config.auto_commit {
@@ -1546,51 +2231,784 @@ Execute the request above exactly as specified - do NOT re-plan, re-research, su
         })
     }
 
+    /// Points one role at a local Ollama model for the rest of the session.
+    pub fn set_local_agent_model(&mut self, kind: devcode_core::config::AgentKind, model: &str) {
+        use devcode_core::config::AgentKind;
+        let agent = self.config.agents.get_mut(kind);
+        if !agent.backend.eq_ignore_ascii_case("local") {
+            agent.think = None;
+        }
+        agent.backend = "local".to_string();
+        agent.model = Some(model.to_string());
+        if agent.think.is_none() {
+            agent.think = Some(match kind {
+                AgentKind::Research => ThinkLevel::Low,
+                AgentKind::Coding => ThinkLevel::High,
+                AgentKind::Orchestrator => ThinkLevel::XHigh,
+            });
+        }
+        if kind == AgentKind::Orchestrator {
+            self.cloud = None;
+        }
+        self.config.sync_legacy_from_agents();
+        self.local = build_agent_ollama_provider(&self.config, self.config.coding_model());
+        self.research = build_agent_ollama_provider(&self.config, self.config.research_model());
+        let orch = &self.config.agents.orchestrator;
+        self.orchestrator_local = orch
+            .model
+            .as_deref()
+            .filter(|m| {
+                orch.backend.eq_ignore_ascii_case("local") && *m != self.config.coding_model()
+            })
+            .map(|m| build_agent_ollama_provider(&self.config, m));
+    }
+
+    /// Label of whichever lead takes escalations: the cloud lead, else a local orchestrator.
+    fn lead_label(&self) -> Option<String> {
+        if let Some(cloud) = &self.cloud {
+            return Some(format!("{} ({})", cloud.name(), cloud.model_id()));
+        }
+        self.orchestrator_local
+            .as_ref()
+            .map(|lead| format!("local orchestrator ({})", lead.model_id()))
+    }
+
+    async fn request_lead_escalation(&self, sink: &dyn EventSink) -> Result<String> {
+        if let Some(cloud) = &self.cloud {
+            return self.request_cloud_escalation(cloud.as_ref(), sink).await;
+        }
+        let lead = self
+            .orchestrator_local
+            .as_ref()
+            .context("no orchestrator is configured for escalation")?;
+        self.request_cloud_escalation(lead, sink).await
+    }
+
+    /// The task to run as a swarm, when this turn asks for one: `/swarm <task>`, a
+    /// one-shot swarm override, or a sticky swarm session on an edit-style request.
+    fn take_swarm_request(&mut self, user_input: &str) -> SwarmRequest {
+        let trimmed = user_input.trim();
+        if let Some(rest) = trimmed.strip_prefix("/swarm") {
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                let task = rest.trim();
+                if task.is_empty() {
+                    return SwarmRequest::MissingTask;
+                }
+                // `/mode swarm` followed by `/swarm <task>` is one swarm turn, not two.
+                if self.next_turn_override == Some(TaskRouteKind::Swarm) {
+                    self.next_turn_override = None;
+                }
+                return SwarmRequest::Task(task.to_string());
+            }
+        }
+        if trimmed.starts_with('/') {
+            return SwarmRequest::No;
+        }
+        if self.next_turn_override == Some(TaskRouteKind::Swarm) {
+            self.next_turn_override = None;
+            return SwarmRequest::Task(trimmed.to_string());
+        }
+        if self.next_turn_override.is_none()
+            && self.session_mode == Some(TaskRouteKind::Swarm)
+            && classify_prompt(trimmed) == TaskRouteKind::LocalBuilderWithEscalation
+            && is_swarm_edit_request(&trimmed.to_ascii_lowercase())
+        {
+            return SwarmRequest::Task(trimmed.to_string());
+        }
+        SwarmRequest::No
+    }
+
+    async fn run_swarm_turn(
+        &mut self,
+        task: &str,
+        user_input: &str,
+        sink: &dyn EventSink,
+    ) -> Result<TurnReport> {
+        let turn_start = Instant::now();
+        let u_msg = Message::user(user_input);
+        let _ = self.session_recorder.append(&u_msg, None);
+        *self.swarm_flight() = Some(SwarmInFlight {
+            user_input: user_input.to_string(),
+            ..SwarmInFlight::default()
+        });
+        let run = self.run_swarm_inner(task, sink).await;
+        *self.swarm_flight() = None;
+
+        let a_msg = Message::assistant(run.answer.clone(), Vec::new());
+        let _ = self.session_recorder.append(&a_msg, Some("swarm"));
+        self.queue_ox_log("user", user_input);
+        self.queue_ox_log("assistant", &run.answer);
+        self.history.push(u_msg);
+        self.history.push(a_msg);
+        let _ = self.repo_cache.refresh_incremental();
+
+        let auto_commit_sha = if self.config.auto_commit {
+            self.worktree
+                .as_ref()
+                .and_then(|wt| wt.auto_commit_turn(user_input).ok().flatten())
+        } else {
+            None
+        };
+        let lead = self
+            .lead_label()
+            .unwrap_or_else(|| format!("coding model ({}) as its own lead", self.local.model_id()));
+        Ok(TurnReport {
+            answer: run.answer,
+            route: TaskRouteKind::Swarm,
+            model_used: format!("{lead} -> {} x{}", self.local.model_id(), run.workers_run),
+            escalated_to_cloud: false,
+            whispers: Vec::new(),
+            elapsed_ms: u64::try_from(turn_start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            usage: run.usage,
+            streamed_answer: false,
+            auto_commit_sha,
+        })
+    }
+
+    /// Evidence for the orchestrator without a model call: the files the repo cache
+    /// matches to the task, inlined with line numbers. `None` when nothing matches.
+    fn swarm_context_pack(&self, task: &str) -> Option<String> {
+        const MAX_FILE_LINES: usize = 400;
+        const MAX_PACK_CHARS: usize = 48_000;
+        let targets = self.repo_cache.match_relevant_targets(task, 8)?;
+        let mut pack = format!("Files matched to the task:\n{targets}\n");
+        let mut inlined = 0usize;
+        for line in targets.lines() {
+            let Some(path) = line
+                .trim_start()
+                .strip_prefix("- ")
+                .and_then(|rest| rest.split_whitespace().next())
+            else {
+                continue;
+            };
+            let Ok(text) = std::fs::read_to_string(self.tools.repo_root.join(path)) else {
+                continue;
+            };
+            let total = text.lines().count();
+            let mut block = format!("\n=== {path} ({total} lines) ===\n");
+            for (n, l) in text.lines().take(MAX_FILE_LINES).enumerate() {
+                block.push_str(&format!("{:>4} | {l}\n", n + 1));
+            }
+            if total > MAX_FILE_LINES {
+                block.push_str(&format!(
+                    "... ({} more lines not shown; tell the worker to read the window it needs)\n",
+                    total - MAX_FILE_LINES
+                ));
+            }
+            if pack.len() + block.len() > MAX_PACK_CHARS {
+                pack.push_str(&format!("\n=== {path} ({total} lines) === not inlined (size budget); tell the worker which window to read\n"));
+                continue;
+            }
+            pack.push_str(&block);
+            inlined += 1;
+        }
+        (inlined > 0).then_some(pack)
+    }
+
+    async fn run_swarm_inner(&mut self, task: &str, sink: &dyn EventSink) -> SwarmRun {
+        let mut run = SwarmRun::default();
+        let mut timing: Vec<String> = Vec::new();
+        let _ = self.repo_cache.refresh_incremental();
+
+        let phase = Instant::now();
+        let pack = if self.config.swarm_scout || needs_investigation(task) {
+            None
+        } else {
+            self.swarm_context_pack(task)
+        };
+        let evidence = match pack {
+            Some(pack) => pack,
+            None => {
+                sink.on_event(TurnEvent::PhaseStarted {
+                    label: "Swarm: Scout gathering evidence for the orchestrator".to_string(),
+                });
+                let quiet_sink = ThinkingOnlySink(sink);
+                let brief = self
+                    .run_scout_with_sink(
+                        &format!(
+                            "Produce an evidence brief for splitting this task into work orders: {task}\n\n\
+Return ONLY the Scout output format: ## Answer, ## Evidence, ## Callers / Dependents, ## Edit targets, ## Unknowns.\n\
+- For every file the task will touch: exact repo-relative path, symbol names and line windows.\n\
+- Quote the exact current text of each snippet that must change (verbatim, from files you actually read).\n\
+- List callers/dependents of each changed symbol and the tests that cover it (path + test name).\n\
+- State the build/test commands this project uses.\n\
+- Do not propose a design; only report evidence and unknowns."
+                        ),
+                        &quiet_sink,
+                    )
+                    .await;
+                timing.push(format!("scout {}s", phase.elapsed().as_secs()));
+                match brief {
+                    Ok(brief) if !brief.trim().is_empty() => brief,
+                    Ok(_) => "(the Scout returned nothing; name the read window each worker must inspect first)".to_string(),
+                    Err(err) => format!(
+                        "(the Scout failed: {}; nothing was read. Do not invent paths or text; tell each worker which file to read first.)",
+                        short_error(&err)
+                    ),
+                }
+            }
+        };
+
+        let max_rounds = self.config.swarm_max_rounds;
+        let parallel = self.config.swarm_parallel.max(1);
+        let worker_sys = build_system_prompt(AgentRoleProfile::Builder, &self.prompt_ctx);
+        let mut report = String::new();
+        let phase = Instant::now();
+        let mut plan = self.plan_swarm(task, &evidence, None, sink).await;
+        timing.push(format!("plan {}s", phase.elapsed().as_secs()));
+        if !plan.summary.trim().is_empty() {
+            report.push_str(&format!("Swarm plan: {}\n", plan.summary.trim()));
+        }
+        if let Some(note) = plan.note.take() {
+            report.push_str(&format!("{note}\n"));
+        }
+
+        for round in 0..=max_rounds {
+            if round > 0 {
+                report.push_str(&format!("\nFix round {round}:\n"));
+            }
+            let phase = Instant::now();
+            let total = plan.work_orders.len();
+            let titles: Vec<String> = plan.work_orders.iter().map(|o| o.title.clone()).collect();
+            let mut statuses: Vec<Option<String>> = vec![None; total];
+            let mut failed_orders = 0usize;
+            let mut waves = 0usize;
+            while let Some(wave) = next_swarm_wave(&plan.work_orders, &statuses, parallel) {
+                waves += 1;
+                let alone = wave.len() == 1;
+                sink.on_event(TurnEvent::PhaseStarted {
+                    label: if alone {
+                        format!("Swarm worker {}/{total}: {}", wave[0] + 1, titles[wave[0]])
+                    } else {
+                        format!(
+                            "Swarm: {} workers in parallel ({})",
+                            wave.len(),
+                            wave.iter()
+                                .map(|i| (i + 1).to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    },
+                });
+                let limit = Duration::from_secs(self.config.swarm_worker_timeout_secs.max(1));
+                let deadline = tokio::time::Instant::now() + limit;
+                if let Some(flight) = self.swarm_flight().as_mut() {
+                    flight.workers_started += wave.len();
+                }
+                let worker_sys = &worker_sys;
+                let (plan_ref, titles_ref) = (&plan, &titles);
+                let this = &*self;
+                let results = futures_util::future::join_all(wave.iter().map(|&idx| async move {
+                    let input = plan_ref.work_orders[idx].render(idx, titles_ref, task, alone);
+                    this.run_swarm_worker(idx, worker_sys, input, deadline, sink)
+                        .await
+                }))
+                .await;
+                for (&idx, worker) in wave.iter().zip(results) {
+                    run.usage.input_tokens += worker.usage.input_tokens;
+                    run.usage.output_tokens += worker.usage.output_tokens;
+                    run.workers_run += 1;
+                    failed_orders += usize::from(worker.failed);
+                    // Recorded per wave so an interrupted turn keeps what already ran.
+                    for (msg, model) in &worker.transcript {
+                        let _ = self.session_recorder.append(msg, model.as_deref());
+                    }
+                    if let Some(flight) = self.swarm_flight().as_mut() {
+                        flight.finished.push(format!(
+                            "{}. {} - {}",
+                            idx + 1,
+                            titles[idx],
+                            worker.status
+                        ));
+                    }
+                    statuses[idx] = Some(worker.status);
+                }
+            }
+            for (idx, status) in statuses.iter().enumerate() {
+                report.push_str(&format!(
+                    "{}. {} - {}\n",
+                    idx + 1,
+                    titles[idx],
+                    status.as_deref().unwrap_or("not run")
+                ));
+            }
+            timing.push(format!(
+                "workers {}s ({total} in {waves} wave{})",
+                phase.elapsed().as_secs(),
+                if waves == 1 { "" } else { "s" }
+            ));
+
+            let cmd = plan
+                .final_verify
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .map(str::to_string);
+            // `Some(None)` is a pass; `Some(Some(output))` a failure.
+            let mut verify_failure: Option<Option<String>> = None;
+            if let Some(cmd) = &cmd {
+                sink.on_event(TurnEvent::PhaseStarted {
+                    label: format!("Swarm: verifying with `{cmd}`"),
+                });
+                let phase = Instant::now();
+                let outcome = self
+                    .tools
+                    .execute(&ToolCall {
+                        id: format!("swarm_verify_{round}"),
+                        name: "bash".to_string(),
+                        arguments: serde_json::json!({ "command": cmd, "verify": true }),
+                    })
+                    .await;
+                timing.push(format!("verify {}s", phase.elapsed().as_secs()));
+                let passed = !outcome.is_verification_failure
+                    && bash_outcome_succeeded(&outcome.output, outcome.is_error);
+                verify_failure = Some((!passed).then_some(outcome.output));
+            }
+            let verify_failed = matches!(verify_failure, Some(Some(_)));
+            let last_round = round == max_rounds;
+
+            if failed_orders > 0 {
+                report.push_str(&format!(
+                    "\nINCOMPLETE: {failed_orders} of {total} work order{} failed.\n",
+                    if total == 1 { "" } else { "s" }
+                ));
+            }
+            match (&cmd, &verify_failure) {
+                (Some(cmd), Some(None)) if failed_orders == 0 => {
+                    report.push_str(&format!("\nVerification: `{cmd}` passed.\n"));
+                }
+                (Some(cmd), Some(None)) => report.push_str(&format!(
+                    "Verification: `{cmd}` passed, but it does not cover the failed work orders above.\n"
+                )),
+                (Some(cmd), Some(Some(output))) if last_round => report.push_str(&format!(
+                    "\nVerification: `{cmd}` still FAILED after {max_rounds} fix round(s). Last output:\n{}\n",
+                    tail_chars(output, 1_500)
+                )),
+                (Some(cmd), Some(Some(_))) => report.push_str(&format!(
+                    "\nVerification: `{cmd}` FAILED after {}.\n",
+                    if round == 0 {
+                        "the first pass".to_string()
+                    } else {
+                        format!("fix round {round}")
+                    }
+                )),
+                _ => report.push_str("\nVerification: the orchestrator named no final command; nothing was run after the workers.\n"),
+            }
+            if last_round || (!verify_failed && failed_orders == 0) {
+                break;
+            }
+
+            sink.on_event(TurnEvent::PhaseStarted {
+                label: if verify_failed {
+                    "Swarm: verification failed — orchestrator writing fix orders"
+                } else {
+                    "Swarm: work orders failed — orchestrator writing fix orders"
+                }
+                .to_string(),
+            });
+            let review = match (&cmd, &verify_failure) {
+                (Some(cmd), Some(Some(output))) => format!(
+                    "Work orders already executed:\n{report}\n`{cmd}` failed with:\n{}",
+                    tail_chars(output, 6_000)
+                ),
+                _ => format!(
+                    "Work orders already executed:\n{report}\nThe work orders marked FAILED did not finish. Their partial edits are on disk: write orders that complete what is still missing."
+                ),
+            };
+            // The files changed, so fix orders are written against what is on disk now.
+            let _ = self.repo_cache.refresh_incremental();
+            let fresh = self
+                .swarm_context_pack(task)
+                .unwrap_or_else(|| evidence.clone());
+            let phase = Instant::now();
+            plan = self.plan_swarm(task, &fresh, Some(&review), sink).await;
+            timing.push(format!("review {}s", phase.elapsed().as_secs()));
+            // Fix orders rarely repeat the final command; the one that failed still decides.
+            if plan
+                .final_verify
+                .as_deref()
+                .is_none_or(|c| c.trim().is_empty())
+            {
+                plan.final_verify = cmd;
+            }
+            if let Some(note) = plan.note.take() {
+                report.push_str(&format!("{note}\n"));
+            }
+        }
+        report.push_str(&format!("\nTiming: {}\n", timing.join(" · ")));
+        run.answer = report.trim_end().to_string();
+        run
+    }
+
+    /// One swarm worker: a short tool loop on its own history and its own tool
+    /// executor, so several can run at once. It never fails the turn; whatever
+    /// went wrong is in the returned status for the orchestrator's review.
+    async fn run_swarm_worker(
+        &self,
+        idx: usize,
+        system: &str,
+        input: String,
+        deadline: tokio::time::Instant,
+        sink: &dyn EventSink,
+    ) -> SwarmWorkerResult {
+        const TIMED_OUT: &str =
+            "stopped at the worker time limit without finishing (edits it made are on disk)";
+        let tag = format!("worker {}", idx + 1);
+        let tools = ToolExecutor::new(
+            self.tools.repo_root.clone(),
+            self.ox.clone(),
+            self.config.sandbox_bash,
+        );
+        let defs: Vec<_> = ToolExecutor::builder_definitions()
+            .into_iter()
+            .filter(|d| {
+                matches!(
+                    d.name.as_str(),
+                    "list_files"
+                        | "search_code"
+                        | "read_file"
+                        | "edit_file"
+                        | "write_file"
+                        | "bash"
+                )
+            })
+            .collect();
+        let model = self.local.model_id().to_string();
+        let mut history = vec![Message::system(system), Message::user(input)];
+        let mut result = SwarmWorkerResult::default();
+        result.transcript.push((history[1].clone(), None));
+        let mut think = self.config.swarm_worker_think;
+        let mut ledger = ToolRunLedger::default();
+        let (mut model_failures, mut empty_replies, mut failed_edits, mut duplicates) =
+            (0usize, 0usize, 0usize, 0usize);
+        let max_steps = self.config.swarm_worker_max_steps.max(4);
+
+        for _ in 0..max_steps {
+            let call = self.local.complete_streaming(
+                CompletionRequest {
+                    messages: history.clone(),
+                    tools: defs.clone(),
+                    think,
+                    temperature: Some(self.config.local_temperature),
+                },
+                &NoopEventSink,
+            );
+            let Ok(call) = tokio::time::timeout_at(deadline, call).await else {
+                return result.fail(TIMED_OUT);
+            };
+            let resp = match call {
+                Ok(resp) => resp,
+                Err(err) => {
+                    if let Some(hint) = model_not_installed_hint(&err, &model) {
+                        return result.fail(hint);
+                    }
+                    model_failures += 1;
+                    if model_failures > 2 {
+                        return result.fail(format!(
+                            "the model call failed 3 times ({})",
+                            short_error(&err)
+                        ));
+                    }
+                    if is_guard_error(&format!("{err:#}")) {
+                        think = ThinkLevel::None;
+                        history.push(Message::user(GUARD_RETRY_CORRECTION));
+                    }
+                    continue;
+                }
+            };
+            model_failures = 0;
+            result.usage.input_tokens += resp.usage.input_tokens;
+            result.usage.output_tokens += resp.usage.output_tokens;
+            if resp.tool_calls.is_empty() {
+                if resp.content.trim().is_empty() {
+                    empty_replies += 1;
+                    if empty_replies > 2 {
+                        return result.fail("the model kept returning nothing");
+                    }
+                    history.push(Message::user(EMPTY_RESPONSE_CORRECTION));
+                    continue;
+                }
+                let done = Message::assistant(resp.content.clone(), Vec::new());
+                result.transcript.push((done, Some(model)));
+                result.status = collapse_inline(&tail_chars(&resp.content, 600), 400);
+                return result;
+            }
+            let assistant = Message::assistant(resp.content.clone(), resp.tool_calls.clone());
+            result
+                .transcript
+                .push((assistant.clone(), Some(model.clone())));
+            history.push(assistant);
+
+            for tc in &resp.tool_calls {
+                let sig = format!("{}:{}", tc.name, tc.arguments);
+                let mutating = matches!(tc.name.as_str(), "edit_file" | "write_file" | "bash");
+                let call_id = format!("swarm{}-{}", idx + 1, tc.id);
+                let output = if ledger.is_duplicate(&sig) && tc.name != "read_file" {
+                    duplicates += 1;
+                    format!(
+                        "[Already ran this exact `{}` call and nothing has changed since - use that output and move on.]",
+                        tc.name
+                    )
+                } else {
+                    sink.on_event(TurnEvent::ToolStarted {
+                        call_id: call_id.clone(),
+                        name: tc.name.clone(),
+                        summary: format!("[{tag}] {}", summarize_tool_call(tc)),
+                    });
+                    let started = Instant::now();
+                    let Ok(outcome) = tokio::time::timeout_at(deadline, tools.execute(tc)).await
+                    else {
+                        sink.on_event(TurnEvent::ToolFinished {
+                            call_id,
+                            name: tc.name.clone(),
+                            summary: format!("[{tag}] {}", summarize_tool_call(tc)),
+                            elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                                .unwrap_or(u64::MAX),
+                            is_error: true,
+                            is_verification_failure: false,
+                            output_bytes: 0,
+                            output_lines: 0,
+                        });
+                        let cut = Message::tool_result(
+                            tc.id.clone(),
+                            tc.name.clone(),
+                            "ERROR: [No result: the worker time limit ended this tool call.]",
+                        );
+                        result.transcript.push((cut, None));
+                        return result.fail(TIMED_OUT);
+                    };
+                    sink.on_event(TurnEvent::ToolFinished {
+                        call_id,
+                        name: tc.name.clone(),
+                        summary: format!("[{tag}] {}", summarize_tool_call(tc)),
+                        elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                        is_error: outcome.is_error,
+                        is_verification_failure: outcome.is_verification_failure,
+                        output_bytes: outcome.output.len(),
+                        output_lines: outcome.output.lines().count(),
+                    });
+                    if matches!(tc.name.as_str(), "edit_file" | "write_file") {
+                        failed_edits = if outcome.is_error {
+                            failed_edits + 1
+                        } else {
+                            self.note_swarm_edit(tc);
+                            0
+                        };
+                    }
+                    ledger.record(sig, outcome.is_error, mutating && !outcome.is_error);
+                    outcome.output
+                };
+                let tool_msg = Message::tool_result(tc.id.clone(), tc.name.clone(), output);
+                result.transcript.push((tool_msg.clone(), None));
+                history.push(tool_msg);
+            }
+            if failed_edits >= 4 {
+                return result.fail("4 consecutive edits did not apply");
+            }
+            if duplicates >= 4 {
+                return result.fail("stuck repeating the same tool call");
+            }
+        }
+        result.fail(format!("not finished after {max_steps} steps"))
+    }
+
+    fn note_swarm_edit(&self, call: &ToolCall) {
+        let Some(path) = call.arguments.get("path").and_then(|v| v.as_str()) else {
+            return;
+        };
+        if let Some(flight) = self.swarm_flight().as_mut() {
+            if !flight.edited.iter().any(|p| p == path) {
+                flight.edited.push(path.to_string());
+            }
+        }
+    }
+
+    /// Asks the orchestrator for work orders. Never fails the turn: unusable output
+    /// degrades to a single work order carrying the original task.
+    async fn plan_swarm(
+        &self,
+        task: &str,
+        scout_brief: &str,
+        review: Option<&str>,
+        sink: &dyn EventSink,
+    ) -> SwarmPlan {
+        sink.on_event(TurnEvent::PhaseStarted {
+            label: if review.is_some() {
+                "Swarm: orchestrator reviewing the failure".to_string()
+            } else {
+                "Swarm: orchestrator writing work orders".to_string()
+            },
+        });
+        let sys = build_system_prompt(AgentRoleProfile::Architect, &self.prompt_ctx);
+        let situation = match review {
+            Some(review) => format!(
+                "The previous pass did not finish cleanly. {review}\n\nWrite ONLY the corrective work orders needed to complete the task and make the final command pass. Repeat the same `final_verify`."
+            ),
+            None => "Split the task into work orders.".to_string(),
+        };
+        let prompt = format!(
+            "You are the orchestrator of a swarm of small coding models. Task: {task}\n\n\
+Scout findings (evidence only - trust only quoted, read lines):\n{scout_brief}\n\n\
+{situation}\n\n\
+The workers are small models that need exact direction. Each one starts with an empty context and sees only its own work order. Up to {parallel} run at the same time when their `files` do not overlap. Rules:\n\
+- 1 to {max_orders} work orders; one worker edits one file or one tightly coupled change. Use a single order when the task is small. Two orders must not edit the same file.\n\
+- Workers cannot see each other's work, so repeat in every order the exact names, signatures and types it relies on from the others. Set `depends_on` (1-based order numbers) only when a worker truly has to read what an earlier one wrote; it then waits for it.\n\
+- `instructions` must be copy-and-apply: the file path, the symbol, the read window, verbatim old text and new text where the Scout quoted it, exact new signatures, names and imports, and what must not be touched. State every decision; the worker must not have to design anything.\n\
+- `verify` is a cheap command that can pass as soon as that single order is done, or an empty string. It is skipped while other workers are running, so do not rely on it.\n\
+- Keep `instructions` short enough to write quickly: quote only the lines that change, not whole files.\n\
+- `final_verify` is the one command that proves the whole task (the full test command).\n\n\
+Respond ONLY with a JSON object:\n\
+{{\"summary\": \"one sentence\", \"work_orders\": [{{\"title\": \"...\", \"files\": [\"path\"], \"depends_on\": [], \"instructions\": \"...\", \"verify\": \"...\"}}], \"final_verify\": \"...\"}}",
+            max_orders = self.config.swarm_max_orders.max(1),
+            parallel = self.config.swarm_parallel.max(1),
+        );
+        let mut dialogue = vec![Message::user(prompt)];
+        let mut think = self.config.swarm_plan_think;
+        let mut failure = String::new();
+        for attempt in 0..2 {
+            let raw = match self
+                .architect_complete_at(&sys, &dialogue, Some(think), sink)
+                .await
+            {
+                Ok(raw) => raw,
+                Err(err) => {
+                    failure = format!("Orchestrator failed ({})", short_error(&err));
+                    sink.on_event(TurnEvent::PhaseStarted {
+                        label: format!("Swarm: {failure} — running the task as one work order"),
+                    });
+                    break;
+                }
+            };
+            match parse_swarm_plan(&raw, self.config.swarm_max_orders.max(1)) {
+                Ok(mut plan) => {
+                    for order in &mut plan.work_orders {
+                        let mut files: Vec<String> = Vec::new();
+                        for raw in &order.files {
+                            let clean = clean_order_file(&self.tools.repo_root, raw);
+                            if !clean.is_empty() && !files.contains(&clean) {
+                                files.push(clean);
+                            }
+                        }
+                        order.files = files;
+                    }
+                    return plan;
+                }
+                Err(why) if attempt == 0 => {
+                    // The local output budget follows the think level, so a plan that
+                    // was cut off mid-JSON gets one level more room on the retry.
+                    if why.contains("JSON") {
+                        think = think_one_above(think);
+                    }
+                    sink.on_event(TurnEvent::PhaseStarted {
+                        label: format!(
+                            "Swarm: work orders unusable ({why}) — retrying once, JSON only"
+                        ),
+                    });
+                    if !raw.trim().is_empty() {
+                        dialogue.push(Message::assistant(tail_chars(&raw, 6_000), Vec::new()));
+                    }
+                    dialogue.push(Message::user(format!(
+                        "[System correction: your previous reply could not be used ({why}). Respond again with ONLY the complete JSON object in the schema above - no prose, no markdown fences.]"
+                    )));
+                }
+                Err(why) => {
+                    failure = format!("Orchestrator's work orders were unusable ({why})");
+                    sink.on_event(TurnEvent::PhaseStarted {
+                        label: format!("Swarm: work orders unusable ({why}) — running the task as one work order"),
+                    });
+                }
+            }
+        }
+        SwarmPlan {
+            note: Some(format!(
+                "{failure}; ran {} as one work order with no plan.",
+                if review.is_some() {
+                    "the fix"
+                } else {
+                    "the task"
+                }
+            )),
+            summary: String::new(),
+            work_orders: vec![WorkOrder {
+                title: collapse_inline(task, 80),
+                files: Vec::new(),
+                depends_on: Vec::new(),
+                instructions: match review {
+                    Some(review) => format!("{task}\n\n{review}"),
+                    None => task.to_string(),
+                },
+                verify: String::new(),
+            }],
+            final_verify: None,
+        }
+    }
+
     async fn request_cloud_escalation(
         &self,
         cloud: &dyn ModelProvider,
         sink: &dyn EventSink,
     ) -> Result<String> {
         let sys = build_system_prompt(AgentRoleProfile::Architect, &self.prompt_ctx);
+        // Bounded: a failing `cargo` run can otherwise put ~70k chars in the tail.
         let recent_tail: String = self
             .history
             .iter()
             .rev()
             .take(6)
             .rev()
-            .map(|m| format!("[{:?}]\n{}", m.role, m.content))
+            .map(|m| format!("[{:?}]\n{}", m.role, tail_chars(&m.content, 4_000)))
             .collect::<Vec<_>>()
             .join("\n\n");
 
-        if self.ox.is_active() {
-            sink.on_event(TurnEvent::PhaseStarted {
-                label: "Redacting context before Cloud Lead escalation".to_string(),
-            });
-        }
-        let redacted_sys = self.ox.redact_before_cloud(&sys).await;
-        let redacted_tail = self.ox.redact_before_cloud(&recent_tail).await;
+        let is_cloud = cloud.is_cloud();
+        let (redacted_sys, redacted_tail) = if is_cloud {
+            if self.ox.is_active() {
+                sink.on_event(TurnEvent::PhaseStarted {
+                    label: "Redacting context before Cloud Lead escalation".to_string(),
+                });
+            }
+            (
+                self.redact_for_cloud(&sys).await,
+                self.redact_for_cloud(&recent_tail).await,
+            )
+        } else {
+            (sys, recent_tail)
+        };
+        let call_timeout = if is_cloud {
+            CLOUD_CALL_TIMEOUT
+        } else {
+            LOCAL_LEAD_TIMEOUT
+        };
 
         let esc_msgs = vec![
             Message::system(redacted_sys),
             Message::user(format!(
-                "Local Builder (`inkling-2-mini-64k`) failed verification twice. Diagnose the root cause and provide exact, minimal fix steps:\n\n{redacted_tail}"
+                "The Builder (`{}`) is stuck (repeated verification or edit failures). Diagnose the root cause and provide exact, minimal fix steps:\n\n{redacted_tail}",
+                self.local.model_id()
             )),
         ];
         let esc_est = estimate_history_tokens(&esc_msgs);
         let quiet_sink = ThinkingOnlySink(sink);
         sink.on_event(TurnEvent::ModelTurnStarted {
-            role_label: "Cloud Lead".to_string(),
+            role_label: if is_cloud {
+                "Cloud Lead"
+            } else {
+                "Orchestrator"
+            }
+            .to_string(),
             model: format!("{} ({})", cloud.name(), cloud.model_id()),
             think: ThinkLevel::High,
-            is_cloud: true,
+            is_cloud,
             step: 1,
             max_steps: 1,
             est_input_tokens: esc_est,
             max_ctx_tokens: 0,
         });
         let step_start = Instant::now();
-        let resp = cloud
-            .complete_streaming(
+        let outcome = tokio::time::timeout(
+            call_timeout,
+            cloud.complete_streaming(
                 CompletionRequest {
                     messages: esc_msgs,
                     tools: Vec::new(),
@@ -1598,17 +3016,791 @@ Execute the request above exactly as specified - do NOT re-plan, re-research, su
                     temperature: Some(0.1),
                 },
                 &quiet_sink,
-            )
-            .await?;
+            ),
+        )
+        .await;
+        let result = match outcome {
+            Ok(inner) => inner,
+            Err(_) => Err(anyhow::anyhow!(
+                "no response after {}s",
+                call_timeout.as_secs()
+            )),
+        };
         sink.on_event(TurnEvent::ModelTurnFinished {
-            thinking_chars: resp.thinking.as_ref().map_or(0, String::len),
+            thinking_chars: result
+                .as_ref()
+                .ok()
+                .and_then(|r| r.thinking.as_ref())
+                .map_or(0, String::len),
             elapsed_ms: u64::try_from(step_start.elapsed().as_millis()).unwrap_or(u64::MAX),
             has_tool_calls: false,
-            usage: resp.usage,
+            usage: result.as_ref().map(|r| r.usage.clone()).unwrap_or_default(),
         });
 
-        Ok(resp.content)
+        Ok(result?.content)
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SwarmRequest {
+    No,
+    Task(String),
+    /// `/swarm` with nothing after it.
+    MissingTask,
+}
+
+#[derive(Debug, Default)]
+struct SwarmInFlight {
+    user_input: String,
+    workers_started: usize,
+    /// One `n. title - status` line per worker that returned.
+    finished: Vec<String>,
+    /// Paths workers changed with `edit_file` / `write_file`, including workers still running.
+    edited: Vec<String>,
+}
+
+impl SwarmInFlight {
+    /// `None` when no worker had started, so nothing can have changed.
+    fn interrupt_note(&self) -> Option<String> {
+        if self.workers_started == 0 {
+            return None;
+        }
+        let mut note = String::from(
+            "[Swarm turn interrupted by the user before it finished. Nothing was rolled back: edits the workers made are on disk.]",
+        );
+        if !self.finished.is_empty() {
+            note.push_str(&format!(
+                "\nWork orders that finished:\n{}",
+                self.finished.join("\n")
+            ));
+        }
+        let running = self.workers_started.saturating_sub(self.finished.len());
+        if running > 0 {
+            note.push_str(&format!(
+                "\n{running} worker(s) were stopped mid-order; their work may be partial."
+            ));
+        }
+        note.push_str(&if self.edited.is_empty() {
+            "\nNo files were modified with edit_file/write_file.".to_string()
+        } else {
+            format!("\nFiles modified: {}", self.edited.join(", "))
+        });
+        Some(note)
+    }
+}
+
+#[derive(Debug, Default)]
+struct SwarmRun {
+    answer: String,
+    usage: TokenUsage,
+    workers_run: usize,
+}
+
+#[derive(Debug, Default)]
+struct SwarmWorkerResult {
+    status: String,
+    failed: bool,
+    usage: TokenUsage,
+    /// Messages with the model that produced them, for the session transcript.
+    transcript: Vec<(Message, Option<String>)>,
+}
+
+impl SwarmWorkerResult {
+    fn fail(mut self, why: impl AsRef<str>) -> Self {
+        self.failed = true;
+        self.status = format!("FAILED: {}", why.as_ref());
+        self
+    }
+}
+
+/// Whether a bash tool run exited 0. The tool only flags a non-zero exit as an error
+/// for commands it recognises as a build or test, so the exit line decides here.
+fn bash_outcome_succeeded(output: &str, is_error: bool) -> bool {
+    if is_error {
+        return false;
+    }
+    let code = output
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("exit_code:"))
+        .and_then(|rest| rest.split_whitespace().next());
+    matches!(code, Some("0" | "141"))
+}
+
+/// One spelling per path, relative to the repo, so the same-file guard is not fooled
+/// by `./src/a.rs` against `src/a.rs` or an absolute path.
+fn clean_order_file(repo_root: &std::path::Path, raw: &str) -> String {
+    use std::path::{Component, Path, PathBuf};
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '`' | '"' | '\''))
+        .trim();
+    let path = Path::new(trimmed);
+    let mut clean = PathBuf::new();
+    for part in path.strip_prefix(repo_root).unwrap_or(path).components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !clean.pop() {
+                    clean.push("..");
+                }
+            }
+            other => clean.push(other),
+        }
+    }
+    clean.to_string_lossy().into_owned()
+}
+
+/// Comparison key for the same-file guard: the default macOS and Windows volumes
+/// treat `Src/A.rs` and `src/a.rs` as one file.
+fn order_file_key(file: &str) -> String {
+    let file = file.trim().trim_start_matches("./");
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        file.to_lowercase()
+    } else {
+        file.to_string()
+    }
+}
+
+/// Ollama answers 404 for a model tag that was never pulled; retrying cannot help.
+fn model_not_installed_hint(err: &anyhow::Error, model: &str) -> Option<String> {
+    let text = format!("{err:#}").to_ascii_lowercase();
+    (text.contains("returned 404") && text.contains("not found")).then(|| {
+        format!(
+            "model `{model}` is not installed on the Ollama server - run `devcode setup` to pick an installed model, or `ollama pull {model}`"
+        )
+    })
+}
+
+/// Thinking floor for a Builder step: an empty reply or edits that keep failing retry
+/// with more output budget. Not while a guard retry is pending - that retry exists to
+/// think less, and the floor would put it back at the level that tripped the guard.
+const fn builder_think_floor(
+    empty_response_retries: usize,
+    consecutive_failed_edits: usize,
+    guard_retry_pending: bool,
+) -> Option<ThinkLevel> {
+    if guard_retry_pending {
+        None
+    } else if empty_response_retries >= 2 || consecutive_failed_edits >= 3 {
+        Some(ThinkLevel::High)
+    } else if empty_response_retries == 1 {
+        Some(ThinkLevel::Medium)
+    } else {
+        None
+    }
+}
+
+const fn think_one_above(level: ThinkLevel) -> ThinkLevel {
+    match level {
+        ThinkLevel::None | ThinkLevel::Minimal => ThinkLevel::Low,
+        ThinkLevel::Low => ThinkLevel::Medium,
+        ThinkLevel::Medium => ThinkLevel::High,
+        other => other,
+    }
+}
+
+/// True when the task is to find out what is wrong, not to apply a known change.
+/// Planning such a task needs someone to read around first, so the Scout runs.
+fn needs_investigation(task: &str) -> bool {
+    let lower = task.to_ascii_lowercase();
+    [
+        "failing",
+        "fails",
+        "bug",
+        "broken",
+        "crash",
+        "panic",
+        "regression",
+        "investigate",
+        "debug",
+        "diagnose",
+        "why ",
+        "find the",
+        "find out",
+        "not working",
+        "doesn't work",
+        "does not work",
+    ]
+    .iter()
+    .any(|cue| lower.contains(cue))
+}
+
+/// The next set of work orders to run together: not yet run, dependencies done,
+/// touching files no other order in the set touches, at most `parallel` of them.
+/// An order that names no files runs alone, and a dependency that can never be
+/// met (a cycle, a bad number) does not block the swarm.
+fn next_swarm_wave(
+    orders: &[WorkOrder],
+    statuses: &[Option<String>],
+    parallel: usize,
+) -> Option<Vec<usize>> {
+    let pending: Vec<usize> = (0..orders.len())
+        .filter(|i| statuses[*i].is_none())
+        .collect();
+    let first = *pending.first()?;
+    let ready: Vec<usize> = pending
+        .iter()
+        .copied()
+        .filter(|&i| {
+            orders[i].depends_on.iter().all(|dep| {
+                dep.checked_sub(1)
+                    .and_then(|d| statuses.get(d))
+                    .is_none_or(|s| s.is_some())
+            })
+        })
+        .collect();
+    let Some(&lead) = ready.first() else {
+        return Some(vec![first]);
+    };
+    let mut wave = vec![lead];
+    if orders[lead].files.is_empty() {
+        return Some(wave);
+    }
+    let keys = |i: usize| orders[i].files.iter().map(|f| order_file_key(f));
+    let mut taken: HashSet<String> = keys(lead).collect();
+    for &i in &ready[1..] {
+        if wave.len() >= parallel.max(1) {
+            break;
+        }
+        if orders[i].files.is_empty() || keys(i).any(|f| taken.contains(&f)) {
+            continue;
+        }
+        taken.extend(keys(i));
+        wave.push(i);
+    }
+    Some(wave)
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct WorkOrder {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    files: Vec<String>,
+    /// 1-based numbers of orders that must finish first.
+    #[serde(default)]
+    depends_on: Vec<usize>,
+    #[serde(default)]
+    instructions: String,
+    #[serde(default)]
+    verify: String,
+}
+
+impl WorkOrder {
+    /// The full request a worker sees: its own order plus just enough of the
+    /// surrounding swarm to know what is not its job.
+    fn render(&self, idx: usize, titles: &[String], task: &str, alone: bool) -> String {
+        let mut out = format!(
+            "Work order {} of {}: {}\n",
+            idx + 1,
+            titles.len(),
+            self.title
+        );
+        if !self.files.is_empty() {
+            out.push_str(&format!("Files: {}\n", self.files.join(", ")));
+        }
+        out.push_str(&format!("\n{}\n", self.instructions.trim()));
+        if !alone || self.verify.trim().is_empty() {
+            out.push_str("\nDo not run the build or tests: other workers are changing other files, and the orchestrator verifies everything at the end. Make the edits, re-read the changed lines once to confirm them, then report.\n");
+        } else {
+            out.push_str(&format!("\nVerify with: `{}`\n", self.verify.trim()));
+        }
+        let others: Vec<String> = titles
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != idx)
+            .map(|(i, t)| format!("{}. {t}", i + 1))
+            .collect();
+        if !others.is_empty() {
+            out.push_str(&format!(
+                "\nDo only this work order and edit only its files. Other workers own the rest; do not do their part:\n{}\n",
+                others.join("\n")
+            ));
+        }
+        out.push_str(&format!("\nOverall goal (context only): {task}"));
+        out
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct SwarmPlan {
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    work_orders: Vec<WorkOrder>,
+    #[serde(default)]
+    final_verify: Option<String>,
+    /// Set when the orchestrator produced no usable plan and this is the fallback.
+    #[serde(skip)]
+    note: Option<String>,
+}
+
+fn parse_swarm_plan(raw: &str, max_orders: usize) -> std::result::Result<SwarmPlan, String> {
+    let json = extract_json_object(raw).ok_or("no JSON object in the reply")?;
+    let mut plan: SwarmPlan =
+        serde_json::from_str(json).map_err(|e| format!("invalid JSON: {e}"))?;
+    plan.work_orders
+        .retain(|o| !o.instructions.trim().is_empty());
+    if plan.work_orders.is_empty() {
+        return Err("no work order has instructions".to_string());
+    }
+    if plan.work_orders.len() > max_orders {
+        return Err(format!(
+            "{} work orders, the limit is {max_orders}",
+            plan.work_orders.len()
+        ));
+    }
+    for (i, order) in plan.work_orders.iter_mut().enumerate() {
+        if order.title.trim().is_empty() {
+            order.title = format!("work order {}", i + 1);
+        }
+    }
+    Ok(plan)
+}
+
+const GUARD_RETRY_CORRECTION: &str = "[System correction: your previous step was cut off by the thinking/timeout guard. Do not reason at length. Emit the next tool call now (or the final answer if the work is done).]";
+const EMPTY_RESPONSE_CORRECTION: &str = "[System correction: your last step produced no tool call and no answer (it may have hit the output limit). Do not reason at length. If work remains, emit the next tool call now - for a large new file, `write_file` a short skeleton first and add the rest with `edit_file`. If the task is complete, reply with the final summary.]";
+const DEGRADED_SCOUT_PREFIX: &str = "Scout could not finish";
+
+/// Per-turn record of tool calls for duplicate detection. A call is a duplicate only
+/// while nothing has been mutated (edit, write, state-changing shell command) since its
+/// last successful run, so `cargo check` -> `edit_file` -> `cargo check` re-runs for real.
+#[derive(Debug, Default)]
+struct ToolRunLedger {
+    /// Signature -> mutation epoch of its last successful run.
+    runs: HashMap<String, usize>,
+    epoch: usize,
+}
+
+impl ToolRunLedger {
+    fn is_duplicate(&self, sig: &str) -> bool {
+        self.runs.get(sig) == Some(&self.epoch)
+    }
+
+    fn record(&mut self, sig: String, is_error: bool, mutated: bool) {
+        if is_error {
+            // A failed or timed-out call may always be retried verbatim.
+            self.runs.remove(&sig);
+            return;
+        }
+        if mutated {
+            self.epoch += 1;
+        }
+        self.runs.insert(sig, self.epoch);
+    }
+
+    /// After compaction earlier output is no longer in context.
+    fn forget_all(&mut self) {
+        self.runs.clear();
+    }
+
+    fn forget_reads(&mut self) {
+        self.runs.retain(|sig, _| !sig.starts_with("read_file:"));
+    }
+}
+
+/// What a Builder turn has done so far, for pause messages that do not depend on the model.
+#[derive(Debug, Default)]
+struct TurnProgress {
+    modified_files: Vec<String>,
+    /// Last verification command and whether it passed.
+    last_verification: Option<(String, bool)>,
+    tool_steps: usize,
+    model_steps: usize,
+}
+
+impl TurnProgress {
+    fn record_modified(&mut self, path: &str) {
+        if !self.modified_files.iter().any(|p| p == path) {
+            self.modified_files.push(path.to_string());
+        }
+    }
+}
+
+fn render_pause_message(reason: &str, progress: &TurnProgress) -> String {
+    let modified = if progress.modified_files.is_empty() {
+        "No files were modified.".to_string()
+    } else {
+        format!(
+            "Modified: {}",
+            progress
+                .modified_files
+                .iter()
+                .map(|p| format!("`{p}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    let verification = match &progress.last_verification {
+        Some((cmd, true)) => format!("Last verification: `{cmd}` - passed"),
+        Some((cmd, false)) => format!("Last verification: `{cmd}` - FAILED"),
+        None => "No verification command was run.".to_string(),
+    };
+    format!(
+        "Paused: {reason}.\n\nProgress this turn ({} tool calls over {} model steps):\n- {modified}\n- {verification}\n\nChanges made so far are on disk. Reply `continue` to resume from here. If the local model keeps stalling, try `/compact`, a lower `/think`, closing other Ollama sessions, or `/cloud`.",
+        progress.tool_steps, progress.model_steps
+    )
+}
+
+fn degraded_scout_answer(reason: &str, evidence: &[String], last_notes: &str) -> String {
+    let mut out = format!(
+        "{DEGRADED_SCOUT_PREFIX}: {reason}. No final answer was synthesized; this is what was gathered before the failure.\n\n## Evidence gathered\n"
+    );
+    for item in evidence {
+        out.push_str(&format!("- {item}\n"));
+    }
+    if !last_notes.trim().is_empty() {
+        out.push_str(&format!(
+            "\n## Last notes from the model\n{}\n",
+            tail_chars(last_notes.trim(), 2_000)
+        ));
+    }
+    out.push_str("\nAsk again (optionally narrower) to continue from these files.");
+    out
+}
+
+fn is_guard_error(msg: &str) -> bool {
+    msg.contains("thinking guard") || msg.contains("step guard timeout")
+}
+
+fn short_error(err: &anyhow::Error) -> String {
+    collapse_inline(&format!("{err:#}"), 200)
+}
+
+fn head_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+fn tail_chars(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    let tail: String = s.chars().skip(count - max_chars).collect();
+    format!("[... {} earlier chars omitted]\n{tail}", count - max_chars)
+}
+
+const fn think_rank(level: ThinkLevel) -> u8 {
+    match level {
+        ThinkLevel::None => 0,
+        ThinkLevel::Minimal => 1,
+        ThinkLevel::Low => 2,
+        ThinkLevel::Medium => 3,
+        ThinkLevel::High => 4,
+        ThinkLevel::XHigh => 5,
+        ThinkLevel::Max => 6,
+    }
+}
+
+fn bash_command(args: &serde_json::Value) -> Option<&str> {
+    args.get("command").and_then(serde_json::Value::as_str)
+}
+
+/// Single read-only git/gh inspection commands: "productive" for the shell-loop
+/// guard, but they change nothing, so repeating them is still a duplicate.
+fn is_read_only_vcs_command(cmd: &str) -> bool {
+    let lower = cmd.trim().to_ascii_lowercase();
+    if lower.contains("&&") || lower.contains(';') || lower.contains('>') || lower.contains("<<") {
+        return false;
+    }
+    [
+        "git status",
+        "git diff",
+        "git log",
+        "git show",
+        "git rev-parse",
+        "git ls-files",
+        "git blame",
+        "git branch --show-current",
+        "gh pr view",
+        "gh pr list",
+        "gh pr checks",
+        "gh pr status",
+        "gh pr diff",
+        "gh run view",
+        "gh run list",
+    ]
+    .iter()
+    .any(|p| lower.starts_with(p))
+}
+
+/// Edit-type verbs only: `run`, `build`, `save`, `continue` and similar route to the
+/// Builder but do not by themselves ask for file edits.
+fn is_edit_request(lower: &str) -> bool {
+    let question_prefixes = [
+        "how ",
+        "what ",
+        "what's ",
+        "whats ",
+        "why ",
+        "where ",
+        "which ",
+        "who ",
+        "when ",
+        "did ",
+        "does ",
+        "is ",
+        "are ",
+        "was ",
+        "were ",
+        "explain",
+        "describe",
+        "summarize",
+        "show me",
+        "tell me",
+    ];
+    if question_prefixes.iter().any(|p| lower.starts_with(p)) {
+        return false;
+    }
+    let edit_verbs = [
+        "edit",
+        "fix",
+        "fixes",
+        "fixing",
+        "implement",
+        "add",
+        "create",
+        "write",
+        "update",
+        "modify",
+        "refactor",
+        "change",
+        "remove",
+        "delete",
+        "rename",
+        "replace",
+        "patch",
+        "port",
+        "migrate",
+    ];
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .any(|w| edit_verbs.contains(&w))
+        || ["wire up", "clean up", "make a change"]
+            .iter()
+            .any(|phrase| lower.contains(phrase))
+}
+
+/// Sticky swarm mode takes every edit request, including ones that open with a verb
+/// too ambiguous for the Builder's edit pressure (`make X do Y`, `support ...`).
+fn is_swarm_edit_request(lower: &str) -> bool {
+    if is_edit_request(lower) {
+        return true;
+    }
+    let mut words = lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .skip_while(|w| matches!(*w, "please" | "kindly" | "now" | "then" | "also" | "let's"));
+    let (first, second) = (words.next(), words.next());
+    if first == Some("make") && matches!(second, Some("sure" | "certain")) {
+        return false;
+    }
+    first.is_some_and(|verb| {
+        matches!(
+            verb,
+            "make"
+                | "support"
+                | "extend"
+                | "introduce"
+                | "move"
+                | "convert"
+                | "extract"
+                | "split"
+                | "wire"
+                | "hook"
+                | "improve"
+                | "simplify"
+                | "inline"
+                | "handle"
+                | "allow"
+                | "expose"
+                | "enable"
+                | "disable"
+                | "switch"
+                | "bump"
+                | "drop"
+                | "optimize"
+                | "optimise"
+                | "deduplicate"
+                | "reorder"
+        )
+    })
+}
+
+fn is_bare_resume_reply(lower: &str) -> bool {
+    let clean = lower.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    matches!(
+        clean,
+        "continue" | "resume" | "proceed" | "keep going" | "go on" | "go ahead" | "finish"
+    )
+}
+
+/// Removes every `<tag ...>...</tag>` block from `text`. Returns `None` when there is none.
+fn strip_tagged_block(text: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut removed = false;
+    while let Some(start) = rest.find(&open) {
+        let Some(end_rel) = rest[start..].find(&close) else {
+            break;
+        };
+        out.push_str(rest[..start].trim_end());
+        rest = &rest[start + end_rel + close.len()..];
+        removed = true;
+    }
+    if !removed {
+        return None;
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// Hard context tier, used only near `num_ctx` where Ollama would otherwise silently
+/// drop the oldest messages. Index-stable (messages map 1:1): elides bulky
+/// `write_file`/`edit_file` arguments in old assistant tool calls and strips per-turn
+/// scaffolding blocks from user messages of earlier turns. Returns the number of
+/// messages changed.
+fn trim_context_hard(history: &mut [Message], turn_start_idx: usize) -> usize {
+    const KEEP_RECENT: usize = 8;
+    const MAX_ARG_CHARS: usize = 400;
+    let recent_from = history.len().saturating_sub(KEEP_RECENT);
+    let mut changed = 0usize;
+    for (idx, msg) in history.iter_mut().enumerate() {
+        let mut touched = false;
+        if msg.role == Role::User && idx < turn_start_idx {
+            for tag in [
+                "execution_spec",
+                "cached_exploration",
+                "relevant_cached_symbols",
+                "active_skill",
+                "sageox_consult_hits",
+            ] {
+                if let Some(stripped) = strip_tagged_block(&msg.content, tag) {
+                    msg.content = stripped;
+                    touched = true;
+                }
+            }
+        }
+        if msg.role == Role::Assistant && idx < recent_from {
+            for tc in &mut msg.tool_calls {
+                if !matches!(tc.name.as_str(), "edit_file" | "write_file") {
+                    continue;
+                }
+                let Some(obj) = tc.arguments.as_object_mut() else {
+                    continue;
+                };
+                for key in ["content", "replacement", "target"] {
+                    let Some(len) = obj
+                        .get(key)
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::len)
+                    else {
+                        continue;
+                    };
+                    if len > MAX_ARG_CHARS {
+                        obj.insert(
+                            key.to_string(),
+                            serde_json::Value::String(format!(
+                                "[elided {len} bytes - already applied; read_file the path for current content]"
+                            )),
+                        );
+                        touched = true;
+                    }
+                }
+            }
+        }
+        if touched {
+            changed += 1;
+        }
+    }
+    changed
+}
+
+/// Normalises `history[start..]` after a turn ended without a final answer
+/// (interrupt or error). Returns the closing note to append, or `None` when the
+/// turn was dropped or was already complete.
+fn settle_unfinished_messages(
+    history: &mut Vec<Message>,
+    start: usize,
+    cause: &str,
+) -> Option<Message> {
+    if start >= history.len() {
+        return None;
+    }
+    let completed_steps = history[start..]
+        .iter()
+        .filter(|m| m.role == Role::Tool)
+        .count();
+    if completed_steps == 0 {
+        // Nothing ran: forget the request so it is not seen as pending next turn.
+        history.truncate(start);
+        return None;
+    }
+    if history
+        .last()
+        .is_some_and(|m| m.role == Role::Assistant && m.tool_calls.is_empty())
+    {
+        return None;
+    }
+
+    // Every assistant tool call needs a result or the next request is malformed.
+    if let Some(call_idx) = history.iter().rposition(|m| !m.tool_calls.is_empty()) {
+        if call_idx >= start {
+            let answered = history[call_idx + 1..]
+                .iter()
+                .take_while(|m| m.role == Role::Tool)
+                .count();
+            let calls = history[call_idx].tool_calls.clone();
+            if answered == 0 {
+                history.truncate(call_idx);
+            } else if answered < calls.len() {
+                let insert_at = call_idx + 1 + answered;
+                for (offset, tc) in calls[answered..].iter().enumerate() {
+                    history.insert(
+                        insert_at + offset,
+                        Message::tool_result(
+                            &tc.id,
+                            &tc.name,
+                            "[No result: the turn ended before this tool call finished.]",
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    let mut modified: Vec<String> = Vec::new();
+    let mut idx = start;
+    while idx < history.len() {
+        let calls = &history[idx].tool_calls;
+        for (offset, tc) in calls.iter().enumerate() {
+            let succeeded = history
+                .get(idx + 1 + offset)
+                .is_some_and(|m| m.role == Role::Tool && !m.content.starts_with("ERROR"));
+            if succeeded && matches!(tc.name.as_str(), "edit_file" | "write_file") {
+                if let Some(path) = tc.arguments.get("path").and_then(|v| v.as_str()) {
+                    if !modified.iter().any(|p| p == path) {
+                        modified.push(path.to_string());
+                    }
+                }
+            }
+        }
+        idx += 1;
+    }
+    let files = if modified.is_empty() {
+        "No files were modified with edit_file/write_file".to_string()
+    } else {
+        format!("Files modified: {}", modified.join(", "))
+    };
+    Some(Message::assistant(
+        format!(
+            "[Turn {cause} after {completed_steps} completed tool call(s). {files}. Nothing was rolled back: completed edits and commands remain in effect. Waiting for the user's next instruction; if asked to continue, re-read a modified file before editing it again.]"
+        ),
+        Vec::new(),
+    ))
 }
 
 fn summarize_tool_call(tc: &ToolCall) -> String {
@@ -1691,45 +3883,41 @@ struct RawPlanPayload {
     implementation_notes: Option<String>,
 }
 
-fn parse_plan_spec(topic: &str, raw: &str) -> PlanSpec {
-    let json_slice = extract_json_object(raw).unwrap_or(raw);
-    if let Ok(parsed) = serde_json::from_str::<RawPlanPayload>(json_slice) {
-        let title = parsed.title.unwrap_or_else(|| topic.to_string());
-        let steps = if parsed.steps.is_empty() {
-            vec!["Implement requested changes and verify with tests.".to_string()]
-        } else {
-            parsed.steps
-        };
-        return PlanSpec {
-            slug: slugify(&title),
-            title,
-            summary: parsed.summary.unwrap_or_else(|| topic.to_string()),
-            conclusion: parsed
-                .conclusion
-                .unwrap_or_else(|| "Proceed with incremental implementation.".to_string()),
-            biggest_risk: parsed.biggest_risk.unwrap_or_else(|| {
-                "Regression in adjacent callers; mitigate via unit tests.".to_string()
-            }),
-            files: parsed.files,
-            steps,
-            implementation_notes: parsed.implementation_notes.unwrap_or_default(),
-        };
+/// Parses the Architect's JSON plan. Empty, truncated or non-JSON output is an
+/// error so a placeholder plan is never saved or shared.
+fn parse_plan_spec(topic: &str, raw: &str) -> Result<PlanSpec> {
+    if raw.trim().is_empty() {
+        anyhow::bail!("the model returned no plan text");
     }
-
-    PlanSpec {
-        slug: slugify(topic),
-        title: topic.to_string(),
-        summary: raw.lines().take(3).collect::<Vec<_>>().join(" "),
-        conclusion: "Execute phased implementation and verify.".to_string(),
-        biggest_risk: "Verify edge cases with automated tests.".to_string(),
-        files: Vec::new(),
-        steps: vec![
-            "Inspect target modules and callers".to_string(),
-            "Implement core logic".to_string(),
-            "Run test suite and lint checks".to_string(),
-        ],
-        implementation_notes: raw.to_string(),
+    let json_slice = extract_json_object(raw).context("no JSON object in the reply")?;
+    let parsed = serde_json::from_str::<RawPlanPayload>(json_slice)
+        .map_err(|err| anyhow::anyhow!("plan JSON is invalid or truncated: {err}"))?;
+    let steps: Vec<String> = parsed
+        .steps
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    if steps.is_empty() {
+        anyhow::bail!("plan JSON has no `steps`");
     }
+    let title = parsed
+        .title
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| topic.to_string());
+    Ok(PlanSpec {
+        slug: slugify(&title),
+        title,
+        summary: parsed.summary.unwrap_or_else(|| topic.to_string()),
+        conclusion: parsed
+            .conclusion
+            .unwrap_or_else(|| "Proceed with incremental implementation.".to_string()),
+        biggest_risk: parsed.biggest_risk.unwrap_or_else(|| {
+            "Regression in adjacent callers; mitigate via unit tests.".to_string()
+        }),
+        files: parsed.files,
+        steps,
+        implementation_notes: parsed.implementation_notes.unwrap_or_default(),
+    })
 }
 
 fn extract_json_object(raw: &str) -> Option<&str> {
@@ -2078,6 +4266,8 @@ fn is_user_confirmation_reply(user_input: &str, prev_assistant: Option<&str>) ->
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     #[test]
@@ -2279,5 +4469,954 @@ mod tests {
         assert!(!looks_like_confirmation_request(
             "Done! I implemented `/resume` and verified `cargo test`."
         ));
+    }
+
+    fn call(id: &str, name: &str, args: serde_json::Value) -> ToolCall {
+        ToolCall {
+            id: id.to_string(),
+            name: name.to_string(),
+            arguments: args,
+        }
+    }
+
+    #[test]
+    fn tool_ledger_reruns_verification_after_an_edit_and_after_a_failure() {
+        let check = "bash:{\"command\":\"cargo check -p x\"}".to_string();
+        let read = "read_file:{\"path\":\"a.rs\"}".to_string();
+        let mut ledger = ToolRunLedger::default();
+
+        assert!(!ledger.is_duplicate(&check));
+        ledger.record(check.clone(), false, false);
+        ledger.record(read.clone(), false, false);
+        // Nothing changed since: a repeat is a real duplicate.
+        assert!(ledger.is_duplicate(&check));
+        assert!(ledger.is_duplicate(&read));
+
+        // An edit invalidates every earlier result.
+        ledger.record("edit_file:{}".to_string(), false, true);
+        assert!(!ledger.is_duplicate(&check));
+        assert!(!ledger.is_duplicate(&read));
+
+        // A failed (or timed-out) call can always be retried verbatim.
+        ledger.record(check.clone(), false, false);
+        ledger.record(check.clone(), true, false);
+        assert!(!ledger.is_duplicate(&check));
+
+        // Compaction removes output from context, so nothing is "already there".
+        ledger.record(read.clone(), false, false);
+        ledger.record(check.clone(), false, false);
+        ledger.forget_reads();
+        assert!(!ledger.is_duplicate(&read));
+        assert!(ledger.is_duplicate(&check));
+        ledger.forget_all();
+        assert!(!ledger.is_duplicate(&check));
+    }
+
+    #[test]
+    fn classifies_verification_and_read_only_shell_commands() {
+        assert!(is_verification_command("cd crates && cargo test -p x"));
+        assert!(is_verification_command("pnpm run test:unit"));
+        assert!(is_verification_command(
+            "RUST_BACKTRACE=1 cargo nextest run"
+        ));
+        assert!(!is_verification_command("git status"));
+        assert!(!is_verification_command("grep \"cargo test\" README.md"));
+        assert!(is_verification_command("python3 -m unittest -q"));
+        assert!(is_read_only_vcs_command("git status --short"));
+        assert!(is_read_only_vcs_command("git diff HEAD~1 | head -50"));
+        assert!(!is_read_only_vcs_command("git add -A && git status"));
+        assert!(!is_read_only_vcs_command("git commit -m x"));
+        assert!(!is_read_only_vcs_command("git diff > /tmp/patch"));
+    }
+
+    #[test]
+    fn edit_pressure_only_applies_to_edit_requests() {
+        assert!(is_edit_request("fix the failing test in plan.rs"));
+        assert!(is_edit_request("can you add a retry to the scout loop?"));
+        assert!(is_edit_request("wire up the new flag"));
+        assert!(!is_edit_request("how does the build work?"));
+        assert!(!is_edit_request("did you add the test?"));
+        assert!(!is_edit_request("run the tests"));
+        assert!(!is_edit_request("commit and push"));
+        assert!(is_bare_resume_reply("continue"));
+        assert!(is_bare_resume_reply(
+            "Go ahead.".to_ascii_lowercase().as_str()
+        ));
+        assert!(!is_bare_resume_reply("continue with the docs instead"));
+        assert!(EDIT_EXECUTION_SPEC.contains("</execution_spec>"));
+        assert!(NEUTRAL_EXECUTION_SPEC.contains("Do not edit files"));
+    }
+
+    #[test]
+    fn swarm_plan_parser_keeps_usable_orders_and_rejects_the_rest() {
+        let plan = parse_swarm_plan(
+            "```json\n{\"summary\":\"s\",\"work_orders\":[{\"title\":\"\",\"files\":[\"a.rs\"],\"instructions\":\"edit a\",\"verify\":\"\"},{\"title\":\"empty\",\"instructions\":\"  \"}],\"final_verify\":\"cargo test\"}\n```",
+            6,
+        )
+        .unwrap();
+        assert_eq!(plan.work_orders.len(), 1);
+        assert_eq!(plan.work_orders[0].title, "work order 1");
+        assert_eq!(plan.final_verify.as_deref(), Some("cargo test"));
+
+        assert!(parse_swarm_plan("I will split this into steps.", 6).is_err());
+        assert!(parse_swarm_plan("{\"work_orders\":[]}", 6).is_err());
+        let two = "{\"work_orders\":[{\"instructions\":\"a\"},{\"instructions\":\"b\"}]}";
+        assert!(parse_swarm_plan(two, 1).is_err());
+
+        let rendered =
+            plan.work_orders[0].render(0, &["one".into(), "two".into()], "the goal", true);
+        assert!(rendered.contains("Work order 1 of 2"));
+        assert!(rendered.contains("Do not run the build or tests"));
+        assert!(rendered.contains("2. two"));
+        assert!(!rendered.contains("1. one"));
+    }
+
+    #[test]
+    fn diagnosis_tasks_get_a_scout_and_known_changes_do_not() {
+        assert!(needs_investigation(
+            "`cargo test` is failing. Find the bug and fix it."
+        ));
+        assert!(needs_investigation(
+            "Why does the parser drop the last line?"
+        ));
+        assert!(!needs_investigation(
+            "Add an optional fourth CSV column `category`; five fields are still a WrongFieldCount error."
+        ));
+        assert!(!needs_investigation(
+            "Rename `Store::len` to `Store::count` everywhere."
+        ));
+    }
+
+    #[test]
+    fn swarm_waves_group_disjoint_orders_and_respect_dependencies() {
+        let order = |files: &[&str], deps: &[usize]| WorkOrder {
+            title: "t".into(),
+            files: files.iter().map(|f| (*f).to_string()).collect(),
+            depends_on: deps.to_vec(),
+            instructions: "i".into(),
+            verify: String::new(),
+        };
+        let orders = vec![
+            order(&["a.rs"], &[]),
+            order(&["b.rs"], &[]),
+            order(&["a.rs"], &[]),
+            order(&["tests.rs"], &[1, 2]),
+            order(&[], &[]),
+        ];
+        let mut done: Vec<Option<String>> = vec![None; orders.len()];
+        assert_eq!(next_swarm_wave(&orders, &done, 4), Some(vec![0, 1]));
+        assert_eq!(next_swarm_wave(&orders, &done, 1), Some(vec![0]));
+        done[0] = Some("ok".into());
+        done[1] = Some("ok".into());
+        // Same file as a finished order is fine; the dependent order is now ready too.
+        assert_eq!(next_swarm_wave(&orders, &done, 4), Some(vec![2, 3]));
+        done[2] = Some("ok".into());
+        done[3] = Some("ok".into());
+        assert_eq!(next_swarm_wave(&orders, &done, 4), Some(vec![4]));
+        done[4] = Some("ok".into());
+        assert_eq!(next_swarm_wave(&orders, &done, 4), None);
+
+        // A dependency cycle or an out-of-range number never deadlocks.
+        let cyclic = vec![order(&["a.rs"], &[2]), order(&["b.rs"], &[1])];
+        assert_eq!(next_swarm_wave(&cyclic, &[None, None], 4), Some(vec![0]));
+        let bad = vec![order(&["a.rs"], &[9])];
+        assert_eq!(next_swarm_wave(&bad, &[None], 4), Some(vec![0]));
+
+        // Two spellings of one path are one file.
+        let root = std::path::Path::new("/repo");
+        let spelled = |raw: &str| order(&[clean_order_file(root, raw).as_str()], &[]);
+        let same = vec![
+            spelled("./src/math.rs"),
+            spelled(" src/math.rs "),
+            spelled("/repo/src/./math.rs"),
+            spelled("src/util/../math.rs"),
+            spelled("src/text.rs"),
+        ];
+        assert_eq!(same[0].files, vec!["src/math.rs".to_string()]);
+        assert_eq!(next_swarm_wave(&same, &vec![None; 5], 4), Some(vec![0, 4]));
+    }
+
+    #[test]
+    fn swarm_verification_is_judged_by_exit_status() {
+        assert!(bash_outcome_succeeded("exit_code: 0\nstdout:\nok\n", false));
+        assert!(bash_outcome_succeeded(
+            "exit_code: 141 (a pipeline stage was cut off by SIGPIPE)\n",
+            false
+        ));
+        // Not flagged by the bash tool, because `unittest` is not on its build/test list.
+        assert!(!bash_outcome_succeeded(
+            "exit_code: 1\nstderr:\nFAILED (failures=1)\n",
+            false
+        ));
+        assert!(!bash_outcome_succeeded("exit_code: 10\n", false));
+        assert!(!bash_outcome_succeeded(
+            "exit_code: timeout (killed after 5s)\n",
+            true
+        ));
+        assert!(!bash_outcome_succeeded("ERROR: command blocked", false));
+    }
+
+    #[test]
+    fn guard_retries_are_not_raised_back_by_the_think_floor() {
+        assert_eq!(builder_think_floor(0, 0, false), None);
+        assert_eq!(builder_think_floor(1, 0, false), Some(ThinkLevel::Medium));
+        assert_eq!(builder_think_floor(2, 0, false), Some(ThinkLevel::High));
+        assert_eq!(builder_think_floor(0, 3, false), Some(ThinkLevel::High));
+        assert_eq!(builder_think_floor(2, 3, true), None);
+        assert_eq!(think_one_above(ThinkLevel::Low), ThinkLevel::Medium);
+        assert_eq!(think_one_above(ThinkLevel::XHigh), ThinkLevel::XHigh);
+    }
+
+    #[test]
+    fn sticky_swarm_takes_edit_requests_that_open_with_a_plain_verb() {
+        assert!(is_swarm_edit_request("make word_count skip empty tokens"));
+        assert!(is_swarm_edit_request(
+            "please extend the parser to accept tabs"
+        ));
+        assert!(is_swarm_edit_request("fix the off-by-one in pager.rs"));
+        assert!(!is_swarm_edit_request("make sure the tests pass"));
+        assert!(!is_swarm_edit_request("run the tests"));
+        assert!(!is_swarm_edit_request("commit and push"));
+        assert!(!is_swarm_edit_request("how does move_cursor work?"));
+    }
+
+    #[test]
+    fn an_interrupted_swarm_is_closed_with_what_its_workers_did() {
+        let mut flight = SwarmInFlight {
+            user_input: "/swarm add sub".into(),
+            ..SwarmInFlight::default()
+        };
+        assert_eq!(flight.interrupt_note(), None);
+        flight.workers_started = 2;
+        flight.finished.push("1. add sub - Done".into());
+        flight.edited.push("src/math.rs".into());
+        let note = flight.interrupt_note().unwrap();
+        assert!(note.contains("Nothing was rolled back"), "{note}");
+        assert!(note.contains("1. add sub - Done"), "{note}");
+        assert!(
+            note.contains("1 worker(s) were stopped mid-order"),
+            "{note}"
+        );
+        assert!(note.contains("Files modified: src/math.rs"), "{note}");
+    }
+
+    #[tokio::test]
+    async fn swarm_requests_come_from_the_command_the_override_or_a_sticky_mode() {
+        let (mut orch, root) = orchestrator_against("http://127.0.0.1:9", "swarm-request").await;
+        let task = |t: &str| SwarmRequest::Task(t.to_string());
+        assert_eq!(
+            orch.take_swarm_request("/swarm add a flag"),
+            task("add a flag")
+        );
+        assert_eq!(orch.take_swarm_request("/swarm"), SwarmRequest::MissingTask);
+        assert_eq!(
+            orch.take_swarm_request("/swarm   "),
+            SwarmRequest::MissingTask
+        );
+        assert_eq!(orch.take_swarm_request("/swarmish thing"), SwarmRequest::No);
+        assert_eq!(orch.take_swarm_request("add a flag"), SwarmRequest::No);
+
+        orch.next_turn_override = Some(TaskRouteKind::Swarm);
+        assert_eq!(orch.take_swarm_request("add a flag"), task("add a flag"));
+        assert_eq!(orch.next_turn_override, None);
+
+        // `/mode swarm` then `/swarm <task>` is one swarm turn; the override is spent.
+        orch.next_turn_override = Some(TaskRouteKind::Swarm);
+        assert_eq!(orch.take_swarm_request("/swarm fix x"), task("fix x"));
+        assert_eq!(orch.next_turn_override, None);
+
+        orch.session_mode = Some(TaskRouteKind::Swarm);
+        assert!(matches!(
+            orch.take_swarm_request("fix the failing test in src/lib.rs"),
+            SwarmRequest::Task(_)
+        ));
+        assert!(matches!(
+            orch.take_swarm_request(
+                "Make word_count in src/text.rs skip tokens that contain no letters, and cover it with a unit test."
+            ),
+            SwarmRequest::Task(_)
+        ));
+        assert_eq!(
+            orch.take_swarm_request("where is the parser defined?"),
+            SwarmRequest::No
+        );
+        assert_eq!(orch.take_swarm_request("/plan something"), SwarmRequest::No);
+
+        // A bare `/swarm` is a usage error, not a prompt for the Builder.
+        let before = orch.history.len();
+        let err = orch.run_turn("/swarm").await.unwrap_err();
+        assert!(format!("{err:#}").contains("usage: /swarm <task>"));
+        assert_eq!(orch.history.len(), before);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn plan_parser_rejects_empty_prose_and_truncated_output() {
+        assert!(parse_plan_spec("topic", "   ").is_err());
+        assert!(parse_plan_spec("topic", "Here is my plan: first inspect things.").is_err());
+        // Cut off by the output cap mid-object.
+        assert!(parse_plan_spec(
+            "topic",
+            "{\"title\": \"Cache\", \"steps\": [\"a.rs - foo (lines 1-9): do x"
+        )
+        .is_err());
+        assert!(parse_plan_spec("topic", "{\"title\": \"Cache\", \"steps\": []}").is_err());
+
+        let ok = parse_plan_spec(
+            "topic",
+            "```json\n{\"title\": \"Add cache\", \"files\": [\"a.rs\"], \"steps\": [\"a.rs - foo: change - verify: cargo check -p a\"]}\n```",
+        )
+        .unwrap();
+        assert_eq!(ok.title, "Add cache");
+        assert_eq!(ok.steps.len(), 1);
+        assert_eq!(ok.files, vec!["a.rs".to_string()]);
+    }
+
+    #[test]
+    fn pause_message_reports_progress_without_a_model() {
+        let mut progress = TurnProgress {
+            tool_steps: 7,
+            model_steps: 5,
+            ..TurnProgress::default()
+        };
+        progress.record_modified("crates/a/src/lib.rs");
+        progress.record_modified("crates/a/src/lib.rs");
+        progress.last_verification = Some(("cargo check -p a".to_string(), false));
+        let msg = render_pause_message(GUARD_STUCK_REASON, &progress);
+        assert!(msg.starts_with("Paused: local model hit the thinking/timeout guard"));
+        assert_eq!(msg.matches("crates/a/src/lib.rs").count(), 1);
+        assert!(msg.contains("`cargo check -p a` - FAILED"));
+        assert!(msg.contains("7 tool calls over 5 model steps"));
+
+        let idle = render_pause_message("tool step limit reached", &TurnProgress::default());
+        assert!(idle.contains("No files were modified."));
+        assert!(idle.contains("No verification command was run."));
+    }
+
+    #[test]
+    fn degraded_scout_answer_keeps_gathered_evidence() {
+        let ans = degraded_scout_answer(
+            "Ollama stream exceeded step guard timeout",
+            &["read_file crates/a/src/lib.rs:10-60".to_string()],
+            "The router lives in lib.rs",
+        );
+        assert!(ans.starts_with(DEGRADED_SCOUT_PREFIX));
+        assert!(ans.contains("read_file crates/a/src/lib.rs:10-60"));
+        assert!(ans.contains("The router lives in lib.rs"));
+        assert!(is_guard_error("Ollama stream exceeded step guard timeout"));
+        assert!(!is_guard_error("Ollama returned 500: boom"));
+    }
+
+    #[test]
+    fn tail_chars_is_char_boundary_safe() {
+        let s = "héllo wörld ✓✓✓";
+        assert_eq!(tail_chars(s, 100), s);
+        let cut = tail_chars(s, 3);
+        assert!(cut.ends_with("✓✓✓"));
+        assert!(cut.contains("earlier chars omitted"));
+        assert_eq!(head_chars(s, 2), "hé");
+    }
+
+    #[test]
+    fn hard_trim_elides_old_edit_payloads_and_earlier_turn_scaffolding() {
+        let big = "x".repeat(5_000);
+        let mut history = vec![
+            Message::system("sys"),
+            Message::user(format!(
+                "old request\n\n<relevant_cached_symbols>\nfoo\n</relevant_cached_symbols>{EDIT_EXECUTION_SPEC}"
+            )),
+            Message::assistant(
+                "",
+                vec![call(
+                    "c1",
+                    "write_file",
+                    serde_json::json!({"path": "a.rs", "content": big}),
+                )],
+            ),
+            Message::tool_result("c1", "write_file", "ok"),
+            Message::assistant("done", vec![]),
+            Message::user(format!("current request{EDIT_EXECUTION_SPEC}")),
+        ];
+        for i in 0..5 {
+            history.push(Message::assistant(
+                "",
+                vec![call(
+                    &format!("r{i}"),
+                    "edit_file",
+                    serde_json::json!({"path": "b.rs", "target": "t", "replacement": big}),
+                )],
+            ));
+            history.push(Message::tool_result(format!("r{i}"), "edit_file", "ok"));
+        }
+        let len_before = history.len();
+        let before = estimate_history_tokens(&history);
+
+        let changed = trim_context_hard(&mut history, 5);
+
+        assert_eq!(history.len(), len_before, "must stay index-stable");
+        assert!(changed >= 3);
+        assert!(estimate_history_tokens(&history) < before);
+        assert_eq!(history[1].content, "old request");
+        // The current turn's request keeps its spec.
+        assert!(history[5].content.contains("<execution_spec>"));
+        let old_write = history[2].tool_calls[0].arguments["content"]
+            .as_str()
+            .unwrap();
+        assert!(old_write.starts_with("[elided 5000 bytes"));
+        assert_eq!(history[2].tool_calls[0].arguments["path"], "a.rs");
+        // The most recent tool calls are left verbatim.
+        let last_call = &history[len_before - 2].tool_calls[0];
+        assert_eq!(
+            last_call.arguments["replacement"].as_str().unwrap().len(),
+            5_000
+        );
+
+        assert_eq!(strip_tagged_block("no tags here", "execution_spec"), None);
+        assert_eq!(
+            strip_tagged_block(
+                "a\n<active_skill name=\"x\">\nbody\n</active_skill>\n\nb",
+                "active_skill"
+            )
+            .as_deref(),
+            Some("a\n\nb")
+        );
+    }
+
+    #[test]
+    fn unfinished_turn_keeps_completed_steps_and_closes_open_tool_calls() {
+        let mut history = vec![
+            Message::system("sys"),
+            Message::user("fix a.rs and b.rs"),
+            Message::assistant(
+                "",
+                vec![call("c1", "edit_file", serde_json::json!({"path": "a.rs"}))],
+            ),
+            Message::tool_result("c1", "edit_file", "Edited a.rs"),
+            Message::assistant(
+                "",
+                vec![
+                    call("c2", "edit_file", serde_json::json!({"path": "b.rs"})),
+                    call("c3", "edit_file", serde_json::json!({"path": "c.rs"})),
+                    call("c4", "bash", serde_json::json!({"command": "cargo check"})),
+                ],
+            ),
+            Message::tool_result("c2", "edit_file", "ERROR: `target` snippet not found"),
+            Message::tool_result("c3", "edit_file", "Edited c.rs"),
+        ];
+
+        let note = settle_unfinished_messages(&mut history, 1, "interrupted by the user").unwrap();
+
+        // The request and both completed steps survive; the unanswered call gets a result.
+        assert_eq!(history[1].content, "fix a.rs and b.rs");
+        assert_eq!(history.len(), 8);
+        assert_eq!(history[7].role, Role::Tool);
+        assert_eq!(history[7].tool_call_id.as_deref(), Some("c4"));
+        assert!(note.content.contains("interrupted by the user"));
+        assert!(note.content.contains("a.rs, c.rs"));
+        assert!(!note.content.contains("b.rs"));
+        assert!(note.tool_calls.is_empty());
+
+        // A trailing assistant message whose calls never ran is dropped.
+        let mut history = vec![
+            Message::system("sys"),
+            Message::user("go"),
+            Message::assistant(
+                "",
+                vec![call("c1", "read_file", serde_json::json!({"path": "a.rs"}))],
+            ),
+            Message::tool_result("c1", "read_file", "File: a.rs"),
+            Message::assistant(
+                "",
+                vec![call("c2", "bash", serde_json::json!({"command": "ls"}))],
+            ),
+        ];
+        let note = settle_unfinished_messages(&mut history, 1, "aborted by an error (boom)");
+        assert_eq!(history.len(), 4);
+        assert!(note.unwrap().content.contains("No files were modified"));
+
+        // Nothing completed: the request is forgotten entirely.
+        let mut history = vec![Message::system("sys"), Message::user("go")];
+        assert!(settle_unfinished_messages(&mut history, 1, "interrupted by the user").is_none());
+        assert_eq!(history.len(), 1);
+
+        // A finished turn is left alone.
+        let mut history = vec![
+            Message::system("sys"),
+            Message::user("go"),
+            Message::assistant(
+                "",
+                vec![call("c1", "read_file", serde_json::json!({"path": "a.rs"}))],
+            ),
+            Message::tool_result("c1", "read_file", "File: a.rs"),
+            Message::assistant("Done: nothing to change", vec![]),
+        ];
+        assert!(settle_unfinished_messages(&mut history, 1, "interrupted by the user").is_none());
+        assert_eq!(history.len(), 5);
+    }
+
+    struct RecordingSink(std::sync::Mutex<Vec<TurnEvent>>);
+
+    impl EventSink for RecordingSink {
+        fn on_event(&self, event: TurnEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    #[test]
+    fn plan_progress_sink_hides_json_but_reports_progress() {
+        let rec = RecordingSink(std::sync::Mutex::new(Vec::new()));
+        let sink = PlanProgressSink {
+            inner: &rec,
+            role_label: "Architect",
+            chars: AtomicUsize::new(0),
+        };
+        sink.on_event(TurnEvent::ThinkingDelta("hmm".to_string()));
+        for _ in 0..7 {
+            sink.on_event(TurnEvent::ContentDelta("y".repeat(1_000)));
+        }
+        let events = rec.0.lock().unwrap();
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, TurnEvent::ContentDelta(_))));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, TurnEvent::ThinkingDelta(_)))
+                .count(),
+            1
+        );
+        let phases: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                TurnEvent::PhaseStarted { label } => Some(label.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(phases.len(), 2);
+        assert!(phases[0].contains("Architect drafting plan (~3k chars"));
+    }
+
+    #[tokio::test]
+    async fn ox_telemetry_jobs_run_in_order_off_the_turn_path_and_flush_on_finalize() {
+        let tmp = std::env::temp_dir().join(format!(
+            "devcode-router-telemetry-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let ox = OxRuntime::detect(&tmp, false).await;
+        let orch = HybridOrchestrator::initialize(DevcodeConfig::default(), ox)
+            .await
+            .unwrap();
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let queued_at = Instant::now();
+        for i in 0..3u64 {
+            let seen = std::sync::Arc::clone(&seen);
+            orch.queue_ox_job(async move {
+                // Later jobs are quicker, so only chaining keeps them in order.
+                tokio::time::sleep(Duration::from_millis(60 - i * 25)).await;
+                seen.lock().unwrap().push(i);
+            });
+        }
+        assert!(
+            queued_at.elapsed() < Duration::from_millis(40),
+            "queueing must not wait for the jobs"
+        );
+        assert!(seen.lock().unwrap().is_empty());
+
+        let _ = orch.finalize_session().await;
+        assert_eq!(*seen.lock().unwrap(), vec![0, 1, 2]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Minimal fake Ollama: answers each `/api/chat` request with the next scripted
+    /// `(status, body)` and counts requests served.
+    async fn serve_fake_ollama(
+        script: Vec<(u16, String)>,
+    ) -> (String, std::sync::Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&served);
+        tokio::spawn(async move {
+            for (status, body) in script {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 8192];
+                while let Ok(n) = stream.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+                    let body_len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if buf.len() >= head_end + 4 + body_len {
+                        break;
+                    }
+                }
+                counter.fetch_add(1, Ordering::SeqCst);
+                let reply = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), served)
+    }
+
+    fn ollama_reply(message: serde_json::Value) -> (u16, String) {
+        let first = serde_json::json!({"model": "fake", "message": message, "done": false});
+        let last = serde_json::json!({
+            "model": "fake",
+            "message": {"role": "assistant", "content": ""},
+            "done": true,
+            "done_reason": "stop",
+            "prompt_eval_count": 10,
+            "eval_count": 5
+        });
+        (200, format!("{first}\n{last}\n"))
+    }
+
+    fn ollama_tool_call(name: &str, args: serde_json::Value) -> (u16, String) {
+        ollama_reply(serde_json::json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"function": {"name": name, "arguments": args}}]
+        }))
+    }
+
+    async fn orchestrator_against(base_url: &str, tag: &str) -> (HybridOrchestrator, PathBuf) {
+        let tmp = std::env::temp_dir().join(format!("devcode-router-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = DevcodeConfig {
+            ollama_base_url: base_url.to_string(),
+            sandbox_bash: false,
+            auto_worktree: false,
+            auto_commit: false,
+            local_max_thinking_chars: 100,
+            ..DevcodeConfig::default()
+        };
+        let ox = OxRuntime::detect(&tmp, false).await;
+        let orch = HybridOrchestrator::initialize(cfg, ox).await.unwrap();
+        (orch, tmp)
+    }
+
+    fn tool_outputs(history: &[Message], name: &str) -> Vec<String> {
+        history
+            .iter()
+            .filter(|m| m.role == Role::Tool && m.tool_name.as_deref() == Some(name))
+            .map(|m| m.content.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn builder_reruns_commands_after_an_edit_and_recovers_from_blips() {
+        let echo = serde_json::json!({"command": "echo one"});
+        let (url, served) = serve_fake_ollama(vec![
+            // A transient provider error is retried instead of ending the turn.
+            (500, "boom".to_string()),
+            ollama_tool_call("bash", echo.clone()),
+            // Same call, nothing changed: short-circuited.
+            ollama_tool_call("bash", echo.clone()),
+            ollama_tool_call(
+                "write_file",
+                serde_json::json!({"path": "b.txt", "content": "hi\n"}),
+            ),
+            // Same call after a mutation: must really run again.
+            ollama_tool_call("bash", echo),
+            // No tool call and no answer is not a final answer.
+            ollama_reply(serde_json::json!({
+                "role": "assistant", "content": "", "thinking": "let me think"
+            })),
+            ollama_reply(serde_json::json!({"role": "assistant", "content": "Done: wrote b.txt"})),
+        ])
+        .await;
+        let (mut orch, tmp) = orchestrator_against(&url, "loop").await;
+
+        let report = orch.run_turn("write b.txt").await.unwrap();
+
+        assert_eq!(report.answer, "Done: wrote b.txt");
+        assert_eq!(served.load(Ordering::SeqCst), 7);
+        assert!(tmp.join("b.txt").exists());
+        let bash = tool_outputs(&orch.history, "bash");
+        assert_eq!(bash.len(), 3);
+        assert!(bash[0].contains("exit_code: 0"), "{}", bash[0]);
+        assert!(bash[1].contains("Already ran this exact"), "{}", bash[1]);
+        assert!(bash[2].contains("exit_code: 0"), "{}", bash[2]);
+        assert!(orch
+            .history
+            .iter()
+            .any(|m| m.content == EMPTY_RESPONSE_CORRECTION));
+        assert!(!orch.history.iter().any(|m| m.content == "let me think"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn guard_exhaustion_pauses_with_a_deterministic_summary_and_no_extra_model_call() {
+        let runaway = || {
+            ollama_reply(serde_json::json!({
+                "role": "assistant", "content": "", "thinking": "z".repeat(400)
+            }))
+        };
+        let (url, served) = serve_fake_ollama(vec![
+            ollama_tool_call(
+                "write_file",
+                serde_json::json!({"path": "c.txt", "content": "x\n"}),
+            ),
+            runaway(),
+            runaway(),
+            runaway(),
+            // Would be consumed by a summary call if one were still made.
+            ollama_reply(serde_json::json!({"role": "assistant", "content": "summary"})),
+        ])
+        .await;
+        let (mut orch, tmp) = orchestrator_against(&url, "guard").await;
+
+        let report = orch.run_turn("write c.txt").await.unwrap();
+
+        assert_eq!(served.load(Ordering::SeqCst), 4);
+        assert!(
+            report
+                .answer
+                .starts_with("Paused: local model hit the thinking/timeout guard"),
+            "{}",
+            report.answer
+        );
+        assert!(report.answer.contains("`c.txt`"));
+        let last = orch.history.last().unwrap();
+        assert_eq!(last.role, Role::Assistant);
+        assert_eq!(last.content, report.answer);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn failed_turn_without_progress_leaves_no_dangling_request() {
+        let (url, served) = serve_fake_ollama(vec![
+            (500, "boom".to_string()),
+            (500, "boom".to_string()),
+            (500, "boom".to_string()),
+        ])
+        .await;
+        let (mut orch, tmp) = orchestrator_against(&url, "err").await;
+        let before = orch.history.len();
+
+        let err = orch.run_turn("fix the thing").await.unwrap_err();
+
+        assert!(format!("{err:#}").contains("500"));
+        assert_eq!(served.load(Ordering::SeqCst), 3);
+        assert_eq!(orch.history.len(), before);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn swarm_plan_reply(plan: serde_json::Value) -> (u16, String) {
+        ollama_reply(serde_json::json!({"role": "assistant", "content": plan.to_string()}))
+    }
+
+    #[tokio::test]
+    async fn swarm_fix_round_reruns_a_failed_final_command_the_fix_plan_left_out() {
+        let done = || ollama_reply(serde_json::json!({"role": "assistant", "content": "Done."}));
+        let (url, served) = serve_fake_ollama(vec![
+            // Scout brief (nothing in the empty repo matches the task).
+            ollama_reply(serde_json::json!({"role": "assistant", "content": "## Answer\nEmpty repo."})),
+            swarm_plan_reply(serde_json::json!({
+                "summary": "write a.txt",
+                "work_orders": [{"title": "write a", "files": ["./a.txt"], "instructions": "write a.txt"}],
+                // Not a build/test command the bash tool knows, and it exits 1.
+                "final_verify": "test -f marker.txt"
+            })),
+            ollama_tool_call("write_file", serde_json::json!({"path": "a.txt", "content": "a\n"})),
+            done(),
+            // The fix plan names no final command.
+            swarm_plan_reply(serde_json::json!({
+                "work_orders": [{"title": "write marker", "files": ["marker.txt"], "instructions": "write marker.txt"}]
+            })),
+            ollama_tool_call("write_file", serde_json::json!({"path": "marker.txt", "content": "m\n"})),
+            done(),
+        ])
+        .await;
+        let (mut orch, tmp) = orchestrator_against(&url, "swarm-verify").await;
+
+        let report = orch.run_turn("/swarm write a.txt").await.unwrap();
+
+        assert_eq!(served.load(Ordering::SeqCst), 7, "{}", report.answer);
+        assert!(
+            report
+                .answer
+                .contains("Verification: `test -f marker.txt` FAILED after the first pass."),
+            "{}",
+            report.answer
+        );
+        assert!(report.answer.contains("Fix round 1:"), "{}", report.answer);
+        assert!(
+            report
+                .answer
+                .trim_end()
+                .lines()
+                .any(|l| l == "Verification: `test -f marker.txt` passed."),
+            "{}",
+            report.answer
+        );
+        assert!(tmp.join("marker.txt").exists());
+        assert!(orch.swarm_flight().is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn swarm_reports_failed_workers_and_an_unusable_plan_instead_of_success() {
+        let (url, served) = serve_fake_ollama(vec![
+            ollama_reply(
+                serde_json::json!({"role": "assistant", "content": "## Answer\nEmpty repo."}),
+            ),
+            // Orchestrator down: the task runs as one work order.
+            (500, "boom".to_string()),
+            // The coding model is not installed: no retries.
+            (404, "{\"error\":\"model 'x' not found\"}".to_string()),
+        ])
+        .await;
+        let (mut orch, tmp) = orchestrator_against(&url, "swarm-failed").await;
+        orch.config.swarm_max_rounds = 0;
+
+        let report = orch.run_turn("/swarm write a.txt").await.unwrap();
+
+        assert_eq!(served.load(Ordering::SeqCst), 3, "{}", report.answer);
+        assert!(
+            report.answer.contains("Orchestrator failed ("),
+            "{}",
+            report.answer
+        );
+        assert!(
+            report.answer.contains("is not installed"),
+            "{}",
+            report.answer
+        );
+        assert!(
+            report
+                .answer
+                .contains("INCOMPLETE: 1 of 1 work order failed."),
+            "{}",
+            report.answer
+        );
+        assert!(!report.answer.contains("passed"), "{}", report.answer);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn a_swarm_worker_stopped_at_its_deadline_keeps_its_transcript() {
+        let (url, _served) = serve_fake_ollama(vec![
+            ollama_tool_call(
+                "write_file",
+                serde_json::json!({"path": "w.txt", "content": "w\n"}),
+            ),
+            ollama_tool_call("bash", serde_json::json!({"command": "sleep 30"})),
+        ])
+        .await;
+        let (orch, tmp) = orchestrator_against(&url, "swarm-deadline").await;
+        *orch.swarm_flight() = Some(SwarmInFlight::default());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let result = orch
+            .run_swarm_worker(
+                0,
+                "sys",
+                "write w.txt".to_string(),
+                deadline,
+                &NoopEventSink,
+            )
+            .await;
+
+        assert!(result.failed);
+        assert!(result
+            .status
+            .starts_with("FAILED: stopped at the worker time limit"));
+        assert!(result.usage.output_tokens > 0);
+        assert!(result
+            .transcript
+            .iter()
+            .any(|(m, _)| m.tool_calls.iter().any(|tc| tc.name == "write_file")));
+        assert_eq!(
+            orch.swarm_flight().as_ref().unwrap().edited,
+            vec!["w.txt".to_string()]
+        );
+        assert!(tmp.join("w.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn interrupting_a_swarm_turn_leaves_a_note_naming_the_edited_files() {
+        let (url, _served) = serve_fake_ollama(vec![
+            ollama_reply(
+                serde_json::json!({"role": "assistant", "content": "## Answer\nEmpty repo."}),
+            ),
+            swarm_plan_reply(serde_json::json!({
+                "work_orders": [{"title": "write i", "files": ["i.txt"], "instructions": "write i.txt"}]
+            })),
+            ollama_tool_call(
+                "write_file",
+                serde_json::json!({"path": "i.txt", "content": "i\n"}),
+            ),
+            ollama_tool_call("bash", serde_json::json!({"command": "sleep 30"})),
+        ])
+        .await;
+        let (mut orch, tmp) = orchestrator_against(&url, "swarm-interrupt").await;
+        let checkpoint = orch.history_checkpoint();
+
+        // What the CLI does on Esc: drop the turn future, then settle history.
+        let cut =
+            tokio::time::timeout(Duration::from_secs(4), orch.run_turn("/swarm write i.txt")).await;
+        assert!(cut.is_err());
+        assert!(tmp.join("i.txt").exists());
+        orch.rollback_interrupted_turn(checkpoint);
+
+        assert_eq!(orch.history.len(), checkpoint + 2);
+        assert_eq!(orch.history[checkpoint].content, "/swarm write i.txt");
+        let note = &orch.history[checkpoint + 1].content;
+        assert!(note.contains("Swarm turn interrupted"), "{note}");
+        assert!(note.contains("Files modified: i.txt"), "{note}");
+        assert!(orch.swarm_flight().is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn a_missing_model_fails_at_once_with_a_setup_hint() {
+        let (url, served) = serve_fake_ollama(vec![
+            (404, "{\"error\":\"model 'x' not found\"}".to_string()),
+            (404, "{\"error\":\"model 'x' not found\"}".to_string()),
+        ])
+        .await;
+        let (mut orch, tmp) = orchestrator_against(&url, "missing-model").await;
+
+        let err = orch.run_turn("fix the thing").await.unwrap_err();
+
+        let text = format!("{err:#}");
+        assert!(text.contains("is not installed"), "{text}");
+        assert!(text.contains("ollama pull"), "{text}");
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

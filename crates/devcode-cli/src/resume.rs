@@ -1,14 +1,17 @@
 //! `/resume` command: resume a local devcode session or view an ox session.
 
-use std::io::{self, IsTerminal, Write};
-use std::path::PathBuf;
-use std::process::Command;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
+use std::time::{Duration, SystemTime};
 
-use anyhow::{anyhow, Result};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use anyhow::{anyhow, Context, Result};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use devcode_core::session::{list_local_sessions, load_session};
 use devcode_router::HybridOrchestrator;
+
+const OX_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+const OX_VIEW_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone)]
 pub enum ResumeTarget {
@@ -24,11 +27,61 @@ struct OxSessionEntry {
     status: String,
 }
 
-fn list_ox_sessions() -> Vec<OxSessionEntry> {
-    let out = Command::new("ox")
-        .args(["session", "list", "--json"])
+/// Everything the `/resume` picker can offer, gathered before the picker takes the terminal.
+#[derive(Debug, Default)]
+pub struct SessionLists {
+    devcode: Vec<(String, PathBuf, SystemTime)>,
+    ox: Vec<OxSessionEntry>,
+}
+
+impl SessionLists {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.devcode.is_empty() && self.ox.is_empty()
+    }
+}
+
+/// Runs a child to completion without blocking the async thread; kills it on timeout or drop.
+async fn run_with_timeout(
+    program: &Path,
+    args: &[&str],
+    cwd: &Path,
+    limit: Duration,
+) -> Result<Output> {
+    let child = tokio::process::Command::new(program)
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .output();
-    let Ok(out) = out else { return Vec::new() };
+    match tokio::time::timeout(limit, child).await {
+        Ok(out) => out.with_context(|| format!("failed to run `{}`", program.display())),
+        Err(_) => Err(anyhow!(
+            "`{} {}` timed out after {}s",
+            program.display(),
+            args.join(" "),
+            limit.as_secs()
+        )),
+    }
+}
+
+fn ox_binary() -> PathBuf {
+    devcode_ox::locate_ox_binary().unwrap_or_else(|| PathBuf::from("ox"))
+}
+
+async fn list_ox_sessions(repo_root: &Path) -> Vec<OxSessionEntry> {
+    let Ok(out) = run_with_timeout(
+        &ox_binary(),
+        &["session", "list", "--json"],
+        repo_root,
+        OX_LIST_TIMEOUT,
+    )
+    .await
+    else {
+        return Vec::new();
+    };
     if !out.status.success() {
         return Vec::new();
     }
@@ -60,6 +113,13 @@ fn list_ox_sessions() -> Vec<OxSessionEntry> {
             })
         })
         .collect()
+}
+
+pub async fn load_session_lists(repo_root: &Path) -> SessionLists {
+    SessionLists {
+        devcode: list_local_sessions(),
+        ox: list_ox_sessions(repo_root).await,
+    }
 }
 
 /// Resume a local devcode session by id: replay messages into orchestrator history.
@@ -96,11 +156,14 @@ pub fn resume_devcode(orch: &mut HybridOrchestrator, id: &str) -> Result<String>
 }
 
 /// View an ox session transcript (read-only).
-pub fn resume_ox(id: &str) -> Result<String> {
-    let out = Command::new("ox")
-        .args(["session", "view", id, "--text"])
-        .output()
-        .map_err(|e| anyhow!("Failed to run `ox session view`: {e}"))?;
+pub async fn resume_ox(repo_root: &Path, id: &str) -> Result<String> {
+    let out = run_with_timeout(
+        &ox_binary(),
+        &["session", "view", id, "--text"],
+        repo_root,
+        OX_VIEW_TIMEOUT,
+    )
+    .await?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(anyhow!("ox session view failed: {}", stderr.trim()));
@@ -109,41 +172,45 @@ pub fn resume_ox(id: &str) -> Result<String> {
 }
 
 /// Tabbed session picker. Returns the chosen target or None if cancelled.
-pub fn pick_session() -> Option<ResumeTarget> {
-    let devcode_sessions = list_local_sessions();
-    let ox_sessions = list_ox_sessions();
-
-    if devcode_sessions.is_empty() && ox_sessions.is_empty() {
+///
+/// When `interactive`, the terminal must already be in raw mode and nothing else may be reading
+/// key events (call through `ReplDock::run_raw_modal`). Raw mode is left as it was found.
+pub fn pick_session(lists: &SessionLists, interactive: bool) -> Option<ResumeTarget> {
+    if lists.is_empty() {
         return None;
     }
-
-    let is_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
-    if !is_tty {
+    if !interactive {
         // Non-interactive fallback: pick the most recent devcode session.
-        return devcode_sessions
+        return lists
+            .devcode
             .first()
             .map(|(id, _, _)| ResumeTarget::Devcode(id.clone()))
-            .or_else(|| {
-                ox_sessions
-                    .first()
-                    .map(|s| ResumeTarget::Ox(s.name.clone()))
-            });
+            .or_else(|| lists.ox.first().map(|s| ResumeTarget::Ox(s.name.clone())));
     }
+    run_picker(&lists.devcode, &lists.ox)
+}
 
-    if enable_raw_mode().is_err() {
-        return None;
+/// First visible index so that `sel` stays inside a window of `visible` rows out of `total`.
+fn window_start(sel: usize, total: usize, visible: usize) -> usize {
+    if total <= visible {
+        return 0;
     }
-    let result = run_picker(&devcode_sessions, &ox_sessions);
-    let _ = disable_raw_mode();
-    let _ = io::stdout().flush();
-    result
+    sel.saturating_sub(visible / 2).min(total - visible)
+}
+
+fn erase_picker(out: &mut impl Write, printed_lines: usize) {
+    if printed_lines > 0 {
+        let _ = write!(out, "\x1b[{printed_lines}A");
+    }
+    let _ = write!(out, "\r\x1b[J");
 }
 
 fn run_picker(
-    devcode_sessions: &[(String, PathBuf, std::time::SystemTime)],
+    devcode_sessions: &[(String, PathBuf, SystemTime)],
     ox_sessions: &[OxSessionEntry],
 ) -> Option<ResumeTarget> {
-    let mut tab = 0usize; // 0 = devcode, 1 = ox
+    // Open on the tab that has something to show.
+    let mut tab = usize::from(devcode_sessions.is_empty()); // 0 = devcode, 1 = ox
     let mut sel = 0usize;
     let mut out = io::stdout();
     let mut printed_lines = 0usize;
@@ -161,14 +228,14 @@ fn run_picker(
         if sel >= n && n > 0 {
             sel = n - 1;
         }
-        // Move cursor up to the start of the previous render and clear it.
-        if printed_lines > 0 {
-            let _ = write!(out, "\x1b[{}A", printed_lines);
-            for _ in 0..printed_lines {
-                let _ = write!(out, "\x1b[2K\x1b[A");
-            }
-            let _ = write!(out, "\x1b[{}B", printed_lines);
-        }
+        let (cols, term_rows) = crossterm::terminal::size()
+            .map(|(w, h)| (usize::from(w), usize::from(h)))
+            .unwrap_or((80, 24));
+        // Header (3) + footer (2) + a spare row; taller output could not be erased again.
+        let visible = term_rows.saturating_sub(6).max(3);
+        let first = window_start(sel, n, visible);
+
+        erase_picker(&mut out, printed_lines);
         let mut lines: Vec<String> = Vec::new();
         lines.push("  /resume — pick a session".to_string());
         lines.push(format!(
@@ -180,7 +247,7 @@ fn run_picker(
         if n == 0 {
             lines.push("  (no sessions)".to_string());
         } else {
-            for (i, _) in (0..n).enumerate() {
+            for i in first..(first + visible).min(n) {
                 let marker = if i == sel { "▸" } else { " " };
                 let line = if tab == 0 {
                     let (id, _, mtime) = &devcode_sessions[i];
@@ -196,19 +263,42 @@ fn run_picker(
                 lines.push(format!("  {marker} {line}"));
             }
         }
-        lines.push(String::new());
+        lines.push(if n > visible {
+            format!("  ({}/{n})", sel + 1)
+        } else {
+            String::new()
+        });
         lines.push("  Tab/←→ switch tab · ↑↓ move · Enter resume · Esc cancel".to_string());
         for line in &lines {
-            let _ = writeln!(out, "{line}");
+            // Raw mode: a bare `\n` does not return the carriage.
+            let clipped: String = line.chars().take(cols.saturating_sub(1).max(20)).collect();
+            let _ = write!(out, "{clipped}\r\n");
         }
         let _ = out.flush();
         printed_lines = lines.len();
 
-        let Ok(ev) = event::read() else { return None };
+        // Poll so a SIGTERM/SIGHUP that arrives while the picker is open is acted on.
+        let next = loop {
+            if crate::shutdown_requested() {
+                break None;
+            }
+            match event::poll(std::time::Duration::from_millis(200)) {
+                Ok(true) => break event::read().ok(),
+                Ok(false) => {}
+                Err(_) => break None,
+            }
+        };
+        let Some(ev) = next else {
+            erase_picker(&mut out, printed_lines);
+            let _ = out.flush();
+            return None;
+        };
         if let Event::Key(k) = ev {
             if k.kind != KeyEventKind::Press {
                 continue;
             }
+            let ctrl_c =
+                k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
             match k.code {
                 KeyCode::Tab => {
                     tab = (tab + 1) % 2;
@@ -240,30 +330,73 @@ fn run_picker(
                             .get(sel)
                             .map(|s| ResumeTarget::Ox(s.name.clone()))
                     };
-                    // Clear the picker region.
-                    if printed_lines > 0 {
-                        let _ = write!(out, "\x1b[{}A", printed_lines);
-                        for _ in 0..printed_lines {
-                            let _ = write!(out, "\x1b[2K\x1b[A");
-                        }
-                        let _ = write!(out, "\x1b[{}B", printed_lines);
+                    if target.is_some() {
+                        erase_picker(&mut out, printed_lines);
+                        let _ = out.flush();
+                        return target;
                     }
-                    let _ = out.flush();
-                    return target;
                 }
-                KeyCode::Esc => {
-                    if printed_lines > 0 {
-                        let _ = write!(out, "\x1b[{}A", printed_lines);
-                        for _ in 0..printed_lines {
-                            let _ = write!(out, "\x1b[2K\x1b[A");
-                        }
-                        let _ = write!(out, "\x1b[{}B", printed_lines);
-                    }
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    erase_picker(&mut out, printed_lines);
+                    let _ = out.flush();
+                    return None;
+                }
+                _ if ctrl_c => {
+                    erase_picker(&mut out, printed_lines);
                     let _ = out.flush();
                     return None;
                 }
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn hung_child_is_cut_off_by_the_timeout() {
+        let started = std::time::Instant::now();
+        let res = run_with_timeout(
+            Path::new("sleep"),
+            &["30"],
+            Path::new("."),
+            Duration::from_millis(150),
+        )
+        .await;
+        let err = res.expect_err("sleep 30 must time out");
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn picker_window_keeps_selection_visible() {
+        assert_eq!(window_start(0, 5, 10), 0);
+        assert_eq!(window_start(4, 5, 10), 0);
+        for sel in 0..50 {
+            let first = window_start(sel, 50, 8);
+            assert!(first <= sel && sel < first + 8, "sel={sel} first={first}");
+            assert!(first + 8 <= 50);
+        }
+    }
+
+    #[test]
+    fn non_interactive_pick_prefers_latest_devcode_session() {
+        let lists = SessionLists {
+            devcode: vec![("abc".into(), PathBuf::from("/x"), SystemTime::now())],
+            ox: vec![OxSessionEntry {
+                name: "ox-1".into(),
+                date: String::new(),
+                time: String::new(),
+                status: String::new(),
+            }],
+        };
+        assert!(matches!(
+            pick_session(&lists, false),
+            Some(ResumeTarget::Devcode(id)) if id == "abc"
+        ));
+        assert!(pick_session(&SessionLists::default(), false).is_none());
     }
 }

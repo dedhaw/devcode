@@ -1,12 +1,12 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{exec_ox_cmd, OxMode, OxRuntime};
+use crate::{OxMode, OxRuntime};
 
 pub const REPO_MAP_PLAN_SLUG: &str = "repo-architecture-map";
 
@@ -62,6 +62,10 @@ pub struct SavedPlanReceipt {
     pub slug: String,
     pub artifact_path: PathBuf,
     pub backend: PlanBackendKind,
+    /// Set when the plan was saved but not as intended: the ledger save failed and the plan
+    /// fell back to local Markdown, or it was saved to the ledger but not pushed.
+    #[serde(default)]
+    pub warning: Option<String>,
 }
 
 impl OxRuntime {
@@ -71,6 +75,9 @@ impl OxRuntime {
         let Some(state) = self.active_state() else {
             return PlanEnrichment::default();
         };
+        if self.is_degraded() {
+            return PlanEnrichment::default();
+        }
 
         let mut args = vec![
             "plan".to_string(),
@@ -84,7 +91,7 @@ impl OxRuntime {
             args.push(files.join(","));
         }
 
-        let Ok(out) = exec_ox_cmd(&state.ox_bin, &state.repo_root, &args).await else {
+        let Ok(out) = self.exec_ox(&state.ox_bin, &state.repo_root, &args).await else {
             return PlanEnrichment::default();
         };
 
@@ -112,8 +119,10 @@ impl OxRuntime {
 
     /// Adaptive plan persistence:
     /// - When `OxMode::Active` (`.sageox/` exists): creates an `ox plan` in the SageOx ledger
-    ///   (`plan.html` in the Crater design register when material, or `plan.md` when small),
-    ///   lints it with `ox plan lint`, and returns the `pln_...` share receipt.
+    ///   (`plan.html` in the Crater design register when material, or `plan.md` when small)
+    ///   and returns the `pln_...` share receipt. If the ledger save fails or times out the
+    ///   plan is kept as local Markdown and the receipt carries a `warning`; the turn that
+    ///   produced the plan is never failed by a ledger error.
     /// - When `OxMode::Standalone` or `Uninitialized`: creates a clean local Markdown plan
     ///   under `.devcode/plans/<slug>.md`.
     pub async fn save_adaptive_plan(
@@ -144,75 +153,52 @@ impl OxRuntime {
                     (md_path, "markdown".to_string())
                 };
 
-                // Pre-save lint check
-                let _ = exec_ox_cmd(
-                    &state.ox_bin,
-                    &state.repo_root,
-                    &[
-                        "plan".to_string(),
-                        "lint".to_string(),
-                        "--file".to_string(),
-                        artifact_path.to_string_lossy().into_owned(),
-                    ],
-                )
-                .await;
+                let save_args = [
+                    "plan".to_string(),
+                    "save".to_string(),
+                    "--file".to_string(),
+                    artifact_path.to_string_lossy().into_owned(),
+                    "--slug".to_string(),
+                    spec.slug.clone(),
+                    "--json".to_string(),
+                ];
+                let saved = if self.is_degraded() {
+                    Err("ox is not responding (repeated timeouts)".to_string())
+                } else {
+                    match self
+                        .exec_ox_full(&state.ox_bin, &state.repo_root, &save_args)
+                        .await
+                    {
+                        Ok(out) => {
+                            parse_plan_save_output(&out.stdout).ok_or_else(|| out.failure_reason())
+                        }
+                        Err(err) => Err(format!("{err:#}")),
+                    }
+                };
 
-                let save_out = exec_ox_cmd(
-                    &state.ox_bin,
-                    &state.repo_root,
-                    &[
-                        "plan".to_string(),
-                        "save".to_string(),
-                        "--file".to_string(),
-                        artifact_path.to_string_lossy().into_owned(),
-                        "--slug".to_string(),
-                        spec.slug.clone(),
-                        "--json".to_string(),
-                    ],
-                )
-                .await
-                .context("failed to save plan via `ox plan save`")?;
-
-                let parsed: Value =
-                    serde_json::from_str(save_out.trim()).unwrap_or_else(|_| serde_json::json!({}));
-                let plan_id = parsed
-                    .get("plan_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown")
-                    .to_string();
-                let url = parsed
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
-                let shared = parsed
-                    .get("share")
-                    .and_then(|s| s.get("shared"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-
-                Ok(SavedPlanReceipt {
-                    slug: spec.slug.clone(),
-                    artifact_path,
-                    backend: PlanBackendKind::SageOxLedger {
-                        plan_id,
-                        url,
-                        shared,
-                        primary_format,
-                    },
-                })
+                match saved {
+                    Ok(ledger) => Ok(SavedPlanReceipt {
+                        slug: spec.slug.clone(),
+                        artifact_path,
+                        warning: ledger.share_warning,
+                        backend: PlanBackendKind::SageOxLedger {
+                            plan_id: ledger.plan_id,
+                            url: ledger.url,
+                            shared: ledger.shared,
+                            primary_format,
+                        },
+                    }),
+                    Err(reason) => {
+                        let mut receipt = save_local_markdown_plan(&state.repo_root, spec)?;
+                        receipt.warning = Some(format!(
+                            "SageOx ledger save failed, plan kept locally: {reason}"
+                        ));
+                        Ok(receipt)
+                    }
+                }
             }
             OxMode::AvailableUninitialized { repo_root, .. } | OxMode::Standalone { repo_root } => {
-                let plans_dir = repo_root.join(".devcode").join("plans");
-                fs::create_dir_all(&plans_dir)?;
-                let md_path = plans_dir.join(format!("{}.md", spec.slug));
-                let md = render_markdown_plan(spec, true);
-                fs::write(&md_path, md)?;
-
-                Ok(SavedPlanReceipt {
-                    slug: spec.slug.clone(),
-                    artifact_path: md_path,
-                    backend: PlanBackendKind::LocalMarkdown,
-                })
+                save_local_markdown_plan(repo_root, spec)
             }
         }
     }
@@ -223,19 +209,81 @@ impl OxRuntime {
         let Some(state) = self.active_state() else {
             return Ok(());
         };
-        let _ = exec_ox_cmd(
-            &state.ox_bin,
-            &state.repo_root,
-            &[
-                "plan".to_string(),
-                verb.to_string(),
-                slug.to_string(),
-                "--json".to_string(),
-            ],
-        )
-        .await?;
+        let _ = self
+            .exec_ox(
+                &state.ox_bin,
+                &state.repo_root,
+                &[
+                    "plan".to_string(),
+                    verb.to_string(),
+                    slug.to_string(),
+                    "--json".to_string(),
+                ],
+            )
+            .await?;
         Ok(())
     }
+}
+
+fn save_local_markdown_plan(repo_root: &Path, spec: &PlanSpec) -> Result<SavedPlanReceipt> {
+    let plans_dir = repo_root.join(".devcode").join("plans");
+    fs::create_dir_all(&plans_dir)?;
+    let md_path = plans_dir.join(format!("{}.md", spec.slug));
+    fs::write(&md_path, render_markdown_plan(spec, true))?;
+    Ok(SavedPlanReceipt {
+        slug: spec.slug.clone(),
+        artifact_path: md_path,
+        backend: PlanBackendKind::LocalMarkdown,
+        warning: None,
+    })
+}
+
+struct LedgerSave {
+    plan_id: String,
+    url: Option<String>,
+    shared: bool,
+    share_warning: Option<String>,
+}
+
+/// Parses `ox plan save --json`. A response without a `plan_id` is a failed save.
+fn parse_plan_save_output(raw: &str) -> Option<LedgerSave> {
+    let trimmed = raw.trim();
+    let parsed: Value = serde_json::from_str(trimmed.get(trimmed.find('{')?..)?).ok()?;
+    let plan_id = parsed
+        .get("plan_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())?
+        .to_string();
+    let url = parsed
+        .get("url")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let share = parsed.get("share");
+    let shared = share
+        .and_then(|s| s.get("shared"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let share_warning = (!shared)
+        .then(|| {
+            let text = |key: &str| {
+                share
+                    .and_then(|s| s.get(key))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+            };
+            text("reason").map(|reason| match text("fix") {
+                Some(fix) => format!("saved to the ledger but not pushed: {reason} (fix: {fix})"),
+                None => format!("saved to the ledger but not pushed: {reason}"),
+            })
+        })
+        .flatten();
+    Some(LedgerSave {
+        plan_id,
+        url,
+        shared,
+        share_warning,
+    })
 }
 
 #[must_use]
@@ -480,5 +528,70 @@ mod tests {
         let content = fs::read_to_string(&receipt.artifact_path).unwrap();
         assert!(content.contains("# Add Retry Middleware"));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn sample_spec() -> PlanSpec {
+        PlanSpec {
+            slug: "add-retry".to_string(),
+            title: "Add Retry".to_string(),
+            summary: "s".to_string(),
+            conclusion: "c".to_string(),
+            biggest_risk: "r".to_string(),
+            files: vec!["src/http.rs".to_string()],
+            steps: vec!["one".to_string()],
+            implementation_notes: String::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ledger_save_failure_falls_back_to_local_plan_with_a_warning() {
+        // Non-zero exit, and a zero exit whose JSON carries no `plan_id`.
+        for (name, script) in [
+            (
+                "plan-fail",
+                "echo 'Error: push failed: not authenticated' >&2; exit 1",
+            ),
+            ("plan-noid", "echo '{}'"),
+        ] {
+            let (rt, dir) = crate::test_support::fake_active_runtime(name, script);
+            let receipt = rt.save_adaptive_plan(&sample_spec(), None).await.unwrap();
+            assert!(matches!(receipt.backend, PlanBackendKind::LocalMarkdown));
+            assert!(receipt
+                .artifact_path
+                .ends_with(".devcode/plans/add-retry.md"));
+            assert!(fs::read_to_string(&receipt.artifact_path)
+                .unwrap()
+                .contains("# Add Retry"));
+            let warning = receipt.warning.unwrap();
+            assert!(warning.contains("ledger save failed"), "{warning}");
+            if name == "plan-fail" {
+                assert!(warning.contains("not authenticated"), "{warning}");
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ledger_save_success_reports_plan_id_and_unpushed_share_state() {
+        let (rt, dir) = crate::test_support::fake_active_runtime(
+            "plan-ok",
+            r#"[ "$1 $2" = "plan save" ] || exit 7
+echo '{"plan_id":"pln_123","url":"https://sageox.ai/plan/pln_123","share":{"shared":false,"reason":"ledger diverged","fix":"ox sync"}}'"#,
+        );
+        let receipt = rt.save_adaptive_plan(&sample_spec(), None).await.unwrap();
+        match &receipt.backend {
+            PlanBackendKind::SageOxLedger {
+                plan_id, shared, ..
+            } => {
+                assert_eq!(plan_id, "pln_123");
+                assert!(!shared);
+            }
+            PlanBackendKind::LocalMarkdown => panic!("expected ledger receipt"),
+        }
+        let warning = receipt.warning.unwrap();
+        assert!(warning.contains("ledger diverged") && warning.contains("ox sync"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

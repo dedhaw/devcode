@@ -439,6 +439,15 @@ impl TurnUiState {
     }
 }
 
+/// `println!` panics when stdout is a closed pipe (`devcode -p … | head`), which would skip
+/// the session finalize that follows the answer; a reader that went away is not an error.
+fn say_out(args: std::fmt::Arguments<'_>) {
+    let mut out = io::stdout().lock();
+    let _ = out.write_fmt(args);
+    let _ = out.write_all(b"\n");
+    let _ = out.flush();
+}
+
 /// Interactive turn UI session driving the 80ms live status/thinking line and streamed output.
 pub struct TurnUiSession {
     style: TerminalStyle,
@@ -485,9 +494,9 @@ impl TurnUiSession {
 
         if !report.streamed_answer && !report.answer.trim().is_empty() {
             if self.style.animate_stderr || self.style.color_stdout {
-                println!("\n{}", report.answer);
+                say_out(format_args!("\n{}", report.answer));
             } else {
-                println!("{}", report.answer);
+                say_out(format_args!("{}", report.answer));
             }
         } else if report.streamed_answer {
             let needs_nl = self
@@ -496,7 +505,7 @@ impl TurnUiSession {
                 .map(|g| !g.stdout_at_line_start)
                 .unwrap_or(true);
             if needs_nl {
-                println!();
+                say_out(format_args!(""));
             }
         }
 
@@ -505,6 +514,7 @@ impl TurnUiSession {
                 TaskRouteKind::ScoutOnly => "Scout",
                 TaskRouteKind::LocalBuilderWithEscalation => "Builder",
                 TaskRouteKind::PlanFirst => "Architect Plan",
+                TaskRouteKind::Swarm => "Swarm",
             };
             let dur = format_duration_ms(report.elapsed_ms);
             let tok_part = format_token_usage(&report.usage);
@@ -516,7 +526,11 @@ impl TurnUiSession {
             };
 
             let meta = format!("─ {route_label} · {} · {dur}{tok_part}", report.model_used);
-            println!("\n  {}{}\n", self.style.paint_out("2", &meta), esc_part);
+            say_out(format_args!(
+                "\n  {}{}\n",
+                self.style.paint_out("2", &meta),
+                esc_part
+            ));
         }
     }
 
@@ -536,9 +550,9 @@ impl TurnUiSession {
 
         if !was_streamed && !answer.trim().is_empty() {
             if self.style.animate_stderr || self.style.color_stdout {
-                println!("\n{answer}");
+                say_out(format_args!("\n{answer}"));
             } else {
-                println!("{answer}");
+                say_out(format_args!("{answer}"));
             }
         } else if was_streamed {
             let needs_nl = self
@@ -547,7 +561,7 @@ impl TurnUiSession {
                 .map(|g| !g.stdout_at_line_start)
                 .unwrap_or(true);
             if needs_nl {
-                println!();
+                say_out(format_args!(""));
             }
         }
 
@@ -557,7 +571,7 @@ impl TurnUiSession {
                 "─ Scout · {model} (think={}) · {dur}",
                 think.as_ollama_str()
             );
-            println!("\n  {}\n", self.style.paint_out("2", &meta));
+            say_out(format_args!("\n  {}\n", self.style.paint_out("2", &meta)));
         }
     }
 
@@ -588,6 +602,10 @@ impl EventSink for TurnUiSession {
 
         match event {
             TurnEvent::PhaseStarted { label } => {
+                if !guard.style.animate_stderr {
+                    // No live status line (piped output): still say what is happening.
+                    let _ = writeln!(io::stderr(), "· {label}");
+                }
                 let mut err = io::stderr();
                 guard.collapse_thinking_if_active(&mut err);
                 guard.active = Some(ActiveStatus::Phase {

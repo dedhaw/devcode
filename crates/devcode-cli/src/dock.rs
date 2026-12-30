@@ -31,7 +31,7 @@ const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "�
 pub enum TermEvent {
     Key(KeyEvent),
     Paste(String),
-    Resize(u16),
+    Resize(u16, u16),
     EofLine(Option<String>),
 }
 
@@ -351,6 +351,8 @@ struct DockShared {
     total_reads: usize,
     total_edits: usize,
     cols: usize,
+    /// Terminal height; 0 when unknown (dock is then not clamped).
+    rows: usize,
     is_tty: bool,
     raw_active: bool,
     think: ThinkLevel,
@@ -375,15 +377,17 @@ struct DockShared {
 impl DockShared {
     fn new(think: ThinkLevel, is_tty: bool, debug: bool) -> Self {
         let style = TerminalStyle::detect();
-        let cols = crossterm::terminal::size()
+        let size = crossterm::terminal::size().ok();
+        let cols = size
             .map(|(w, _)| usize::from(w))
-            .ok()
             .filter(|&c| c >= 30)
             .unwrap_or(style.term_cols);
+        let rows = size.map_or(0, |(_, h)| usize::from(h));
 
         Self {
             style,
             cols,
+            rows,
             is_tty,
             raw_active: false,
             think,
@@ -430,6 +434,28 @@ impl DockShared {
             let line = std::mem::take(&mut self.streaming_partial);
             self.pending_scrollback.push(line);
         }
+    }
+
+    /// Resets everything that only makes sense while a turn is running. Interrupts and errors
+    /// drop the turn future mid-step, so no `ModelTurnFinished` arrives to do it.
+    fn end_turn_state(&mut self) {
+        self.status = None;
+        self.active_agent = None;
+        self.active_question = None;
+        self.agent_busy = false;
+    }
+
+    /// Moves queued follow-ups back into the composer (ahead of any draft) so they do not
+    /// auto-run after a turn that was interrupted or failed.
+    fn restore_queued_to_composer(&mut self) {
+        if self.queued.is_empty() {
+            return;
+        }
+        let mut restored: Vec<String> = self.queued.drain(..).collect();
+        if !self.composer.is_empty() {
+            restored.push(self.composer.text().to_string());
+        }
+        self.composer.set_text(restored.join("\n"));
     }
 
     fn collapse_thinking_if_active(&mut self) {
@@ -566,7 +592,8 @@ impl DockShared {
 
         // 1. Live partial streamed assistant line (when mid-line before `\n`)
         if !self.streaming_partial.is_empty() {
-            for wrapped in wrap_plain_line(&self.streaming_partial, cols.saturating_sub(1)) {
+            let shown = dock_display_text(&self.streaming_partial);
+            for wrapped in wrap_plain_line(&shown, cols.saturating_sub(1)) {
                 dock_rows.push(wrapped);
             }
         }
@@ -647,6 +674,19 @@ impl DockShared {
         // 7. Bottom status bar: agents, edits, worktree/branch
         if let Some(row) = self.format_bottom_bar(cols) {
             dock_rows.push(row);
+        }
+
+        // A dock taller than the screen cannot be erased with cursor-up: the overflow would be
+        // left in scrollback and reprinted on every frame.
+        let max_rows = if self.rows == 0 {
+            usize::MAX
+        } else {
+            self.rows.saturating_sub(1).max(3)
+        };
+        let (mut dock_rows, target_cursor_row, hidden_above) =
+            clamp_dock_rows(dock_rows, target_cursor_row, max_rows);
+        if hidden_above > 0 && target_cursor_row > 0 {
+            dock_rows[0] = self.paint("2", &format!("  … +{hidden_above} rows above"));
         }
 
         let total_rows = dock_rows.len();
@@ -1094,6 +1134,41 @@ impl DockShared {
     }
 }
 
+/// Keeps the `max_rows` window of `rows` that contains `cursor_row`, preferring the bottom of
+/// the dock. Returns the kept rows, the cursor row inside them, and how many rows were cut above.
+fn clamp_dock_rows(
+    mut rows: Vec<String>,
+    cursor_row: usize,
+    max_rows: usize,
+) -> (Vec<String>, usize, usize) {
+    let max_rows = max_rows.max(1);
+    if rows.len() <= max_rows {
+        return (rows, cursor_row, 0);
+    }
+    let cursor_row = cursor_row.min(rows.len() - 1);
+    let start = (rows.len() - max_rows).min(cursor_row);
+    rows.truncate(start + max_rows);
+    rows.drain(..start);
+    (rows, cursor_row - start, start)
+}
+
+/// Tabs and other control characters have no reliable column width, which breaks the dock's
+/// row accounting. Tabs become four spaces and the rest are dropped (display only).
+fn dock_display_text(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains(char::is_control) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        if ch == '\t' {
+            out.push_str("    ");
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 fn wrap_plain_line(s: &str, max_cols: usize) -> Vec<String> {
     let cap = max_cols.max(16);
     let mut rows = Vec::new();
@@ -1374,6 +1449,20 @@ impl ReplDock {
         })
     }
 
+    /// A dock with no terminal and no reader thread, for tests.
+    #[cfg(test)]
+    pub(crate) fn headless() -> Self {
+        let (_tx, rx) = mpsc::unbounded_channel();
+        Self {
+            shared: Arc::new(Mutex::new(DockShared::new(ThinkLevel::High, false, false))),
+            is_tty: false,
+            reader_stop: Arc::new(AtomicBool::new(false)),
+            reader_paused: Arc::new(AtomicBool::new(false)),
+            reader_thread: None,
+            rx,
+        }
+    }
+
     /// Supplies top/bottom-bar context from the orchestrator (agents, worktree, session).
     pub fn set_context(&self, ctx: DockContext) {
         if let Ok(mut g) = self.shared.lock() {
@@ -1486,6 +1575,9 @@ impl ReplDock {
                 let action = g.composer.handle_key(key, agent_busy, has_queued);
                 if matches!(action, ComposerAction::Redraw) {
                     g.render();
+                } else if matches!(action, ComposerAction::Submit(_)) && g.is_tty {
+                    // The composer was cleared; without a redraw the submitted text lingers.
+                    g.render();
                 } else if matches!(action, ComposerAction::ShowCtrlCHint) {
                     g.transient_notice = Some((
                         "Press Ctrl+C again to exit (or type /quit)".to_string(),
@@ -1505,8 +1597,9 @@ impl ReplDock {
                 g.render();
                 ComposerAction::Redraw
             }
-            TermEvent::Resize(w) => {
+            TermEvent::Resize(w, h) => {
                 g.cols = usize::from(w).max(30);
+                g.rows = usize::from(h);
                 g.render();
                 ComposerAction::Redraw
             }
@@ -1534,7 +1627,9 @@ impl ReplDock {
             return None;
         };
         let next = g.queued.pop_front();
-        g.render();
+        if next.is_some() {
+            g.render();
+        }
         next
     }
 
@@ -1573,9 +1668,7 @@ impl ReplDock {
         if let Ok(mut g) = self.shared.lock() {
             g.collapse_thinking_if_active();
             g.flush_streaming_partial_to_scrollback();
-            g.status = None;
-            g.active_question = None;
-            g.agent_busy = false;
+            g.end_turn_state();
 
             if !report.streamed_answer && !report.answer.trim().is_empty() {
                 g.pending_scrollback.push(String::new());
@@ -1586,6 +1679,7 @@ impl ReplDock {
                 TaskRouteKind::ScoutOnly => "Scout",
                 TaskRouteKind::LocalBuilderWithEscalation => "Builder",
                 TaskRouteKind::PlanFirst => "Architect Plan",
+                TaskRouteKind::Swarm => "Swarm",
             };
             let dur = format_duration_ms(report.elapsed_ms);
             let tok = format_token_usage(&report.usage);
@@ -1608,9 +1702,7 @@ impl ReplDock {
             let was_streamed = g.printed_stream_gap;
             g.collapse_thinking_if_active();
             g.flush_streaming_partial_to_scrollback();
-            g.status = None;
-            g.active_question = None;
-            g.agent_busy = false;
+            g.end_turn_state();
 
             if !was_streamed && !answer.trim().is_empty() {
                 g.pending_scrollback.push(String::new());
@@ -1634,17 +1726,10 @@ impl ReplDock {
     /// composer so nothing fires unexpectedly after an abort, and preserves current draft text.
     pub fn mark_interrupted(&self) {
         if let Ok(mut g) = self.shared.lock() {
+            g.collapse_thinking_if_active();
             g.flush_streaming_partial_to_scrollback();
-            g.status = None;
-            g.agent_busy = false;
-
-            if !g.queued.is_empty() {
-                let mut restored: Vec<String> = g.queued.drain(..).collect();
-                if !g.composer.is_empty() {
-                    restored.push(g.composer.text().to_string());
-                }
-                g.composer.set_text(restored.join("\n"));
-            }
+            g.end_turn_state();
+            g.restore_queued_to_composer();
 
             let badge = g.paint("33", "⏹ Interrupted");
             let note = g.paint("2", "(turn cancelled)");
@@ -1662,15 +1747,86 @@ impl ReplDock {
     }
 
     pub fn print_error(&self, err_msg: &str) {
+        self.print_error_inner(err_msg, false);
+    }
+
+    /// Reports a failed turn. Unlike `print_error`, queued follow-ups go back to the composer
+    /// instead of auto-running into the same failure.
+    pub fn print_turn_error(&self, err_msg: &str) {
+        self.print_error_inner(err_msg, true);
+    }
+
+    fn print_error_inner(&self, err_msg: &str, restore_queued: bool) {
         if let Ok(mut g) = self.shared.lock() {
+            g.collapse_thinking_if_active();
             g.flush_streaming_partial_to_scrollback();
-            g.status = None;
-            g.agent_busy = false;
+            g.end_turn_state();
+            // Piped stdin is a script: nothing would ever submit a restored composer.
+            if restore_queued && g.is_tty && !g.queued.is_empty() {
+                let n = g.queued.len();
+                g.restore_queued_to_composer();
+                g.transient_notice = Some((
+                    format!("{n} queued follow-up(s) moved back to the input (turn failed)"),
+                    Instant::now(),
+                ));
+            }
             let prefix = g.paint("1;31", "✘ Error:");
             g.pending_scrollback.push(format!("  {prefix} {err_msg}"));
             g.pending_scrollback.push(String::new());
             g.render();
         }
+    }
+
+    #[must_use]
+    pub fn is_tty(&self) -> bool {
+        self.is_tty
+    }
+
+    /// Shows a spinner row for a slow non-turn operation (e.g. an `ox` call from a slash command).
+    pub fn begin_status(&self, label: &str) {
+        if let Ok(mut g) = self.shared.lock() {
+            g.status = Some(DockStatus::Phase {
+                label: label.to_string(),
+                started_at: Instant::now(),
+            });
+            g.agent_busy = true;
+            g.render();
+        }
+    }
+
+    pub fn end_status(&self) {
+        if let Ok(mut g) = self.shared.lock() {
+            g.end_turn_state();
+            g.render();
+        }
+    }
+
+    /// Runs a blocking full-screen-ish picker that reads keys itself. Raw mode stays on; the
+    /// dock is erased and its reader thread paused so the two do not race for key events.
+    pub async fn run_raw_modal<T>(&self, f: impl FnOnce() -> T) -> T {
+        if !self.is_tty {
+            return f();
+        }
+        self.reader_paused.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Ok(mut g) = self.shared.lock() {
+            let mut clear_buf = String::new();
+            g.erase_dock_into(&mut clear_buf);
+            let _ = io::stdout().write_all(clear_buf.as_bytes());
+            let _ = io::stdout().flush();
+            g.raw_active = false;
+        }
+
+        let out = f();
+
+        // A modal may have left raw mode; the dock cannot work without it.
+        let _ = enable_raw_mode();
+        self.reader_paused.store(false, Ordering::SeqCst);
+        if let Ok(mut g) = self.shared.lock() {
+            g.raw_active = true;
+            g.render();
+        }
+        out
     }
 
     /// Temporarily suspends raw mode and dock rendering while running an interactive CLI flow
@@ -1755,7 +1911,7 @@ fn spawn_tty_reader(
                     let term_ev = match event::read() {
                         Ok(CtEvent::Key(k)) => Some(TermEvent::Key(k)),
                         Ok(CtEvent::Paste(s)) => Some(TermEvent::Paste(s)),
-                        Ok(CtEvent::Resize(w, _)) => Some(TermEvent::Resize(w)),
+                        Ok(CtEvent::Resize(w, h)) => Some(TermEvent::Resize(w, h)),
                         _ => None,
                     };
                     if term_ev.is_some_and(|ev| tx.send(ev).is_err()) {
@@ -1928,18 +2084,97 @@ mod tests {
             .push_back("second queued follow-up".to_string());
         shared.composer.set_text("currently typing");
 
-        // Simulate mark_interrupted logic
-        let mut restored: Vec<String> = shared.queued.drain(..).collect();
-        if !shared.composer.is_empty() {
-            restored.push(shared.composer.text().to_string());
-        }
-        shared.composer.set_text(restored.join("\n"));
+        shared.restore_queued_to_composer();
 
         assert!(shared.queued.is_empty());
         assert_eq!(
             shared.composer.text(),
             "first queued follow-up\nsecond queued follow-up\ncurrently typing"
         );
+    }
+
+    #[test]
+    fn dock_taller_than_screen_is_clamped_around_the_cursor() {
+        let rows: Vec<String> = (0..50).map(|i| format!("r{i}")).collect();
+
+        // Cursor near the bottom: keep the bottom window.
+        let (kept, cur, hidden) = clamp_dock_rows(rows.clone(), 48, 10);
+        assert_eq!(kept.len(), 10);
+        assert_eq!((kept[0].as_str(), kept[9].as_str()), ("r40", "r49"));
+        assert_eq!((cur, hidden), (8, 40));
+
+        // Cursor far above the bottom window: the window starts at the cursor.
+        let (kept, cur, hidden) = clamp_dock_rows(rows.clone(), 5, 10);
+        assert_eq!((kept[0].as_str(), kept.len()), ("r5", 10));
+        assert_eq!((cur, hidden), (0, 5));
+
+        // Fits: untouched.
+        let (kept, cur, hidden) = clamp_dock_rows(rows, 3, 80);
+        assert_eq!((kept.len(), cur, hidden), (50, 3, 0));
+    }
+
+    #[test]
+    fn display_text_expands_tabs_and_drops_control_chars() {
+        assert_eq!(dock_display_text("plain"), "plain");
+        assert_eq!(dock_display_text("a\tb\x07\x1b[1m"), "a    b[1m");
+        let wrapped = wrap_plain_line(&dock_display_text(&"\t".repeat(20)), 40);
+        assert!(wrapped.iter().all(|r| r.chars().count() <= 40));
+        assert_eq!(wrapped.len(), 2);
+    }
+
+    #[test]
+    fn interrupt_and_turn_error_clear_running_state() {
+        let dock = ReplDock::headless();
+        let arm = |dock: &ReplDock| {
+            let mut g = dock.shared.lock().unwrap();
+            g.agent_busy = true;
+            g.active_agent = Some("coding".into());
+            g.status = Some(DockStatus::Tool {
+                name: "bash".into(),
+                summary: String::new(),
+                started_at: Instant::now(),
+            });
+            g.active_question = Some(ActiveQuestionPrompt::new(Vec::new(), Box::new(|_| {})));
+            g.queued.push_back("follow-up".into());
+        };
+        let assert_idle = |dock: &ReplDock, queued_left: usize| {
+            let g = dock.shared.lock().unwrap();
+            assert!(!g.agent_busy);
+            assert!(
+                g.active_agent.is_none(),
+                "bottom bar would still say `running`"
+            );
+            assert!(g.status.is_none());
+            assert!(g.active_question.is_none());
+            assert_eq!(g.queued.len(), queued_left);
+        };
+
+        arm(&dock);
+        dock.mark_interrupted();
+        assert_idle(&dock, 0);
+
+        // Piped stdin: the queue is the rest of the script, and nothing could submit a
+        // restored composer, so a failed turn leaves it queued.
+        dock.shared.lock().unwrap().composer.clear();
+        arm(&dock);
+        dock.print_turn_error("ollama went away");
+        assert_idle(&dock, 1);
+        assert_eq!(dock.pop_next_queued().as_deref(), Some("follow-up"));
+
+        // At a terminal a failed turn must not let queued follow-ups auto-run into the
+        // same failure.
+        dock.shared.lock().unwrap().is_tty = true;
+        arm(&dock);
+        dock.print_turn_error("ollama went away");
+        assert_idle(&dock, 0);
+        assert_eq!(dock.shared.lock().unwrap().composer.text(), "follow-up");
+        assert_eq!(dock.pop_next_queued(), None);
+        dock.shared.lock().unwrap().is_tty = false;
+
+        // A plain (non-turn) error leaves the queue alone.
+        arm(&dock);
+        dock.print_error("Unknown think level");
+        assert_idle(&dock, 1);
     }
 
     #[test]

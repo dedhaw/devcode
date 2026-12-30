@@ -96,20 +96,63 @@ At startup, `devcode-ox` checks whether `ox init` (`.sageox/`) has been initiali
 
 ## First-Time Setup
 
-On first interactive launch (no config file anywhere), `devcode` runs `devcode setup` and asks for three agents:
+On first interactive launch (no config file anywhere), `devcode` runs `devcode setup`. It assigns three roles:
 
-- **Orchestrator** — plans (`/plan`), synthesizes research, escalates after 2 failed verifications. Cloud subscription / API / CLI, or local.
-- **Coding** — the Builder: read-before-edit changes + `sandbox-exec` verification (Ollama, per-role model/think level).
-- **Research** — the Scout: read-only exploration, briefs the orchestrator (Ollama, per-role model/think level).
+- **Orchestrator** — plans (`/plan`), writes swarm work orders, and takes escalations after 2 failed verifications. A local model, or a cloud subscription / API / CLI.
+- **Coding** — the Builder: read-before-edit changes + `sandbox-exec` verification (local Ollama model).
+- **Research** — the Scout: read-only exploration, briefs the orchestrator (local Ollama model).
 
-Setup starts `ollama serve` for you if needed, lists installed models, and pulls a missing one on request — no hand-run `ollama` commands. Choices persist to the global `config.toml` (`0600`, `[agents.*]`) and are re-runnable anytime:
+Setup starts `ollama serve` if needed and shows one table of installed models with size, tool-call support and thinking support. Pick a preset:
+
+1. **Swarm** — the largest tool-capable model orchestrates, the smallest one (of at least 4 GB) codes and researches.
+2. **Solo** — one model for every role.
+3. **Custom** — a model per role, by row number or tag (`cloud` for the orchestrator).
+
+It then loads each chosen model, checks that it answers with a tool call, and reports how much memory the set uses. Choices persist to the global `config.toml` (`0600`, `[agents.*]`).
 
 ```bash
-devcode setup            # interactive (prompts to reconfigure if already set up)
-devcode setup --force --local-only
+devcode setup                                   # interactive
+devcode setup --list                            # installed models, capabilities, current roles
+devcode setup --coding ornith-1.5:9b            # change one role, no prompts
+devcode setup --orchestrator muse-glimmer-1.5 --coding ornith-1.5 --research ornith-1.5
+devcode setup --all muse-glimmer-1.5            # one model for every role
+devcode setup --think coding=medium             # change a thinking level
+devcode setup --yes                             # accept the suggested assignment
 ```
 
-Non-interactive runs skip the wizard and use defaults; run `devcode setup` explicitly to configure.
+Role flags never pull a model: an uninstalled tag is an error that lists what is installed. Add `--no-test` to skip the load test. Inside the REPL, `/agents` shows the roles and `/agents coding <model>` switches one.
+
+## Swarm Mode
+
+Small local models build well when they get exact direction and a short context. Swarm mode gives them both:
+
+1. Evidence: the files the repo cache matches to the task are inlined for the orchestrator (no model call). For a diagnosis task ("the tests are failing, find the bug"), or when nothing matches, the Scout reads around first.
+2. The orchestrator writes 1–6 **work orders** (`swarm_max_orders`): file, symbol, the lines that change, what not to touch, and optional `depends_on`.
+3. The coding model executes the orders, each in a fresh context that holds only that order. Orders that touch different files run **in parallel**, up to `swarm_parallel` (default 3); an order with `depends_on` waits for those orders.
+4. devcode runs the orchestrator's final verification command. If it fails, the orchestrator reads the output and writes fix orders, up to `swarm_max_rounds` (default 2) times.
+
+The report ends with a timing line, e.g. `Timing: plan 18s · workers 35s (3 in 1 wave) · verify 0s`.
+
+```bash
+devcode -p "/swarm Add a category column to the inventory format"   # one task
+devcode --mode swarm                                                # every edit request in the session
+```
+
+In the REPL: `/swarm <task>`, or `/mode swarm` for the next turn.
+
+| Config key | Default | Meaning |
+| :--- | :--- | :--- |
+| `swarm_parallel` | `3` | Workers that may run at once |
+| `swarm_plan_think` | `low` | Thinking level of a local orchestrator while it writes work orders |
+| `swarm_worker_think` | `low` | Thinking level of the workers |
+| `swarm_worker_max_steps` | `24` | Most model steps per worker |
+| `swarm_worker_timeout_secs` | `900` | Longest one worker may run |
+| `swarm_scout` | `false` | Always run the Scout before planning |
+| `swarm_max_orders` / `swarm_max_rounds` | `6` / `2` | Orders per round / fix rounds |
+
+**Parallel workers need a parallel Ollama.** Ollama serves a model's requests one at a time unless the server is started with `OLLAMA_NUM_PARALLEL` (e.g. `OLLAMA_NUM_PARALLEL=4 ollama serve`); without it, parallel workers queue and finish no sooner than serial ones. Each parallel slot adds context memory for that model.
+
+With a local orchestrator that differs from the coding model, `/plan` and 2-strike escalation also go to the orchestrator model.
 
 ## Quick Start & Commands
 
@@ -146,6 +189,8 @@ make install                                           # Install `devcode` binar
 ### Interactive REPL Slash Commands
 
 Inside `devcode` (`make run`), use:
+- `/swarm <task>` — The orchestrator writes detailed work orders; the coding model executes each in a fresh context.
+- `/agents [role model]` — Show the model behind each role, or switch one.
 - `/plan <topic>` — Create a SageOx ledger plan (when `.sageox/` is present) or local `.devcode/plans/*.md`.
 - `/scout <query>` — Run a fast read-only local Scout turn on `inkling-2-mini-64k` (`think: low`).
 - `/think <level>` — Dial local `inkling-2-mini-64k` thinking (`none | minimal | low | medium | high | xhigh | max`).

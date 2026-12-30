@@ -13,8 +13,7 @@ devcode-core.workspace = true
 devcode-ox.workspace = true
 devcode-providers.workspace = true
 devcode-tools.workspace = true
+futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-
-[dev-dependencies]
 tokio.workspace = true

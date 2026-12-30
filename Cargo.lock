@@ -400,6 +400,7 @@ dependencies = [
  "devcode-ox",
  "devcode-providers",
  "devcode-tools",
+ "futures-util",
  "serde",
  "serde_json",
  "tokio",

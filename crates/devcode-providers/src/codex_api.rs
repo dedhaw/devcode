@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use devcode_core::{
@@ -16,7 +14,7 @@ use crate::{
         resolve_fresh_credential,
         store::{ProviderId, StoredCredential},
     },
-    CompletionRequest, ModelProvider,
+    cloud_http_client, send_with_retry, CompletionRequest, ModelProvider,
 };
 
 const CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
@@ -31,12 +29,8 @@ pub struct OpenAiCodexProvider {
 impl OpenAiCodexProvider {
     #[must_use]
     pub fn new(model_override: Option<String>) -> Self {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(180))
-            .build()
-            .unwrap_or_else(|_| Client::new());
         Self {
-            client,
+            client: cloud_http_client(true),
             model: model_override.unwrap_or_else(|| "gpt-5-codex".to_string()),
         }
     }
@@ -127,7 +121,7 @@ impl ModelProvider for OpenAiCodexProvider {
         }
 
         let session_id = Uuid::new_v4().to_string();
-        let mut resp = self
+        let http_req = self
             .client
             .post(CODEX_RESPONSES_URL)
             .bearer_auth(&access_token)
@@ -136,10 +130,9 @@ impl ModelProvider for OpenAiCodexProvider {
             .header("originator", "devcode")
             .header("session-id", &session_id)
             .header("Accept", "text/event-stream")
-            .json(&body)
-            .send()
-            .await
-            .context("failed calling OpenAI Codex Responses API")?;
+            .json(&body);
+        // Retries happen only here, before any SSE byte has been consumed.
+        let mut resp = send_with_retry(http_req, "OpenAI Codex API", Some(sink)).await?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -152,12 +145,11 @@ impl ModelProvider for OpenAiCodexProvider {
         let mut thinking = String::new();
         let mut calls = Vec::new();
         let mut usage = TokenUsage::default();
+        let mut outcome = CodexStreamOutcome::default();
 
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .context("failed reading OpenAI Codex SSE chunk")?
-        {
+        while let Some(chunk) = resp.chunk().await.context(
+            "failed reading OpenAI Codex SSE chunk (stream went silent or the connection dropped)",
+        )? {
             buf.extend_from_slice(&chunk);
             while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
                 let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
@@ -168,6 +160,7 @@ impl ModelProvider for OpenAiCodexProvider {
                     &mut thinking,
                     &mut calls,
                     &mut usage,
+                    &mut outcome,
                     sink,
                 );
             }
@@ -180,9 +173,11 @@ impl ModelProvider for OpenAiCodexProvider {
                 &mut thinking,
                 &mut calls,
                 &mut usage,
+                &mut outcome,
                 sink,
             );
         }
+        outcome.into_result()?;
 
         Ok(CompletionResponse {
             content: text,
@@ -204,18 +199,58 @@ fn to_responses_tool(def: &ToolDefinition) -> Value {
     })
 }
 
+/// How the SSE stream ended. Failures arrive in-band with HTTP 200, so the
+/// stream only counts as a success once `response.completed` was seen.
+#[derive(Debug, Default)]
+struct CodexStreamOutcome {
+    completed: bool,
+    failure: Option<String>,
+}
+
+impl CodexStreamOutcome {
+    fn into_result(self) -> Result<()> {
+        if let Some(failure) = self.failure {
+            anyhow::bail!("OpenAI Codex stream failed: {failure}");
+        }
+        if !self.completed {
+            anyhow::bail!(
+                "OpenAI Codex stream ended before response.completed (connection dropped or response cut off)"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn codex_error_text(ev: &Value) -> String {
+    let nested = ev.get("response").unwrap_or(ev);
+    [
+        nested.get("error").and_then(|e| e.get("message")),
+        nested
+            .get("incomplete_details")
+            .and_then(|d| d.get("reason")),
+        ev.get("error").and_then(|e| e.get("message")),
+        ev.get("message"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(Value::as_str)
+    .map_or_else(|| ev.to_string(), str::to_string)
+}
+
 fn process_codex_sse_line(
     line: &str,
     text: &mut String,
     thinking: &mut String,
     calls: &mut Vec<ToolCall>,
     usage: &mut TokenUsage,
+    outcome: &mut CodexStreamOutcome,
     sink: &dyn EventSink,
 ) {
-    let Some(data) = line.strip_prefix("data: ") else {
+    let Some(data) = line.strip_prefix("data:") else {
         return;
     };
-    if data.trim() == "[DONE]" {
+    let data = data.trim();
+    if data.is_empty() || data == "[DONE]" {
         return;
     }
     let Ok(ev) = serde_json::from_str::<Value>(data) else {
@@ -265,12 +300,81 @@ fn process_codex_sse_line(
                 }
             }
         }
+        Some(kind @ ("response.failed" | "response.incomplete" | "error")) => {
+            outcome
+                .failure
+                .get_or_insert_with(|| format!("{kind}: {}", codex_error_text(&ev)));
+        }
         Some("response.completed") => {
+            outcome.completed = true;
             if let Some(u) = ev.get("response").and_then(|r| r.get("usage")) {
                 usage.input_tokens = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
                 usage.output_tokens = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_stream(sse: &str) -> (String, Result<()>) {
+        let (mut text, mut thinking, mut calls) = (String::new(), String::new(), Vec::new());
+        let mut usage = TokenUsage::default();
+        let mut outcome = CodexStreamOutcome::default();
+        for line in sse.lines() {
+            process_codex_sse_line(
+                line,
+                &mut text,
+                &mut thinking,
+                &mut calls,
+                &mut usage,
+                &mut outcome,
+                &NoopEventSink,
+            );
+        }
+        (text, outcome.into_result())
+    }
+
+    #[test]
+    fn completed_stream_succeeds_with_or_without_space_after_data() {
+        let (text, result) = run_stream(concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"plan \"}\n",
+            "data:{\"type\":\"response.output_text.delta\",\"delta\":\"done\"}\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n",
+            "data: [DONE]\n",
+        ));
+        assert_eq!(text, "plan done");
+        result.unwrap();
+    }
+
+    #[test]
+    fn in_stream_failure_is_reported_with_the_server_message() {
+        let (_, result) = run_stream(
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"usage_limit_reached\",\"message\":\"You have hit your usage limit.\"}}}\n",
+        );
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("response.failed: You have hit your usage limit."));
+
+        let (_, result) = run_stream(
+            "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n",
+        );
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("max_output_tokens"));
+    }
+
+    #[test]
+    fn stream_that_ends_early_is_not_a_success() {
+        let (text, result) =
+            run_stream("data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n");
+        assert_eq!(text, "partial");
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("ended before response.completed"));
     }
 }

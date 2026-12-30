@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result};
@@ -253,13 +254,7 @@ impl CredentialVault {
                 if let Some(parent) = path.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fs::write(&path, serialized)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-                }
-                Ok(())
+                write_private_file_atomically(&path, &serialized)
             }
         }
     }
@@ -295,6 +290,53 @@ impl CredentialVault {
         }
         Ok(existed)
     }
+}
+
+/// Writes `contents` to a sibling temp file created owner-only, then renames
+/// it over `path`, so a concurrent reader sees the old or the new file and
+/// never a half-written one.
+fn write_private_file_atomically(path: &Path, contents: &str) -> Result<()> {
+    let mut tmp_name = path.as_os_str().to_owned();
+    tmp_name.push(format!(".tmp-{}", std::process::id()));
+    let tmp = PathBuf::from(tmp_name);
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let written = opts
+        .open(&tmp)
+        .and_then(|mut file| {
+            file.write_all(contents.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written.with_context(|| format!("failed writing {}", path.display()))
+}
+
+/// Takes the cross-process advisory lock that serialises OAuth token refresh
+/// (refresh tokens rotate, so two sessions must not both spend the same one).
+/// Blocks until the lock is free; it is released when the file is dropped.
+/// `None` means locking is unavailable and the caller proceeds without it.
+pub(crate) fn lock_for_refresh() -> Option<fs::File> {
+    let path = CredentialVault::file_path().with_extension("lock");
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).ok()?;
+    }
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .ok()?;
+    file.lock().ok()?;
+    Some(file)
 }
 
 fn migrate_legacy_fields(payload: &mut AuthFilePayload) {
@@ -396,5 +438,28 @@ mod tests {
         let cred = parsed.credentials.get("copilot").unwrap();
         assert_eq!(cred.primary_secret(), "gho_legacy1234567890");
         assert_eq!(cred.masked_preview(), "gho_****...7890");
+    }
+
+    #[test]
+    fn atomic_write_replaces_the_file_and_leaves_no_temp_file() {
+        let dir = std::env::temp_dir().join(format!("devcode-store-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("auth.json");
+
+        write_private_file_atomically(&path, "{\"credentials\":{}}").unwrap();
+        write_private_file_atomically(&path, "{\"credentials\":{\"a\":1}}").unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "{\"credentials\":{\"a\":1}}"
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
