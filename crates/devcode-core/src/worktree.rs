@@ -12,6 +12,7 @@ use crate::process::run_sync_with_timeout;
 const STALE_WORKTREE_AGE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 /// Upper bound on removals per startup so pruning cannot noticeably delay a session.
 const MAX_PRUNED_PER_RUN: usize = 4;
+const MAX_PRUNE_CANDIDATES_PER_RUN: usize = 12;
 
 /// Manages an isolated git worktree + session branch (`devcode/<session>`) so local
 /// agent edits never collide with uncommitted work in the user's primary checkout and
@@ -132,24 +133,37 @@ impl SessionWorktree {
             return 0;
         };
         let now = SystemTime::now();
+        let mut candidates: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|entry| {
+                entry.file_name().to_string_lossy().starts_with("devcode-")
+                    && entry.path().join(".git").is_file()
+                    && entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|mtime| now.duration_since(mtime).ok())
+                        .is_some_and(|age| age >= max_age)
+            })
+            .map(|entry| entry.path())
+            .collect();
+        if candidates.is_empty() {
+            return 0;
+        }
+        // Each check costs git calls on the startup path, so look at a bounded window and
+        // move it every run: old dirty worktrees must not hide the removable ones for good.
+        candidates.sort();
+        let start = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as usize)
+            % candidates.len();
+        candidates.rotate_left(start);
         let mut removed = 0usize;
-        for entry in entries.flatten() {
+        for path in candidates.iter().take(MAX_PRUNE_CANDIDATES_PER_RUN) {
             if removed >= MAX_PRUNED_PER_RUN {
                 break;
             }
-            let path = entry.path();
-            let is_session_dir = entry.file_name().to_string_lossy().starts_with("devcode-")
-                && path.join(".git").is_file();
-            let is_old = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|mtime| now.duration_since(mtime).ok())
-                .is_some_and(|age| age >= max_age);
-            if !is_session_dir || !is_old {
-                continue;
-            }
-            if prune_one(repo_root, &path).unwrap_or(false) {
+            if prune_one(repo_root, path).unwrap_or(false) {
                 removed += 1;
             }
         }
@@ -415,6 +429,48 @@ mod tests {
 
         let _ = dirty.remove();
         let _ = committed.remove();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn prune_stale_examines_a_bounded_number_of_worktrees_per_run() {
+        let tmp = init_repo("prune-cap");
+        let total = MAX_PRUNE_CANDIDATES_PER_RUN + 3;
+        let dirty: Vec<_> = (0..total)
+            .map(|i| {
+                let wt = SessionWorktree::create_isolated(&tmp, &format!("dirty-{i}")).unwrap();
+                fs::write(wt.worktree_path.join("wip.rs"), "fn wip() {}\n").unwrap();
+                wt
+            })
+            .collect();
+        // Committing in the origin makes every later `git status` in a worktree observable:
+        // an examined worktree gets its index refreshed.
+        let index_of = |wt: &SessionWorktree| {
+            let git_dir = git_stdout(&wt.worktree_path, &["rev-parse", "--git-dir"]).unwrap();
+            PathBuf::from(git_dir).join("index")
+        };
+        let indexes: Vec<_> = dirty.iter().map(index_of).collect();
+        let before: Vec<_> = indexes
+            .iter()
+            .map(|p| fs::metadata(p).unwrap().modified().unwrap())
+            .collect();
+        for wt in &dirty {
+            // Same content, new mtime: status must rewrite the index to record it.
+            fs::write(wt.worktree_path.join("README.md"), "# demo\n").unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(1100));
+
+        assert_eq!(SessionWorktree::prune_stale(&tmp, Duration::ZERO), 0);
+        let examined = indexes
+            .iter()
+            .zip(&before)
+            .filter(|(p, old)| fs::metadata(p).unwrap().modified().unwrap() != **old)
+            .count();
+        assert_eq!(examined, MAX_PRUNE_CANDIDATES_PER_RUN);
+
+        for wt in &dirty {
+            let _ = wt.remove();
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 

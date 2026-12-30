@@ -34,7 +34,11 @@ fn prompt(msg: &str) -> Result<String> {
     print!("{msg}");
     io::stdout().flush()?;
     let mut line = String::new();
-    io::stdin().read_line(&mut line)?;
+    // End of input is not an answer: taking the default would pull, test and save unasked.
+    if io::stdin().read_line(&mut line)? == 0 {
+        println!();
+        anyhow::bail!("input ended before setup was confirmed; setup was not saved");
+    }
     Ok(line.trim().to_string())
 }
 
@@ -45,7 +49,7 @@ fn prompt_default(msg: &str, default: &str) -> Result<String> {
 
 fn prompt_yes(msg: &str, default_yes: bool) -> Result<bool> {
     let hint = if default_yes { "[Y/n]" } else { "[y/N]" };
-    let v = prompt(&format!("{msg} {hint} ")).unwrap_or_default();
+    let v = prompt(&format!("{msg} {hint} "))?;
     Ok(match v.to_ascii_lowercase().as_str() {
         "" => default_yes,
         "y" | "yes" => true,
@@ -98,13 +102,15 @@ fn print_agents(agents: &AgentsConfig) {
 }
 
 /// Ensures Ollama is up (spawning `ollama serve` if needed) and returns a
-/// provider handle + installed model list. `Ok(None)`-style failure is
-/// reported but non-fatal: the user can still pick a model to pull later.
-async fn ensure_ollama(cfg: &DevcodeConfig) -> (OllamaProvider, Vec<InstalledModel>) {
+/// provider handle plus the installed-model listing, which is an error when
+/// the server still cannot be reached.
+async fn ensure_ollama(
+    cfg: &DevcodeConfig,
+) -> Result<(OllamaProvider, Result<Vec<InstalledModel>>)> {
     let probe = OllamaProvider::new(&cfg.ollama_base_url, DEFAULT_MODEL, cfg.local_num_ctx);
     if !probe.is_reachable().await {
         println!("  Ollama not reachable at {}.", cfg.ollama_base_url);
-        if prompt_yes("Start `ollama serve` for you?", true).unwrap_or(false) {
+        if prompt_yes("Start `ollama serve` for you?", true)? {
             let sp = SpinnerTask::start("Starting `ollama serve`…");
             let started = probe.ensure_server_running().await;
             sp.finish_clear();
@@ -117,8 +123,8 @@ async fn ensure_ollama(cfg: &DevcodeConfig) -> (OllamaProvider, Vec<InstalledMod
             }
         }
     }
-    let models = probe.list_installed_models().await.unwrap_or_default();
-    (probe, models)
+    let listed = probe.list_installed_models().await;
+    Ok((probe, listed))
 }
 
 /// Human-readable size for `ollama ls` rows (e.g. `19 GB`, `6.6 GB`).
@@ -133,7 +139,7 @@ pub fn format_size(bytes: u64) -> String {
     }
 }
 
-fn role_think(kind: AgentKind) -> ThinkLevel {
+pub(crate) fn role_think(kind: AgentKind) -> ThinkLevel {
     match kind {
         AgentKind::Research => ThinkLevel::Low,
         AgentKind::Coding => ThinkLevel::High,
@@ -180,6 +186,23 @@ impl SetupOptions {
             || self.research.is_some()
             || !self.think.is_empty()
     }
+
+    /// True when a flag names a local model, which has to be checked against the installed list.
+    fn names_local_model(&self) -> bool {
+        self.all.is_some()
+            || self.coding.is_some()
+            || self.research.is_some()
+            || self
+                .orchestrator
+                .as_deref()
+                .is_some_and(|v| cloud_backend(v).is_none())
+    }
+}
+
+/// `auto` or a provider id, normalised; `None` for anything else (a local model tag).
+fn cloud_backend(raw: &str) -> Option<String> {
+    let v = raw.trim().to_ascii_lowercase();
+    (v == "auto" || ProviderId::parse(&v).is_some()).then_some(v)
 }
 
 /// An installed model plus what Ollama says it can do (`None` = not reported).
@@ -319,9 +342,6 @@ fn one_line(agents: &AgentsConfig) -> String {
 #[must_use]
 pub fn resolve_installed(installed: &[String], tag: &str) -> Option<String> {
     let tag = tag.trim();
-    if tag.is_empty() {
-        return installed.first().cloned();
-    }
     if installed.iter().any(|m| m == tag) {
         return Some(tag.to_string());
     }
@@ -368,11 +388,8 @@ async fn pick_cloud_agent(kind: AgentKind, default_backend: &str) -> Result<Agen
             None => anyhow::bail!("unknown provider `{v}`"),
         }
     };
-    let model = match prompt_default("Model override (blank = provider default)", "") {
-        Ok(m) if m.is_empty() => None,
-        Ok(m) => Some(m),
-        Err(_) => None,
-    };
+    let model =
+        Some(prompt("Model override (blank = provider default): ")?).filter(|m| !m.is_empty());
     let _ = default_backend;
     if let Some(pid) = ProviderId::parse(&backend) {
         let status = check_single_provider(pid, false).await;
@@ -500,6 +517,59 @@ async fn choose_interactively(
     }
 }
 
+/// Ollama cannot be reached, so no local model can be listed, pulled or tested: the saved
+/// roles can still be kept, and the orchestrator can still move to a cloud provider.
+async fn choose_without_ollama(cfg: &DevcodeConfig, local_only: bool) -> Result<AgentsConfig> {
+    println!("\nOllama is down, so local models cannot be listed or changed right now.");
+    println!("  1) Keep    {}", one_line(&cfg.agents));
+    let count = if local_only {
+        1
+    } else {
+        println!(
+            "  2) Cloud   keep coding and research, pick a cloud provider for the orchestrator"
+        );
+        2
+    };
+    let choice = loop {
+        let raw = prompt("Choice [1]: ")?;
+        match parse_menu_choice(&raw, count, 0) {
+            Some(c) => break c,
+            None => println!("  Enter a number from 1 to {count}."),
+        }
+    };
+    let mut agents = cfg.agents.clone();
+    if choice == 1 {
+        agents.orchestrator =
+            pick_cloud_agent(AgentKind::Orchestrator, &cfg.agents.orchestrator.backend).await?;
+    }
+    Ok(agents)
+}
+
+/// A model that reports no `thinking` capability rejects a thinking level, so its roles
+/// run with thinking off. Returns the models that were changed.
+fn disable_unsupported_thinking(agents: &mut AgentsConfig, rows: &[ModelRow]) -> Vec<String> {
+    let mut changed = Vec::new();
+    for kind in ROLES {
+        let agent = agents.get_mut(kind);
+        if !agent.backend.eq_ignore_ascii_case("local") {
+            continue;
+        }
+        let Some(model) = agent.model.clone() else {
+            continue;
+        };
+        let no_thinking = rows
+            .iter()
+            .any(|r| r.model.name == model && r.thinking == Some(false));
+        if no_thinking && agent.think != Some(ThinkLevel::None) {
+            agent.think = Some(ThinkLevel::None);
+            if !changed.contains(&model) {
+                changed.push(model);
+            }
+        }
+    }
+    changed
+}
+
 fn solo_agents(model: &str) -> AgentsConfig {
     AgentsConfig {
         orchestrator: local_agent(AgentKind::Orchestrator, model),
@@ -538,9 +608,15 @@ pub fn apply_assignments(
         let Some(raw) = flag.as_ref().or(opts.all.as_ref()) else {
             continue;
         };
+        if raw.trim().is_empty() {
+            anyhow::bail!(
+                "`--{}` needs a model name",
+                if flag.is_some() { kind.label() } else { "all" }
+            );
+        }
         let cloud = (kind == AgentKind::Orchestrator && flag.is_some())
-            .then(|| raw.trim().to_ascii_lowercase())
-            .filter(|v| v == "auto" || ProviderId::parse(v).is_some());
+            .then(|| cloud_backend(raw))
+            .flatten();
         *agents.get_mut(kind) = match cloud {
             Some(backend) => AgentConfig {
                 backend,
@@ -594,9 +670,13 @@ fn local_models(agents: &AgentsConfig) -> Vec<String> {
 
 /// Loads `model` at the configured context size and asks for one tool call.
 /// Returns how long it took and whether the model produced the tool call.
-async fn test_model(cfg: &DevcodeConfig, model: &str) -> Result<(std::time::Duration, bool)> {
+async fn test_model(
+    cfg: &DevcodeConfig,
+    model: &str,
+    think: ThinkLevel,
+) -> Result<(std::time::Duration, bool)> {
     let provider = OllamaProvider::new(&cfg.ollama_base_url, model, cfg.local_num_ctx)
-        .with_guards(std::time::Duration::from_secs(180), 8_000);
+        .with_guards(test_deadline(cfg), 8_000);
     let started = std::time::Instant::now();
     let resp = provider
         .complete(CompletionRequest {
@@ -613,11 +693,17 @@ async fn test_model(cfg: &DevcodeConfig, model: &str) -> Result<(std::time::Dura
                     "required": ["ok"]
                 }),
             }],
-            think: ThinkLevel::Low,
+            think,
             temperature: Some(0.0),
         })
         .await?;
     Ok((started.elapsed(), !resp.tool_calls.is_empty()))
+}
+
+/// The runtime waits 3x the step timeout for a cold model to start answering; the test's one
+/// deadline covers the same cold load, so it must not be tighter.
+fn test_deadline(cfg: &DevcodeConfig) -> std::time::Duration {
+    std::time::Duration::from_secs(cfg.local_step_timeout_secs.saturating_mul(3).max(180))
 }
 
 fn system_memory_bytes() -> Option<u64> {
@@ -631,7 +717,12 @@ fn system_memory_bytes() -> Option<u64> {
 
 /// Loads each chosen model once and reports load time, tool calling and memory.
 /// Returns false when a model cannot do the job.
-async fn test_agents(cfg: &DevcodeConfig, ollama: &OllamaProvider, agents: &AgentsConfig) -> bool {
+async fn test_agents(
+    cfg: &DevcodeConfig,
+    ollama: &OllamaProvider,
+    agents: &AgentsConfig,
+    rows: &[ModelRow],
+) -> bool {
     let models = local_models(agents);
     let mut all_ok = true;
     println!(
@@ -640,7 +731,15 @@ async fn test_agents(cfg: &DevcodeConfig, ollama: &OllamaProvider, agents: &Agen
     );
     for model in &models {
         let sp = SpinnerTask::start(format!("Loading `{model}`…"));
-        let outcome = test_model(cfg, model).await;
+        let no_thinking = rows
+            .iter()
+            .any(|r| &r.model.name == model && r.thinking == Some(false));
+        let think = if no_thinking {
+            ThinkLevel::None
+        } else {
+            ThinkLevel::Low
+        };
+        let outcome = test_model(cfg, model, think).await;
         sp.finish_clear();
         match outcome {
             Ok((took, true)) => println!(
@@ -656,7 +755,16 @@ async fn test_agents(cfg: &DevcodeConfig, ollama: &OllamaProvider, agents: &Agen
             }
             Err(err) => {
                 all_ok = false;
-                println!("  FAIL  {model} — {err:#}");
+                let text = format!("{err:#}");
+                if text.contains("timeout") || text.contains("timed out") {
+                    println!(
+                        "  FAIL  {model} — did not load and answer within {}s (a cold load at num_ctx {} can be slow: re-run, or lower `local_num_ctx`)",
+                        test_deadline(cfg).as_secs(),
+                        cfg.local_num_ctx
+                    );
+                } else {
+                    println!("  FAIL  {model} — {text}");
+                }
             }
         }
     }
@@ -696,13 +804,11 @@ pub async fn run_setup(opts: &SetupOptions) -> Result<DevcodeConfig> {
     let mut cfg = DevcodeConfig::load(None)?;
     let scripted = opts.has_assignments() || opts.yes;
 
-    let (ollama, installed) = if scripted || opts.list {
+    let (ollama, listed) = if scripted || opts.list {
         let probe = OllamaProvider::new(&cfg.ollama_base_url, DEFAULT_MODEL, cfg.local_num_ctx);
-        if !probe.ensure_server_running().await {
-            println!("  Ollama is not reachable at {} — install it (`brew install ollama`) or start `ollama serve`.", cfg.ollama_base_url);
-        }
-        let models = probe.list_installed_models().await.unwrap_or_default();
-        (probe, models)
+        probe.ensure_server_running().await;
+        let listed = probe.list_installed_models().await;
+        (probe, listed)
     } else {
         if cfg.setup_completed && !opts.force {
             println!("devcode is already set up:");
@@ -712,8 +818,25 @@ pub async fn run_setup(opts: &SetupOptions) -> Result<DevcodeConfig> {
             }
         }
         println!("=== devcode setup ===\nThree roles: the orchestrator plans, reviews and takes escalations; coding edits and verifies; research explores read-only.");
-        ensure_ollama(&cfg).await
+        ensure_ollama(&cfg).await?
     };
+    // A failed listing is "Ollama is down", not "nothing is installed".
+    let ollama_down = listed.as_ref().err().map(|e| format!("{e:#}"));
+    let installed = listed.unwrap_or_default();
+    if let Some(err) = &ollama_down {
+        let unreachable = format!(
+            "Ollama is not reachable at {} ({err}); start it with `ollama serve` (install: `brew install ollama`) and run this again",
+            cfg.ollama_base_url
+        );
+        if opts.list || !cfg.setup_completed || (scripted && opts.names_local_model()) {
+            anyhow::bail!("{unreachable}");
+        }
+        if scripted && !opts.no_test {
+            anyhow::bail!(
+                "{unreachable}, or pass `--no-test` to save this change without loading the models"
+            );
+        }
+    }
     let rows = model_rows(&ollama, &installed).await;
     if !rows.is_empty() {
         println!("\nLocal models (Ollama at {}):", cfg.ollama_base_url);
@@ -740,6 +863,8 @@ pub async fn run_setup(opts: &SetupOptions) -> Result<DevcodeConfig> {
             })?
         };
         apply_assignments(&base, opts, &rows)?
+    } else if ollama_down.is_some() {
+        choose_without_ollama(&cfg, opts.local_only).await?
     } else {
         choose_interactively(&cfg, &rows, opts.local_only).await?
     };
@@ -753,7 +878,7 @@ pub async fn run_setup(opts: &SetupOptions) -> Result<DevcodeConfig> {
             );
         }
     }
-    if !scripted {
+    if !scripted && ollama_down.is_none() {
         for model in local_models(&agents) {
             if !ensure_pulled(&ollama, &rows, &model).await? {
                 anyhow::bail!("`{model}` is not installed; setup was not saved");
@@ -768,15 +893,25 @@ pub async fn run_setup(opts: &SetupOptions) -> Result<DevcodeConfig> {
         }
     }
 
+    for model in disable_unsupported_thinking(&mut agents, &rows) {
+        println!(
+            "\n  Note: Ollama reports that `{model}` does not support thinking, so its roles run with think: none."
+        );
+    }
+
     let run_test = !opts.no_test
+        && ollama_down.is_none()
         && !local_models(&agents).is_empty()
         && (scripted || prompt_yes("\nLoad and test the chosen models now?", true)?);
-    if run_test
-        && !test_agents(&cfg, &ollama, &agents).await
-        && !scripted
-        && !prompt_yes("\nA model failed the test. Save this setup anyway?", false)?
-    {
-        anyhow::bail!("setup was not saved");
+    if run_test && !test_agents(&cfg, &ollama, &agents, &rows).await {
+        if scripted {
+            anyhow::bail!(
+                "a model failed the load test; setup was not saved (re-run with `--no-test` to save anyway)"
+            );
+        }
+        if !prompt_yes("\nA model failed the test. Save this setup anyway?", false)? {
+            anyhow::bail!("setup was not saved");
+        }
     }
 
     for kind in ROLES {
@@ -929,6 +1064,65 @@ mod tests {
             ..Default::default()
         };
         assert!(apply_assignments(&base, &bad_think, &rows).is_err());
+    }
+
+    #[test]
+    fn blank_role_flag_is_an_error_not_the_first_installed_model() {
+        let rows = four_models();
+        let base = solo_agents("ornith-1.5:9b");
+        for opts in [
+            SetupOptions {
+                coding: Some(String::new()),
+                ..Default::default()
+            },
+            SetupOptions {
+                all: Some("  ".into()),
+                ..Default::default()
+            },
+        ] {
+            let err = apply_assignments(&base, &opts, &rows)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("needs a model name"), "{err}");
+        }
+        let names = vec!["a:1".to_string()];
+        assert_eq!(resolve_installed(&names, ""), None);
+    }
+
+    #[test]
+    fn roles_on_a_model_without_thinking_run_with_thinking_off() {
+        let mut rows = four_models();
+        rows[1].thinking = Some(false);
+        let mut agents = suggest_agents(&rows).unwrap();
+        let changed = disable_unsupported_thinking(&mut agents, &rows);
+        assert_eq!(changed, vec!["ornith-1.5:9b".to_string()]);
+        assert_eq!(agents.coding.think, Some(ThinkLevel::None));
+        assert_eq!(agents.research.think, Some(ThinkLevel::None));
+        assert_eq!(agents.orchestrator.think, Some(ThinkLevel::XHigh));
+    }
+
+    #[test]
+    fn only_local_model_flags_need_the_installed_list() {
+        let cloud = SetupOptions {
+            orchestrator: Some("Claude-CLI".into()),
+            think: vec!["coding=low".into()],
+            ..Default::default()
+        };
+        assert!(!cloud.names_local_model());
+        let local = SetupOptions {
+            orchestrator: Some("qwen4:35b-a3b".into()),
+            ..Default::default()
+        };
+        assert!(local.names_local_model());
+    }
+
+    #[test]
+    fn model_test_allows_as_long_as_a_runtime_cold_load() {
+        let cfg = DevcodeConfig::default();
+        assert_eq!(
+            test_deadline(&cfg).as_secs(),
+            cfg.local_step_timeout_secs * 3
+        );
     }
 
     #[test]

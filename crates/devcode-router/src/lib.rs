@@ -24,7 +24,7 @@ use devcode_providers::{
     build_agent_ollama_provider, ollama::OllamaProvider, resolve_cloud_provider, CompletionRequest,
     ModelProvider,
 };
-use devcode_tools::ToolExecutor;
+use devcode_tools::{is_verification_command, ToolExecutor};
 use serde::Deserialize;
 
 /// Background SageOx telemetry (`session log`, murmurs) must never hold a turn open.
@@ -33,8 +33,8 @@ const OX_TELEMETRY_TIMEOUT: Duration = Duration::from_secs(15);
 const OX_INLINE_TIMEOUT: Duration = Duration::from_secs(20);
 const OX_PLAN_ENRICH_TIMEOUT: Duration = Duration::from_secs(45);
 const OX_PLAN_SAVE_TIMEOUT: Duration = Duration::from_secs(90);
-/// The CLI-bridge cloud provider has no timeout of its own.
-const CLOUD_CALL_TIMEOUT: Duration = Duration::from_secs(240);
+/// Backstop above the cloud providers' own budgets (CLI bridge 900s, HTTP idle timeouts).
+const CLOUD_CALL_TIMEOUT: Duration = Duration::from_secs(960);
 /// A local orchestrator shares the GPU with the coding model, so it gets longer.
 const LOCAL_LEAD_TIMEOUT: Duration = Duration::from_secs(900);
 const GUARD_STUCK_REASON: &str = "local model hit the thinking/timeout guard while reasoning";
@@ -267,6 +267,9 @@ pub struct HybridOrchestrator {
     seen_whisper_ids: HashSet<String>,
     /// Tail of the ordered background SageOx telemetry chain (see `queue_ox_job`).
     ox_telemetry_tail: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Progress of the swarm turn in flight. It lives here, not in the turn future,
+    /// so an interrupted turn (its future is dropped) can still be closed with a note.
+    swarm_in_flight: std::sync::Mutex<Option<SwarmInFlight>>,
 }
 
 #[derive(Debug, Clone)]
@@ -430,6 +433,7 @@ impl HybridOrchestrator {
             tool_step_counter: 0,
             seen_whisper_ids: HashSet::new(),
             ox_telemetry_tail: std::sync::Mutex::new(None),
+            swarm_in_flight: std::sync::Mutex::new(None),
         })
     }
 
@@ -480,7 +484,9 @@ impl HybridOrchestrator {
 
     /// Finalizes the active SageOx recording session (`ox agent <id> session stop`)
     /// so recorded turns sync cleanly to the team ledger on exit.
-    pub async fn finalize_session(&self) {
+    /// Flushes telemetry, stops the ox recording and drops a session worktree that
+    /// was never used. The error is the recording's: it was not confirmed saved.
+    pub async fn finalize_session(&self) -> Result<()> {
         let tail = self
             .ox_telemetry_tail
             .lock()
@@ -489,7 +495,12 @@ impl HybridOrchestrator {
         if let Some(handle) = tail {
             let _ = tokio::time::timeout(OX_INLINE_TIMEOUT, handle).await;
         }
-        let _ = self.ox.stop_session().await;
+        let stopped = self.ox.stop_session().await;
+        if let Some(wt) = self.worktree.clone() {
+            // Refuses anything dirty or with commits, so only idle sessions are dropped.
+            let _ = tokio::task::spawn_blocking(move || wt.remove_if_unused()).await;
+        }
+        stopped
     }
 
     /// Runs a SageOx telemetry call off the turn's critical path. Jobs run one at a
@@ -554,7 +565,30 @@ impl HybridOrchestrator {
     /// A turn with no completed tool step is dropped entirely; otherwise its request
     /// and completed steps are kept (their side effects are on disk) and closed with a note.
     pub fn rollback_interrupted_turn(&mut self, checkpoint: usize) {
+        let flight = self.swarm_flight().take();
+        if let Some(flight) = flight {
+            self.close_interrupted_swarm(&flight);
+            return;
+        }
         self.settle_unfinished_turn(checkpoint, "interrupted by the user");
+    }
+
+    fn swarm_flight(&self) -> std::sync::MutexGuard<'_, Option<SwarmInFlight>> {
+        self.swarm_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A swarm turn that never started a worker is dropped; otherwise the request is
+    /// kept and closed with a note, because the workers' edits are on disk.
+    fn close_interrupted_swarm(&mut self, flight: &SwarmInFlight) {
+        let Some(note) = flight.interrupt_note() else {
+            return;
+        };
+        let note = Message::assistant(note, Vec::new());
+        let _ = self.session_recorder.append(&note, Some("swarm"));
+        self.history.push(Message::user(flight.user_input.clone()));
+        self.history.push(note);
     }
 
     fn settle_unfinished_turn(&mut self, checkpoint: usize, cause: &str) {
@@ -698,6 +732,10 @@ impl HybridOrchestrator {
                             self.tools.read_tracker.clear_turn_slices();
                         }
                         ThinkLevel::None
+                    } else if let Some(hint) =
+                        model_not_installed_hint(&err, self.research.model_id())
+                    {
+                        return Err(err.context(hint));
                     } else {
                         sink.on_event(TurnEvent::PhaseStarted {
                             label: format!(
@@ -1172,9 +1210,23 @@ Respond ONLY with a valid JSON object matching this schema:\n\
         sink: &dyn EventSink,
     ) -> Result<TurnReport> {
         let checkpoint = self.history.len();
+        *self.swarm_flight() = None;
+        let sticky_swarm = self.session_mode == Some(TaskRouteKind::Swarm)
+            && self.next_turn_override.is_none()
+            && !user_input.trim_start().starts_with('/');
         let result = match self.take_swarm_request(user_input) {
-            Some(task) => self.run_swarm_turn(&task, user_input, sink).await,
-            None => self.run_turn_inner(user_input, sink).await,
+            SwarmRequest::Task(task) => self.run_swarm_turn(&task, user_input, sink).await,
+            SwarmRequest::MissingTask => Err(anyhow::anyhow!(
+                "usage: /swarm <task> - describe the change the swarm should make"
+            )),
+            SwarmRequest::No => {
+                if sticky_swarm {
+                    sink.on_event(TurnEvent::PhaseStarted {
+                        label: "Swarm mode: this does not read as an edit request - answering without the swarm (`/swarm <task>` forces it)".to_string(),
+                    });
+                }
+                self.run_turn_inner(user_input, sink).await
+            }
         };
         if let Err(err) = &result {
             // Never leave a dangling request (with its execution spec) or an
@@ -1500,13 +1552,11 @@ Respond ONLY with a valid JSON object matching this schema:\n\
             };
             // Output budget is tied to think level in the provider, so a step that came
             // back empty (or edits that keep failing) retries at a higher tier.
-            let think_floor = if empty_response_retries >= 2 || consecutive_failed_edits >= 3 {
-                Some(ThinkLevel::High)
-            } else if empty_response_retries == 1 {
-                Some(ThinkLevel::Medium)
-            } else {
-                None
-            };
+            let think_floor = builder_think_floor(
+                empty_response_retries,
+                consecutive_failed_edits,
+                force_low_think || force_none_think,
+            );
             if let Some(floor) = think_floor {
                 if think_rank(step_think) < think_rank(floor) {
                     step_think = floor;
@@ -1581,6 +1631,14 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                         skip_model_summary = true;
                         break;
                     }
+                    // A model that is not installed stays missing however often it is asked.
+                    let err = match model_not_installed_hint(&err, self.local.model_id()) {
+                        Some(hint) => {
+                            transient_retries = 2;
+                            err.context(hint)
+                        }
+                        None => err,
+                    };
                     // Any other provider error (HTTP 5xx, connection reset, bad
                     // stream chunk) is usually transient: retry before giving up.
                     if transient_retries < 2 {
@@ -1868,9 +1926,16 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                             Some((collapse_inline(cmd, 120), !out.is_error));
                     }
                 }
-                if !out.is_error && matches!(tc.name.as_str(), "edit_file" | "write_file" | "bash")
-                {
-                    let _ = self.repo_cache.refresh_incremental();
+                if !out.is_error {
+                    let edited = is_edit_tool
+                        .then(|| tc.arguments.get("path").and_then(serde_json::Value::as_str))
+                        .flatten();
+                    if let Some(path) = edited {
+                        // Exact and O(1); the walk below is throttled and may skip.
+                        let _ = self.repo_cache.refresh_paths(&[path]);
+                    } else if is_edit_tool || tc.name == "bash" {
+                        let _ = self.repo_cache.refresh_incremental();
+                    }
                 }
 
                 let mut tool_output = out.output;
@@ -2221,26 +2286,36 @@ Respond ONLY with a valid JSON object matching this schema:\n\
 
     /// The task to run as a swarm, when this turn asks for one: `/swarm <task>`, a
     /// one-shot swarm override, or a sticky swarm session on an edit-style request.
-    fn take_swarm_request(&mut self, user_input: &str) -> Option<String> {
+    fn take_swarm_request(&mut self, user_input: &str) -> SwarmRequest {
         let trimmed = user_input.trim();
         if let Some(rest) = trimmed.strip_prefix("/swarm") {
             if rest.is_empty() || rest.starts_with(char::is_whitespace) {
                 let task = rest.trim();
-                return (!task.is_empty()).then(|| task.to_string());
+                if task.is_empty() {
+                    return SwarmRequest::MissingTask;
+                }
+                // `/mode swarm` followed by `/swarm <task>` is one swarm turn, not two.
+                if self.next_turn_override == Some(TaskRouteKind::Swarm) {
+                    self.next_turn_override = None;
+                }
+                return SwarmRequest::Task(task.to_string());
             }
         }
         if trimmed.starts_with('/') {
-            return None;
+            return SwarmRequest::No;
         }
         if self.next_turn_override == Some(TaskRouteKind::Swarm) {
             self.next_turn_override = None;
-            return Some(trimmed.to_string());
+            return SwarmRequest::Task(trimmed.to_string());
         }
-        (self.next_turn_override.is_none()
+        if self.next_turn_override.is_none()
             && self.session_mode == Some(TaskRouteKind::Swarm)
             && classify_prompt(trimmed) == TaskRouteKind::LocalBuilderWithEscalation
-            && is_edit_request(&trimmed.to_ascii_lowercase()))
-        .then(|| trimmed.to_string())
+            && is_swarm_edit_request(&trimmed.to_ascii_lowercase())
+        {
+            return SwarmRequest::Task(trimmed.to_string());
+        }
+        SwarmRequest::No
     }
 
     async fn run_swarm_turn(
@@ -2250,14 +2325,16 @@ Respond ONLY with a valid JSON object matching this schema:\n\
         sink: &dyn EventSink,
     ) -> Result<TurnReport> {
         let turn_start = Instant::now();
-        let run = self.run_swarm_inner(task, sink).await;
-
         let u_msg = Message::user(user_input);
-        let a_msg = Message::assistant(run.answer.clone(), Vec::new());
         let _ = self.session_recorder.append(&u_msg, None);
-        for (msg, model) in &run.transcript {
-            let _ = self.session_recorder.append(msg, model.as_deref());
-        }
+        *self.swarm_flight() = Some(SwarmInFlight {
+            user_input: user_input.to_string(),
+            ..SwarmInFlight::default()
+        });
+        let run = self.run_swarm_inner(task, sink).await;
+        *self.swarm_flight() = None;
+
+        let a_msg = Message::assistant(run.answer.clone(), Vec::new());
         let _ = self.session_recorder.append(&a_msg, Some("swarm"));
         self.queue_ox_log("user", user_input);
         self.queue_ox_log("assistant", &run.answer);
@@ -2382,6 +2459,9 @@ Return ONLY the Scout output format: ## Answer, ## Evidence, ## Callers / Depend
         if !plan.summary.trim().is_empty() {
             report.push_str(&format!("Swarm plan: {}\n", plan.summary.trim()));
         }
+        if let Some(note) = plan.note.take() {
+            report.push_str(&format!("{note}\n"));
+        }
 
         for round in 0..=max_rounds {
             if round > 0 {
@@ -2391,6 +2471,7 @@ Return ONLY the Scout output format: ## Answer, ## Evidence, ## Callers / Depend
             let total = plan.work_orders.len();
             let titles: Vec<String> = plan.work_orders.iter().map(|o| o.title.clone()).collect();
             let mut statuses: Vec<Option<String>> = vec![None; total];
+            let mut failed_orders = 0usize;
             let mut waves = 0usize;
             while let Some(wave) = next_swarm_wave(&plan.work_orders, &statuses, parallel) {
                 waves += 1;
@@ -2409,34 +2490,37 @@ Return ONLY the Scout output format: ## Answer, ## Evidence, ## Callers / Depend
                         )
                     },
                 });
-                let limit = Duration::from_secs(self.config.swarm_worker_timeout_secs.max(30));
+                let limit = Duration::from_secs(self.config.swarm_worker_timeout_secs.max(1));
+                let deadline = tokio::time::Instant::now() + limit;
+                if let Some(flight) = self.swarm_flight().as_mut() {
+                    flight.workers_started += wave.len();
+                }
                 let worker_sys = &worker_sys;
                 let (plan_ref, titles_ref) = (&plan, &titles);
                 let this = &*self;
                 let results = futures_util::future::join_all(wave.iter().map(|&idx| async move {
                     let input = plan_ref.work_orders[idx].render(idx, titles_ref, task, alone);
-                    match tokio::time::timeout(
-                        limit,
-                        this.run_swarm_worker(idx, worker_sys, input, sink),
-                    )
-                    .await
-                    {
-                        Ok(result) => result,
-                        Err(_) => SwarmWorkerResult {
-                            status: format!(
-                                "FAILED: stopped after {}s without finishing (edits it made are on disk)",
-                                limit.as_secs()
-                            ),
-                            ..SwarmWorkerResult::default()
-                        },
-                    }
+                    this.run_swarm_worker(idx, worker_sys, input, deadline, sink)
+                        .await
                 }))
                 .await;
                 for (&idx, worker) in wave.iter().zip(results) {
                     run.usage.input_tokens += worker.usage.input_tokens;
                     run.usage.output_tokens += worker.usage.output_tokens;
                     run.workers_run += 1;
-                    run.transcript.extend(worker.transcript);
+                    failed_orders += usize::from(worker.failed);
+                    // Recorded per wave so an interrupted turn keeps what already ran.
+                    for (msg, model) in &worker.transcript {
+                        let _ = self.session_recorder.append(msg, model.as_deref());
+                    }
+                    if let Some(flight) = self.swarm_flight().as_mut() {
+                        flight.finished.push(format!(
+                            "{}. {} - {}",
+                            idx + 1,
+                            titles[idx],
+                            worker.status
+                        ));
+                    }
                     statuses[idx] = Some(worker.status);
                 }
             }
@@ -2454,46 +2538,83 @@ Return ONLY the Scout output format: ## Answer, ## Evidence, ## Callers / Depend
                 if waves == 1 { "" } else { "s" }
             ));
 
-            let Some(cmd) = plan
+            let cmd = plan
                 .final_verify
                 .as_deref()
                 .map(str::trim)
                 .filter(|c| !c.is_empty())
-            else {
-                report.push_str("\nVerification: the orchestrator named no final command; nothing was run after the workers.\n");
-                break;
-            };
-            sink.on_event(TurnEvent::PhaseStarted {
-                label: format!("Swarm: verifying with `{cmd}`"),
-            });
-            let phase = Instant::now();
-            let outcome = self
-                .tools
-                .execute(&ToolCall {
-                    id: format!("swarm_verify_{round}"),
-                    name: "bash".to_string(),
-                    arguments: serde_json::json!({ "command": cmd }),
-                })
-                .await;
-            timing.push(format!("verify {}s", phase.elapsed().as_secs()));
-            if !outcome.is_error && !outcome.is_verification_failure {
-                report.push_str(&format!("\nVerification: `{cmd}` passed.\n"));
-                break;
+                .map(str::to_string);
+            // `Some(None)` is a pass; `Some(Some(output))` a failure.
+            let mut verify_failure: Option<Option<String>> = None;
+            if let Some(cmd) = &cmd {
+                sink.on_event(TurnEvent::PhaseStarted {
+                    label: format!("Swarm: verifying with `{cmd}`"),
+                });
+                let phase = Instant::now();
+                let outcome = self
+                    .tools
+                    .execute(&ToolCall {
+                        id: format!("swarm_verify_{round}"),
+                        name: "bash".to_string(),
+                        arguments: serde_json::json!({ "command": cmd, "verify": true }),
+                    })
+                    .await;
+                timing.push(format!("verify {}s", phase.elapsed().as_secs()));
+                let passed = !outcome.is_verification_failure
+                    && bash_outcome_succeeded(&outcome.output, outcome.is_error);
+                verify_failure = Some((!passed).then_some(outcome.output));
             }
-            if round == max_rounds {
+            let verify_failed = matches!(verify_failure, Some(Some(_)));
+            let last_round = round == max_rounds;
+
+            if failed_orders > 0 {
                 report.push_str(&format!(
-                    "\nVerification: `{cmd}` still FAILED after {max_rounds} fix round(s). Last output:\n{}\n",
-                    tail_chars(&outcome.output, 1_500)
+                    "\nINCOMPLETE: {failed_orders} of {total} work order{} failed.\n",
+                    if total == 1 { "" } else { "s" }
                 ));
+            }
+            match (&cmd, &verify_failure) {
+                (Some(cmd), Some(None)) if failed_orders == 0 => {
+                    report.push_str(&format!("\nVerification: `{cmd}` passed.\n"));
+                }
+                (Some(cmd), Some(None)) => report.push_str(&format!(
+                    "Verification: `{cmd}` passed, but it does not cover the failed work orders above.\n"
+                )),
+                (Some(cmd), Some(Some(output))) if last_round => report.push_str(&format!(
+                    "\nVerification: `{cmd}` still FAILED after {max_rounds} fix round(s). Last output:\n{}\n",
+                    tail_chars(output, 1_500)
+                )),
+                (Some(cmd), Some(Some(_))) => report.push_str(&format!(
+                    "\nVerification: `{cmd}` FAILED after {}.\n",
+                    if round == 0 {
+                        "the first pass".to_string()
+                    } else {
+                        format!("fix round {round}")
+                    }
+                )),
+                _ => report.push_str("\nVerification: the orchestrator named no final command; nothing was run after the workers.\n"),
+            }
+            if last_round || (!verify_failed && failed_orders == 0) {
                 break;
             }
+
             sink.on_event(TurnEvent::PhaseStarted {
-                label: "Swarm: verification failed — orchestrator writing fix orders".to_string(),
+                label: if verify_failed {
+                    "Swarm: verification failed — orchestrator writing fix orders"
+                } else {
+                    "Swarm: work orders failed — orchestrator writing fix orders"
+                }
+                .to_string(),
             });
-            let review = format!(
-                "Work orders already executed:\n{report}\n`{cmd}` failed with:\n{}",
-                tail_chars(&outcome.output, 6_000)
-            );
+            let review = match (&cmd, &verify_failure) {
+                (Some(cmd), Some(Some(output))) => format!(
+                    "Work orders already executed:\n{report}\n`{cmd}` failed with:\n{}",
+                    tail_chars(output, 6_000)
+                ),
+                _ => format!(
+                    "Work orders already executed:\n{report}\nThe work orders marked FAILED did not finish. Their partial edits are on disk: write orders that complete what is still missing."
+                ),
+            };
             // The files changed, so fix orders are written against what is on disk now.
             let _ = self.repo_cache.refresh_incremental();
             let fresh = self
@@ -2502,6 +2623,17 @@ Return ONLY the Scout output format: ## Answer, ## Evidence, ## Callers / Depend
             let phase = Instant::now();
             plan = self.plan_swarm(task, &fresh, Some(&review), sink).await;
             timing.push(format!("review {}s", phase.elapsed().as_secs()));
+            // Fix orders rarely repeat the final command; the one that failed still decides.
+            if plan
+                .final_verify
+                .as_deref()
+                .is_none_or(|c| c.trim().is_empty())
+            {
+                plan.final_verify = cmd;
+            }
+            if let Some(note) = plan.note.take() {
+                report.push_str(&format!("{note}\n"));
+            }
         }
         report.push_str(&format!("\nTiming: {}\n", timing.join(" · ")));
         run.answer = report.trim_end().to_string();
@@ -2516,8 +2648,11 @@ Return ONLY the Scout output format: ## Answer, ## Evidence, ## Callers / Depend
         idx: usize,
         system: &str,
         input: String,
+        deadline: tokio::time::Instant,
         sink: &dyn EventSink,
     ) -> SwarmWorkerResult {
+        const TIMED_OUT: &str =
+            "stopped at the worker time limit without finishing (edits it made are on disk)";
         let tag = format!("worker {}", idx + 1);
         let tools = ToolExecutor::new(
             self.tools.repo_root.clone(),
@@ -2549,28 +2684,30 @@ Return ONLY the Scout output format: ## Answer, ## Evidence, ## Callers / Depend
         let max_steps = self.config.swarm_worker_max_steps.max(4);
 
         for _ in 0..max_steps {
-            let resp = match self
-                .local
-                .complete_streaming(
-                    CompletionRequest {
-                        messages: history.clone(),
-                        tools: defs.clone(),
-                        think,
-                        temperature: Some(self.config.local_temperature),
-                    },
-                    &NoopEventSink,
-                )
-                .await
-            {
+            let call = self.local.complete_streaming(
+                CompletionRequest {
+                    messages: history.clone(),
+                    tools: defs.clone(),
+                    think,
+                    temperature: Some(self.config.local_temperature),
+                },
+                &NoopEventSink,
+            );
+            let Ok(call) = tokio::time::timeout_at(deadline, call).await else {
+                return result.fail(TIMED_OUT);
+            };
+            let resp = match call {
                 Ok(resp) => resp,
                 Err(err) => {
+                    if let Some(hint) = model_not_installed_hint(&err, &model) {
+                        return result.fail(hint);
+                    }
                     model_failures += 1;
                     if model_failures > 2 {
-                        result.status = format!(
-                            "FAILED: the model call failed 3 times ({})",
+                        return result.fail(format!(
+                            "the model call failed 3 times ({})",
                             short_error(&err)
-                        );
-                        return result;
+                        ));
                     }
                     if is_guard_error(&format!("{err:#}")) {
                         think = ThinkLevel::None;
@@ -2586,8 +2723,7 @@ Return ONLY the Scout output format: ## Answer, ## Evidence, ## Callers / Depend
                 if resp.content.trim().is_empty() {
                     empty_replies += 1;
                     if empty_replies > 2 {
-                        result.status = "FAILED: the model kept returning nothing".to_string();
-                        return result;
+                        return result.fail("the model kept returning nothing");
                     }
                     history.push(Message::user(EMPTY_RESPONSE_CORRECTION));
                     continue;
@@ -2620,7 +2756,27 @@ Return ONLY the Scout output format: ## Answer, ## Evidence, ## Callers / Depend
                         summary: format!("[{tag}] {}", summarize_tool_call(tc)),
                     });
                     let started = Instant::now();
-                    let outcome = tools.execute(tc).await;
+                    let Ok(outcome) = tokio::time::timeout_at(deadline, tools.execute(tc)).await
+                    else {
+                        sink.on_event(TurnEvent::ToolFinished {
+                            call_id,
+                            name: tc.name.clone(),
+                            summary: format!("[{tag}] {}", summarize_tool_call(tc)),
+                            elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                                .unwrap_or(u64::MAX),
+                            is_error: true,
+                            is_verification_failure: false,
+                            output_bytes: 0,
+                            output_lines: 0,
+                        });
+                        let cut = Message::tool_result(
+                            tc.id.clone(),
+                            tc.name.clone(),
+                            "ERROR: [No result: the worker time limit ended this tool call.]",
+                        );
+                        result.transcript.push((cut, None));
+                        return result.fail(TIMED_OUT);
+                    };
                     sink.on_event(TurnEvent::ToolFinished {
                         call_id,
                         name: tc.name.clone(),
@@ -2636,6 +2792,7 @@ Return ONLY the Scout output format: ## Answer, ## Evidence, ## Callers / Depend
                         failed_edits = if outcome.is_error {
                             failed_edits + 1
                         } else {
+                            self.note_swarm_edit(tc);
                             0
                         };
                     }
@@ -2647,16 +2804,24 @@ Return ONLY the Scout output format: ## Answer, ## Evidence, ## Callers / Depend
                 history.push(tool_msg);
             }
             if failed_edits >= 4 {
-                result.status = "FAILED: 4 consecutive edits did not apply".to_string();
-                return result;
+                return result.fail("4 consecutive edits did not apply");
             }
             if duplicates >= 4 {
-                result.status = "FAILED: stuck repeating the same tool call".to_string();
-                return result;
+                return result.fail("stuck repeating the same tool call");
             }
         }
-        result.status = format!("FAILED: not finished after {max_steps} steps");
-        result
+        result.fail(format!("not finished after {max_steps} steps"))
+    }
+
+    fn note_swarm_edit(&self, call: &ToolCall) {
+        let Some(path) = call.arguments.get("path").and_then(|v| v.as_str()) else {
+            return;
+        };
+        if let Some(flight) = self.swarm_flight().as_mut() {
+            if !flight.edited.iter().any(|p| p == path) {
+                flight.edited.push(path.to_string());
+            }
+        }
     }
 
     /// Asks the orchestrator for work orders. Never fails the turn: unusable output
@@ -2678,7 +2843,7 @@ Return ONLY the Scout output format: ## Answer, ## Evidence, ## Callers / Depend
         let sys = build_system_prompt(AgentRoleProfile::Architect, &self.prompt_ctx);
         let situation = match review {
             Some(review) => format!(
-                "The first pass did not verify. {review}\n\nWrite ONLY the corrective work orders needed to make the final command pass."
+                "The previous pass did not finish cleanly. {review}\n\nWrite ONLY the corrective work orders needed to complete the task and make the final command pass. Repeat the same `final_verify`."
             ),
             None => "Split the task into work orders.".to_string(),
         };
@@ -2699,25 +2864,42 @@ Respond ONLY with a JSON object:\n\
             parallel = self.config.swarm_parallel.max(1),
         );
         let mut dialogue = vec![Message::user(prompt)];
+        let mut think = self.config.swarm_plan_think;
+        let mut failure = String::new();
         for attempt in 0..2 {
             let raw = match self
-                .architect_complete_at(&sys, &dialogue, Some(self.config.swarm_plan_think), sink)
+                .architect_complete_at(&sys, &dialogue, Some(think), sink)
                 .await
             {
                 Ok(raw) => raw,
                 Err(err) => {
+                    failure = format!("Orchestrator failed ({})", short_error(&err));
                     sink.on_event(TurnEvent::PhaseStarted {
-                        label: format!(
-                            "Swarm: orchestrator failed ({}) — running the task as one work order",
-                            short_error(&err)
-                        ),
+                        label: format!("Swarm: {failure} — running the task as one work order"),
                     });
                     break;
                 }
             };
             match parse_swarm_plan(&raw, self.config.swarm_max_orders.max(1)) {
-                Ok(plan) => return plan,
+                Ok(mut plan) => {
+                    for order in &mut plan.work_orders {
+                        let mut files: Vec<String> = Vec::new();
+                        for raw in &order.files {
+                            let clean = clean_order_file(&self.tools.repo_root, raw);
+                            if !clean.is_empty() && !files.contains(&clean) {
+                                files.push(clean);
+                            }
+                        }
+                        order.files = files;
+                    }
+                    return plan;
+                }
                 Err(why) if attempt == 0 => {
+                    // The local output budget follows the think level, so a plan that
+                    // was cut off mid-JSON gets one level more room on the retry.
+                    if why.contains("JSON") {
+                        think = think_one_above(think);
+                    }
                     sink.on_event(TurnEvent::PhaseStarted {
                         label: format!(
                             "Swarm: work orders unusable ({why}) — retrying once, JSON only"
@@ -2731,6 +2913,7 @@ Respond ONLY with a JSON object:\n\
                     )));
                 }
                 Err(why) => {
+                    failure = format!("Orchestrator's work orders were unusable ({why})");
                     sink.on_event(TurnEvent::PhaseStarted {
                         label: format!("Swarm: work orders unusable ({why}) — running the task as one work order"),
                     });
@@ -2738,6 +2921,14 @@ Respond ONLY with a JSON object:\n\
             }
         }
         SwarmPlan {
+            note: Some(format!(
+                "{failure}; ran {} as one work order with no plan.",
+                if review.is_some() {
+                    "the fix"
+                } else {
+                    "the task"
+                }
+            )),
             summary: String::new(),
             work_orders: vec![WorkOrder {
                 title: collapse_inline(task, 80),
@@ -2850,20 +3041,163 @@ Respond ONLY with a JSON object:\n\
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SwarmRequest {
+    No,
+    Task(String),
+    /// `/swarm` with nothing after it.
+    MissingTask,
+}
+
+#[derive(Debug, Default)]
+struct SwarmInFlight {
+    user_input: String,
+    workers_started: usize,
+    /// One `n. title - status` line per worker that returned.
+    finished: Vec<String>,
+    /// Paths workers changed with `edit_file` / `write_file`, including workers still running.
+    edited: Vec<String>,
+}
+
+impl SwarmInFlight {
+    /// `None` when no worker had started, so nothing can have changed.
+    fn interrupt_note(&self) -> Option<String> {
+        if self.workers_started == 0 {
+            return None;
+        }
+        let mut note = String::from(
+            "[Swarm turn interrupted by the user before it finished. Nothing was rolled back: edits the workers made are on disk.]",
+        );
+        if !self.finished.is_empty() {
+            note.push_str(&format!(
+                "\nWork orders that finished:\n{}",
+                self.finished.join("\n")
+            ));
+        }
+        let running = self.workers_started.saturating_sub(self.finished.len());
+        if running > 0 {
+            note.push_str(&format!(
+                "\n{running} worker(s) were stopped mid-order; their work may be partial."
+            ));
+        }
+        note.push_str(&if self.edited.is_empty() {
+            "\nNo files were modified with edit_file/write_file.".to_string()
+        } else {
+            format!("\nFiles modified: {}", self.edited.join(", "))
+        });
+        Some(note)
+    }
+}
+
 #[derive(Debug, Default)]
 struct SwarmRun {
     answer: String,
     usage: TokenUsage,
     workers_run: usize,
-    /// Worker messages with the model that produced them, for the session transcript.
-    transcript: Vec<(Message, Option<String>)>,
 }
 
 #[derive(Debug, Default)]
 struct SwarmWorkerResult {
     status: String,
+    failed: bool,
     usage: TokenUsage,
+    /// Messages with the model that produced them, for the session transcript.
     transcript: Vec<(Message, Option<String>)>,
+}
+
+impl SwarmWorkerResult {
+    fn fail(mut self, why: impl AsRef<str>) -> Self {
+        self.failed = true;
+        self.status = format!("FAILED: {}", why.as_ref());
+        self
+    }
+}
+
+/// Whether a bash tool run exited 0. The tool only flags a non-zero exit as an error
+/// for commands it recognises as a build or test, so the exit line decides here.
+fn bash_outcome_succeeded(output: &str, is_error: bool) -> bool {
+    if is_error {
+        return false;
+    }
+    let code = output
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("exit_code:"))
+        .and_then(|rest| rest.split_whitespace().next());
+    matches!(code, Some("0" | "141"))
+}
+
+/// One spelling per path, relative to the repo, so the same-file guard is not fooled
+/// by `./src/a.rs` against `src/a.rs` or an absolute path.
+fn clean_order_file(repo_root: &std::path::Path, raw: &str) -> String {
+    use std::path::{Component, Path, PathBuf};
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '`' | '"' | '\''))
+        .trim();
+    let path = Path::new(trimmed);
+    let mut clean = PathBuf::new();
+    for part in path.strip_prefix(repo_root).unwrap_or(path).components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !clean.pop() {
+                    clean.push("..");
+                }
+            }
+            other => clean.push(other),
+        }
+    }
+    clean.to_string_lossy().into_owned()
+}
+
+/// Comparison key for the same-file guard: the default macOS and Windows volumes
+/// treat `Src/A.rs` and `src/a.rs` as one file.
+fn order_file_key(file: &str) -> String {
+    let file = file.trim().trim_start_matches("./");
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        file.to_lowercase()
+    } else {
+        file.to_string()
+    }
+}
+
+/// Ollama answers 404 for a model tag that was never pulled; retrying cannot help.
+fn model_not_installed_hint(err: &anyhow::Error, model: &str) -> Option<String> {
+    let text = format!("{err:#}").to_ascii_lowercase();
+    (text.contains("returned 404") && text.contains("not found")).then(|| {
+        format!(
+            "model `{model}` is not installed on the Ollama server - run `devcode setup` to pick an installed model, or `ollama pull {model}`"
+        )
+    })
+}
+
+/// Thinking floor for a Builder step: an empty reply or edits that keep failing retry
+/// with more output budget. Not while a guard retry is pending - that retry exists to
+/// think less, and the floor would put it back at the level that tripped the guard.
+const fn builder_think_floor(
+    empty_response_retries: usize,
+    consecutive_failed_edits: usize,
+    guard_retry_pending: bool,
+) -> Option<ThinkLevel> {
+    if guard_retry_pending {
+        None
+    } else if empty_response_retries >= 2 || consecutive_failed_edits >= 3 {
+        Some(ThinkLevel::High)
+    } else if empty_response_retries == 1 {
+        Some(ThinkLevel::Medium)
+    } else {
+        None
+    }
+}
+
+const fn think_one_above(level: ThinkLevel) -> ThinkLevel {
+    match level {
+        ThinkLevel::None | ThinkLevel::Minimal => ThinkLevel::Low,
+        ThinkLevel::Low => ThinkLevel::Medium,
+        ThinkLevel::Medium => ThinkLevel::High,
+        other => other,
+    }
 }
 
 /// True when the task is to find out what is wrong, not to apply a known change.
@@ -2923,16 +3257,16 @@ fn next_swarm_wave(
     if orders[lead].files.is_empty() {
         return Some(wave);
     }
-    let mut taken: HashSet<&str> = orders[lead].files.iter().map(String::as_str).collect();
+    let keys = |i: usize| orders[i].files.iter().map(|f| order_file_key(f));
+    let mut taken: HashSet<String> = keys(lead).collect();
     for &i in &ready[1..] {
         if wave.len() >= parallel.max(1) {
             break;
         }
-        let files = &orders[i].files;
-        if files.is_empty() || files.iter().any(|f| taken.contains(f.as_str())) {
+        if orders[i].files.is_empty() || keys(i).any(|f| taken.contains(&f)) {
             continue;
         }
-        taken.extend(files.iter().map(String::as_str));
+        taken.extend(keys(i));
         wave.push(i);
     }
     Some(wave)
@@ -2997,6 +3331,9 @@ struct SwarmPlan {
     work_orders: Vec<WorkOrder>,
     #[serde(default)]
     final_verify: Option<String>,
+    /// Set when the orchestrator produced no usable plan and this is the fallback.
+    #[serde(skip)]
+    note: Option<String>,
 }
 
 fn parse_swarm_plan(raw: &str, max_orders: usize) -> std::result::Result<SwarmPlan, String> {
@@ -3160,23 +3497,6 @@ fn bash_command(args: &serde_json::Value) -> Option<&str> {
     args.get("command").and_then(serde_json::Value::as_str)
 }
 
-/// Mirrors `is_verification_command` in `devcode-tools` (private there), which decides
-/// `ToolOutcome::is_verification_failure`.
-fn is_verification_command(cmd: &str) -> bool {
-    let lower = cmd.to_ascii_lowercase();
-    [
-        "cargo check",
-        "cargo test",
-        "cargo clippy",
-        "cargo build",
-        "pytest",
-        "npm test",
-        "go test",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw))
-}
-
 /// Single read-only git/gh inspection commands: "productive" for the shell-loop
 /// guard, but they change nothing, so repeating them is still a duplicate.
 fn is_read_only_vcs_command(cmd: &str) -> bool {
@@ -3260,6 +3580,52 @@ fn is_edit_request(lower: &str) -> bool {
         || ["wire up", "clean up", "make a change"]
             .iter()
             .any(|phrase| lower.contains(phrase))
+}
+
+/// Sticky swarm mode takes every edit request, including ones that open with a verb
+/// too ambiguous for the Builder's edit pressure (`make X do Y`, `support ...`).
+fn is_swarm_edit_request(lower: &str) -> bool {
+    if is_edit_request(lower) {
+        return true;
+    }
+    let mut words = lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .skip_while(|w| matches!(*w, "please" | "kindly" | "now" | "then" | "also" | "let's"));
+    let (first, second) = (words.next(), words.next());
+    if first == Some("make") && matches!(second, Some("sure" | "certain")) {
+        return false;
+    }
+    first.is_some_and(|verb| {
+        matches!(
+            verb,
+            "make"
+                | "support"
+                | "extend"
+                | "introduce"
+                | "move"
+                | "convert"
+                | "extract"
+                | "split"
+                | "wire"
+                | "hook"
+                | "improve"
+                | "simplify"
+                | "inline"
+                | "handle"
+                | "allow"
+                | "expose"
+                | "enable"
+                | "disable"
+                | "switch"
+                | "bump"
+                | "drop"
+                | "optimize"
+                | "optimise"
+                | "deduplicate"
+                | "reorder"
+        )
+    })
 }
 
 fn is_bare_resume_reply(lower: &str) -> bool {
@@ -4149,7 +4515,13 @@ mod tests {
     #[test]
     fn classifies_verification_and_read_only_shell_commands() {
         assert!(is_verification_command("cd crates && cargo test -p x"));
+        assert!(is_verification_command("pnpm run test:unit"));
+        assert!(is_verification_command(
+            "RUST_BACKTRACE=1 cargo nextest run"
+        ));
         assert!(!is_verification_command("git status"));
+        assert!(!is_verification_command("grep \"cargo test\" README.md"));
+        assert!(is_verification_command("python3 -m unittest -q"));
         assert!(is_read_only_vcs_command("git status --short"));
         assert!(is_read_only_vcs_command("git diff HEAD~1 | head -50"));
         assert!(!is_read_only_vcs_command("git add -A && git status"));
@@ -4249,35 +4621,132 @@ mod tests {
         assert_eq!(next_swarm_wave(&cyclic, &[None, None], 4), Some(vec![0]));
         let bad = vec![order(&["a.rs"], &[9])];
         assert_eq!(next_swarm_wave(&bad, &[None], 4), Some(vec![0]));
+
+        // Two spellings of one path are one file.
+        let root = std::path::Path::new("/repo");
+        let spelled = |raw: &str| order(&[clean_order_file(root, raw).as_str()], &[]);
+        let same = vec![
+            spelled("./src/math.rs"),
+            spelled(" src/math.rs "),
+            spelled("/repo/src/./math.rs"),
+            spelled("src/util/../math.rs"),
+            spelled("src/text.rs"),
+        ];
+        assert_eq!(same[0].files, vec!["src/math.rs".to_string()]);
+        assert_eq!(next_swarm_wave(&same, &vec![None; 5], 4), Some(vec![0, 4]));
+    }
+
+    #[test]
+    fn swarm_verification_is_judged_by_exit_status() {
+        assert!(bash_outcome_succeeded("exit_code: 0\nstdout:\nok\n", false));
+        assert!(bash_outcome_succeeded(
+            "exit_code: 141 (a pipeline stage was cut off by SIGPIPE)\n",
+            false
+        ));
+        // Not flagged by the bash tool, because `unittest` is not on its build/test list.
+        assert!(!bash_outcome_succeeded(
+            "exit_code: 1\nstderr:\nFAILED (failures=1)\n",
+            false
+        ));
+        assert!(!bash_outcome_succeeded("exit_code: 10\n", false));
+        assert!(!bash_outcome_succeeded(
+            "exit_code: timeout (killed after 5s)\n",
+            true
+        ));
+        assert!(!bash_outcome_succeeded("ERROR: command blocked", false));
+    }
+
+    #[test]
+    fn guard_retries_are_not_raised_back_by_the_think_floor() {
+        assert_eq!(builder_think_floor(0, 0, false), None);
+        assert_eq!(builder_think_floor(1, 0, false), Some(ThinkLevel::Medium));
+        assert_eq!(builder_think_floor(2, 0, false), Some(ThinkLevel::High));
+        assert_eq!(builder_think_floor(0, 3, false), Some(ThinkLevel::High));
+        assert_eq!(builder_think_floor(2, 3, true), None);
+        assert_eq!(think_one_above(ThinkLevel::Low), ThinkLevel::Medium);
+        assert_eq!(think_one_above(ThinkLevel::XHigh), ThinkLevel::XHigh);
+    }
+
+    #[test]
+    fn sticky_swarm_takes_edit_requests_that_open_with_a_plain_verb() {
+        assert!(is_swarm_edit_request("make word_count skip empty tokens"));
+        assert!(is_swarm_edit_request(
+            "please extend the parser to accept tabs"
+        ));
+        assert!(is_swarm_edit_request("fix the off-by-one in pager.rs"));
+        assert!(!is_swarm_edit_request("make sure the tests pass"));
+        assert!(!is_swarm_edit_request("run the tests"));
+        assert!(!is_swarm_edit_request("commit and push"));
+        assert!(!is_swarm_edit_request("how does move_cursor work?"));
+    }
+
+    #[test]
+    fn an_interrupted_swarm_is_closed_with_what_its_workers_did() {
+        let mut flight = SwarmInFlight {
+            user_input: "/swarm add sub".into(),
+            ..SwarmInFlight::default()
+        };
+        assert_eq!(flight.interrupt_note(), None);
+        flight.workers_started = 2;
+        flight.finished.push("1. add sub - Done".into());
+        flight.edited.push("src/math.rs".into());
+        let note = flight.interrupt_note().unwrap();
+        assert!(note.contains("Nothing was rolled back"), "{note}");
+        assert!(note.contains("1. add sub - Done"), "{note}");
+        assert!(
+            note.contains("1 worker(s) were stopped mid-order"),
+            "{note}"
+        );
+        assert!(note.contains("Files modified: src/math.rs"), "{note}");
     }
 
     #[tokio::test]
     async fn swarm_requests_come_from_the_command_the_override_or_a_sticky_mode() {
         let (mut orch, root) = orchestrator_against("http://127.0.0.1:9", "swarm-request").await;
+        let task = |t: &str| SwarmRequest::Task(t.to_string());
         assert_eq!(
-            orch.take_swarm_request("/swarm add a flag").as_deref(),
-            Some("add a flag")
+            orch.take_swarm_request("/swarm add a flag"),
+            task("add a flag")
         );
-        assert_eq!(orch.take_swarm_request("/swarm"), None);
-        assert_eq!(orch.take_swarm_request("/swarmish thing"), None);
-        assert_eq!(orch.take_swarm_request("add a flag"), None);
+        assert_eq!(orch.take_swarm_request("/swarm"), SwarmRequest::MissingTask);
+        assert_eq!(
+            orch.take_swarm_request("/swarm   "),
+            SwarmRequest::MissingTask
+        );
+        assert_eq!(orch.take_swarm_request("/swarmish thing"), SwarmRequest::No);
+        assert_eq!(orch.take_swarm_request("add a flag"), SwarmRequest::No);
 
         orch.next_turn_override = Some(TaskRouteKind::Swarm);
-        assert_eq!(
-            orch.take_swarm_request("add a flag").as_deref(),
-            Some("add a flag")
-        );
+        assert_eq!(orch.take_swarm_request("add a flag"), task("add a flag"));
+        assert_eq!(orch.next_turn_override, None);
+
+        // `/mode swarm` then `/swarm <task>` is one swarm turn; the override is spent.
+        orch.next_turn_override = Some(TaskRouteKind::Swarm);
+        assert_eq!(orch.take_swarm_request("/swarm fix x"), task("fix x"));
         assert_eq!(orch.next_turn_override, None);
 
         orch.session_mode = Some(TaskRouteKind::Swarm);
-        assert!(orch
-            .take_swarm_request("fix the failing test in src/lib.rs")
-            .is_some());
+        assert!(matches!(
+            orch.take_swarm_request("fix the failing test in src/lib.rs"),
+            SwarmRequest::Task(_)
+        ));
+        assert!(matches!(
+            orch.take_swarm_request(
+                "Make word_count in src/text.rs skip tokens that contain no letters, and cover it with a unit test."
+            ),
+            SwarmRequest::Task(_)
+        ));
         assert_eq!(
             orch.take_swarm_request("where is the parser defined?"),
-            None
+            SwarmRequest::No
         );
-        assert_eq!(orch.take_swarm_request("/plan something"), None);
+        assert_eq!(orch.take_swarm_request("/plan something"), SwarmRequest::No);
+
+        // A bare `/swarm` is a usage error, not a prompt for the Builder.
+        let before = orch.history.len();
+        let err = orch.run_turn("/swarm").await.unwrap_err();
+        assert!(format!("{err:#}").contains("usage: /swarm <task>"));
+        assert_eq!(orch.history.len(), before);
 
         let _ = std::fs::remove_dir_all(root);
     }
@@ -4556,7 +5025,7 @@ mod tests {
         );
         assert!(seen.lock().unwrap().is_empty());
 
-        orch.finalize_session().await;
+        let _ = orch.finalize_session().await;
         assert_eq!(*seen.lock().unwrap(), vec![0, 1, 2]);
 
         let _ = std::fs::remove_dir_all(&tmp);
@@ -4756,6 +5225,197 @@ mod tests {
         assert!(format!("{err:#}").contains("500"));
         assert_eq!(served.load(Ordering::SeqCst), 3);
         assert_eq!(orch.history.len(), before);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn swarm_plan_reply(plan: serde_json::Value) -> (u16, String) {
+        ollama_reply(serde_json::json!({"role": "assistant", "content": plan.to_string()}))
+    }
+
+    #[tokio::test]
+    async fn swarm_fix_round_reruns_a_failed_final_command_the_fix_plan_left_out() {
+        let done = || ollama_reply(serde_json::json!({"role": "assistant", "content": "Done."}));
+        let (url, served) = serve_fake_ollama(vec![
+            // Scout brief (nothing in the empty repo matches the task).
+            ollama_reply(serde_json::json!({"role": "assistant", "content": "## Answer\nEmpty repo."})),
+            swarm_plan_reply(serde_json::json!({
+                "summary": "write a.txt",
+                "work_orders": [{"title": "write a", "files": ["./a.txt"], "instructions": "write a.txt"}],
+                // Not a build/test command the bash tool knows, and it exits 1.
+                "final_verify": "test -f marker.txt"
+            })),
+            ollama_tool_call("write_file", serde_json::json!({"path": "a.txt", "content": "a\n"})),
+            done(),
+            // The fix plan names no final command.
+            swarm_plan_reply(serde_json::json!({
+                "work_orders": [{"title": "write marker", "files": ["marker.txt"], "instructions": "write marker.txt"}]
+            })),
+            ollama_tool_call("write_file", serde_json::json!({"path": "marker.txt", "content": "m\n"})),
+            done(),
+        ])
+        .await;
+        let (mut orch, tmp) = orchestrator_against(&url, "swarm-verify").await;
+
+        let report = orch.run_turn("/swarm write a.txt").await.unwrap();
+
+        assert_eq!(served.load(Ordering::SeqCst), 7, "{}", report.answer);
+        assert!(
+            report
+                .answer
+                .contains("Verification: `test -f marker.txt` FAILED after the first pass."),
+            "{}",
+            report.answer
+        );
+        assert!(report.answer.contains("Fix round 1:"), "{}", report.answer);
+        assert!(
+            report
+                .answer
+                .trim_end()
+                .lines()
+                .any(|l| l == "Verification: `test -f marker.txt` passed."),
+            "{}",
+            report.answer
+        );
+        assert!(tmp.join("marker.txt").exists());
+        assert!(orch.swarm_flight().is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn swarm_reports_failed_workers_and_an_unusable_plan_instead_of_success() {
+        let (url, served) = serve_fake_ollama(vec![
+            ollama_reply(
+                serde_json::json!({"role": "assistant", "content": "## Answer\nEmpty repo."}),
+            ),
+            // Orchestrator down: the task runs as one work order.
+            (500, "boom".to_string()),
+            // The coding model is not installed: no retries.
+            (404, "{\"error\":\"model 'x' not found\"}".to_string()),
+        ])
+        .await;
+        let (mut orch, tmp) = orchestrator_against(&url, "swarm-failed").await;
+        orch.config.swarm_max_rounds = 0;
+
+        let report = orch.run_turn("/swarm write a.txt").await.unwrap();
+
+        assert_eq!(served.load(Ordering::SeqCst), 3, "{}", report.answer);
+        assert!(
+            report.answer.contains("Orchestrator failed ("),
+            "{}",
+            report.answer
+        );
+        assert!(
+            report.answer.contains("is not installed"),
+            "{}",
+            report.answer
+        );
+        assert!(
+            report
+                .answer
+                .contains("INCOMPLETE: 1 of 1 work order failed."),
+            "{}",
+            report.answer
+        );
+        assert!(!report.answer.contains("passed"), "{}", report.answer);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn a_swarm_worker_stopped_at_its_deadline_keeps_its_transcript() {
+        let (url, _served) = serve_fake_ollama(vec![
+            ollama_tool_call(
+                "write_file",
+                serde_json::json!({"path": "w.txt", "content": "w\n"}),
+            ),
+            ollama_tool_call("bash", serde_json::json!({"command": "sleep 30"})),
+        ])
+        .await;
+        let (orch, tmp) = orchestrator_against(&url, "swarm-deadline").await;
+        *orch.swarm_flight() = Some(SwarmInFlight::default());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let result = orch
+            .run_swarm_worker(
+                0,
+                "sys",
+                "write w.txt".to_string(),
+                deadline,
+                &NoopEventSink,
+            )
+            .await;
+
+        assert!(result.failed);
+        assert!(result
+            .status
+            .starts_with("FAILED: stopped at the worker time limit"));
+        assert!(result.usage.output_tokens > 0);
+        assert!(result
+            .transcript
+            .iter()
+            .any(|(m, _)| m.tool_calls.iter().any(|tc| tc.name == "write_file")));
+        assert_eq!(
+            orch.swarm_flight().as_ref().unwrap().edited,
+            vec!["w.txt".to_string()]
+        );
+        assert!(tmp.join("w.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn interrupting_a_swarm_turn_leaves_a_note_naming_the_edited_files() {
+        let (url, _served) = serve_fake_ollama(vec![
+            ollama_reply(
+                serde_json::json!({"role": "assistant", "content": "## Answer\nEmpty repo."}),
+            ),
+            swarm_plan_reply(serde_json::json!({
+                "work_orders": [{"title": "write i", "files": ["i.txt"], "instructions": "write i.txt"}]
+            })),
+            ollama_tool_call(
+                "write_file",
+                serde_json::json!({"path": "i.txt", "content": "i\n"}),
+            ),
+            ollama_tool_call("bash", serde_json::json!({"command": "sleep 30"})),
+        ])
+        .await;
+        let (mut orch, tmp) = orchestrator_against(&url, "swarm-interrupt").await;
+        let checkpoint = orch.history_checkpoint();
+
+        // What the CLI does on Esc: drop the turn future, then settle history.
+        let cut =
+            tokio::time::timeout(Duration::from_secs(4), orch.run_turn("/swarm write i.txt")).await;
+        assert!(cut.is_err());
+        assert!(tmp.join("i.txt").exists());
+        orch.rollback_interrupted_turn(checkpoint);
+
+        assert_eq!(orch.history.len(), checkpoint + 2);
+        assert_eq!(orch.history[checkpoint].content, "/swarm write i.txt");
+        let note = &orch.history[checkpoint + 1].content;
+        assert!(note.contains("Swarm turn interrupted"), "{note}");
+        assert!(note.contains("Files modified: i.txt"), "{note}");
+        assert!(orch.swarm_flight().is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn a_missing_model_fails_at_once_with_a_setup_hint() {
+        let (url, served) = serve_fake_ollama(vec![
+            (404, "{\"error\":\"model 'x' not found\"}".to_string()),
+            (404, "{\"error\":\"model 'x' not found\"}".to_string()),
+        ])
+        .await;
+        let (mut orch, tmp) = orchestrator_against(&url, "missing-model").await;
+
+        let err = orch.run_turn("fix the thing").await.unwrap_err();
+
+        let text = format!("{err:#}");
+        assert!(text.contains("is not installed"), "{text}");
+        assert!(text.contains("ollama pull"), "{text}");
+        assert_eq!(served.load(Ordering::SeqCst), 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

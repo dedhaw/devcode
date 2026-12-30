@@ -146,7 +146,7 @@ In the REPL: `/swarm <task>`, or `/mode swarm` for the next turn.
 | `swarm_plan_think` | `low` | Thinking level of a local orchestrator while it writes work orders |
 | `swarm_worker_think` | `low` | Thinking level of the workers |
 | `swarm_worker_max_steps` | `24` | Most model steps per worker |
-| `swarm_worker_timeout_secs` | `300` | Longest one worker may run |
+| `swarm_worker_timeout_secs` | `900` | Longest one worker may run |
 | `swarm_scout` | `false` | Always run the Scout before planning |
 | `swarm_max_orders` / `swarm_max_rounds` | `6` / `2` | Orders per round / fix rounds |
 

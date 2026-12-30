@@ -544,22 +544,28 @@ impl ToolExecutor {
 
         validate_safe_shell_command(cmd_str)?;
 
-        let is_verif_cmd = is_verification_command(cmd_str);
+        // `verify: true` lets a caller that knows the command is a verification step
+        // (swarm's final_verify) get exit-code pass/fail whatever the command looks like.
+        let is_verif_cmd = args.get("verify").and_then(Value::as_bool).unwrap_or(false)
+            || is_verification_command(cmd_str);
         let limit_secs = bash_timeout_secs(args.get("timeout_secs"), is_verif_cmd);
 
         // pipefail: `cargo test 2>&1 | tail` must report the test failure, not tail's success.
-        let shell_args = ["-o", "pipefail", "-lc", cmd_str];
+        let script = bash_script(cmd_str, is_verif_cmd);
+        let (shell, flags) = shell_invocation();
+        let mut shell_args: Vec<&str> = flags.to_vec();
+        shell_args.push(script.as_str());
         let sandboxed = self.sandbox_bash
             && cfg!(target_os = "macos")
             && Path::new("/usr/bin/sandbox-exec").exists();
         let mut command = if sandboxed {
             let profile = build_macos_seatbelt_profile(&self.repo_root);
             let mut c = Command::new("/usr/bin/sandbox-exec");
-            c.arg("-p").arg(profile).arg("/bin/zsh").args(shell_args);
+            c.arg("-p").arg(profile).arg(shell).args(&shell_args);
             c
         } else {
-            let mut c = Command::new("/bin/zsh");
-            c.args(shell_args);
+            let mut c = Command::new(shell);
+            c.args(&shell_args);
             c
         };
         command.current_dir(&self.repo_root);
@@ -1281,6 +1287,33 @@ fn bash_timeout_secs(raw: Option<&Value>, is_verification: bool) -> u64 {
         .clamp(1, BASH_MAX_TIMEOUT_SECS)
 }
 
+/// With pipefail, `cargo test | head -5` fails although every test passed: head exits
+/// early and the test binary (Rust ignores SIGPIPE) dies of EPIPE with 101. This `head`
+/// reads the rest of the pipe after printing, so the upstream stage ends on its own.
+/// `function` form: an alias for `head` in the user's profile must not expand here.
+const HEAD_DRAIN_PRELUDE: &str = "function head { command head \"$@\"; local rc=$?; [[ -p /dev/stdin ]] && cat >/dev/null; return $rc; }; ";
+
+/// The shell the `bash` tool runs and the flags placed before the script. zsh where it
+/// exists (macOS), else bash; both take `-o pipefail`. Plain `sh` is the last resort and
+/// gets no pipefail, which dash does not reliably accept.
+fn shell_invocation() -> (&'static str, &'static [&'static str]) {
+    const PIPEFAIL: &[&str] = &["-o", "pipefail", "-lc"];
+    for shell in ["/bin/zsh", "/usr/bin/zsh", "/bin/bash", "/usr/bin/bash"] {
+        if Path::new(shell).exists() {
+            return (shell, PIPEFAIL);
+        }
+    }
+    ("/bin/sh", &["-c"])
+}
+
+fn bash_script(cmd: &str, is_verification: bool) -> String {
+    if is_verification && cmd.contains("head") {
+        format!("{HEAD_DRAIN_PRELUDE}{cmd}")
+    } else {
+        cmd.to_string()
+    }
+}
+
 /// Exit status zsh reports (with pipefail) when an upstream stage died of SIGPIPE
 /// because a downstream `head` closed the pipe; says nothing about success.
 const SIGPIPE_EXIT_CODE: i32 = 141;
@@ -1732,16 +1765,58 @@ fn split_shell_segments(cmd: &str) -> Vec<String> {
 
 /// True when one simple command of the line *runs* a build / test tool. Matching on the
 /// leading command (not a substring) keeps `grep "cargo test" .` from counting.
-fn is_verification_command(cmd: &str) -> bool {
+pub fn is_verification_command(cmd: &str) -> bool {
     split_shell_segments(&cmd.to_ascii_lowercase())
         .iter()
         .any(|segment| segment_is_verification(segment))
 }
 
+/// Splits one simple command into words: quotes group and are removed, backslash escapes.
+fn shell_words(segment: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    let mut chars = segment.chars();
+    while let Some(ch) = chars.next() {
+        match (quote, ch) {
+            (None | Some('"'), '\\') => {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                    in_word = true;
+                }
+            }
+            (None, '\'' | '"') => {
+                quote = Some(ch);
+                in_word = true;
+            }
+            (Some(q), c) if c == q => quote = None,
+            (None, c) if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut current));
+                    in_word = false;
+                }
+            }
+            _ => {
+                current.push(ch);
+                in_word = true;
+            }
+        }
+    }
+    if in_word {
+        words.push(current);
+    }
+    words
+}
+
 fn segment_is_verification(segment: &str) -> bool {
-    let mut tokens: Vec<&str> = segment
-        .split_whitespace()
-        .map(|t| t.trim_start_matches(['(', '{']))
+    let words = shell_words(segment);
+    let mut tokens: Vec<&str> = words
+        .iter()
+        .map(|t| {
+            t.trim_start_matches(['(', '{'])
+                .trim_end_matches([')', '}'])
+        })
         .filter(|t| !t.is_empty())
         .collect();
 
@@ -1753,6 +1828,17 @@ fn segment_is_verification(segment: &str) -> bool {
             }
             ["time" | "env" | "nice" | "command" | "exec" | "nohup" | "npx" | "bunx", ..] => {
                 tokens.remove(0);
+            }
+            ["timeout" | "gtimeout", ..] => {
+                tokens.remove(0);
+                while tokens.first().is_some_and(|t| t.starts_with('-')) {
+                    let takes_value = matches!(tokens[0], "-k" | "-s");
+                    tokens.drain(..(1 + usize::from(takes_value)).min(tokens.len()));
+                }
+                // The duration.
+                if !tokens.is_empty() {
+                    tokens.remove(0);
+                }
             }
             ["uv" | "poetry" | "pipenv" | "pdm" | "hatch", "run", ..]
             | ["python" | "python3", "-m", ..] => {
@@ -1766,26 +1852,43 @@ fn segment_is_verification(segment: &str) -> bool {
         return false;
     };
     let program = program.rsplit('/').next().unwrap_or(program);
+    if matches!(program, "sh" | "bash" | "zsh" | "dash") {
+        // `bash -c 'cargo test'`, `zsh -lc "..."`: classify the script that is run.
+        return rest
+            .iter()
+            .position(|t| t.starts_with('-') && !t.starts_with("--") && t.ends_with('c'))
+            .and_then(|i| rest.get(i + 1))
+            .is_some_and(|script| is_verification_command(script));
+    }
     let mut words = rest
         .iter()
         .copied()
         .filter(|t| !t.starts_with('-') && !t.starts_with('+'));
     match program {
-        "cargo" => matches!(
-            words.next(),
-            Some("check" | "test" | "clippy" | "build" | "nextest")
-        ),
-        "pytest" => true,
-        "go" => words.next() == Some("test"),
+        "cargo" => match words.next() {
+            Some("check" | "test" | "clippy" | "build" | "nextest") => true,
+            Some("fmt") => rest.contains(&"--check"),
+            _ => false,
+        },
+        "pytest" | "unittest" | "tsc" | "jest" | "vitest" => true,
+        "go" => matches!(words.next(), Some("test" | "build" | "vet")),
+        "swift" => matches!(words.next(), Some("test" | "build")),
+        "make" | "gmake" | "just" => {
+            matches!(words.next(), Some("test" | "check" | "build" | "lint"))
+        }
         "npm" | "pnpm" | "yarn" | "bun" => match words.next() {
             Some("test") => true,
-            Some("run") => words
-                .next()
-                .is_some_and(|script| script.starts_with("test")),
+            Some("run") => words.next().is_some_and(is_verification_script),
             _ => false,
         },
         _ => false,
     }
+}
+
+/// `npm run <script>` names that build, test or lint (`test:unit`, `lint:fix`, ...).
+fn is_verification_script(script: &str) -> bool {
+    let name = script.split(':').next().unwrap_or(script);
+    name.starts_with("test") || matches!(name, "build" | "lint" | "typecheck" | "check")
 }
 
 fn extract_github_run_id(details_url: &str) -> Option<String> {
@@ -1863,7 +1966,7 @@ fn build_macos_seatbelt_profile(repo_root: &Path) -> String {
         .map(|d| format!("  (subpath \"{}\")\n", d.display()))
         .collect();
     format!(
-        r#"(version 1)
+        r##"(version 1)
 (allow default)
 (deny file-write* (subpath "/"))
 (allow file-write*
@@ -1890,7 +1993,13 @@ fn build_macos_seatbelt_profile(repo_root: &Path) -> String {
   (subpath "{home}/.local/share/sageox")
   (subpath "{home}/.config/sageox")
   (subpath "{home}/Library/Application Support/sageox")
-  (literal "/dev/null"))"#,
+  (literal "/dev/null")
+  (literal "/dev/stdout")
+  (literal "/dev/stderr")
+  (regex #"^/dev/fd/[0-9]+$")
+  (literal "/dev/ptmx")
+  (regex #"^/dev/ttys[0-9]+$")
+  (literal "/dev/dtracehelper"))"##,
         root = root.display(),
         extra_git_rules = extra_git_rules,
         home = home,
@@ -2310,6 +2419,52 @@ mod tests {
             .contains("devcode sandbox"));
     }
 
+    #[tokio::test]
+    async fn verification_piped_into_head_keeps_the_upstream_status() {
+        // Stands in for a Rust test binary: ignores SIGPIPE and exits 101 on a failed write.
+        let noisy = |code: u8| {
+            format!("(trap '' PIPE; for i in {{1..30000}}; do print line$i || exit 101; done; exit {code}) 2>&1 | head -2")
+        };
+        if !Path::new("/bin/zsh").exists() {
+            return; // the producer below is written in zsh
+        }
+        let run = |script: String| async move {
+            let mut cmd = Command::new("/bin/zsh");
+            cmd.args(["-o", "pipefail", "-lc", script.as_str()]);
+            let captured = run_captured(cmd, Duration::from_secs(30)).await.unwrap();
+            (captured.status.and_then(|s| s.code()), captured.stdout)
+        };
+
+        let (code, stdout) = run(bash_script(&noisy(0), true)).await;
+        assert_eq!(code, Some(0), "{stdout}");
+        assert_eq!(stdout, "line1\nline2\n");
+        assert_eq!(run(bash_script(&noisy(3), true)).await.0, Some(3));
+        // `head FILE` with no pipe must not wait on stdin.
+        let (code, _) = run(bash_script("head -1 /etc/hosts", true)).await;
+        assert_eq!(code, Some(0));
+
+        assert_eq!(bash_script("yes | head -1", false), "yes | head -1");
+    }
+
+    #[tokio::test]
+    async fn bash_verify_flag_makes_any_failing_command_a_verification_failure() {
+        let tmp = test_dir("verify-flag");
+        let exec = ToolExecutor::new(tmp.clone(), OxRuntime::detect(&tmp, false).await, false);
+        let plain = exec
+            .execute(&bash_call(json!({ "command": "exit 1" })))
+            .await;
+        assert!(!plain.is_error && !plain.is_verification_failure);
+        let failed = exec
+            .execute(&bash_call(json!({ "command": "exit 1", "verify": true })))
+            .await;
+        assert!(failed.is_error && failed.is_verification_failure);
+        let passed = exec
+            .execute(&bash_call(json!({ "command": "true", "verify": true })))
+            .await;
+        assert!(!passed.is_error && !passed.is_verification_failure);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn bash_timeout_defaults_and_clamps() {
         assert_eq!(bash_timeout_secs(None, false), BASH_DEFAULT_TIMEOUT_SECS);
@@ -2343,6 +2498,20 @@ mod tests {
             "python3 -m pytest tests/",
             "go test ./...",
             "git status; pnpm test",
+            "(cd crates/x && cargo test)",
+            "{ cargo build; }",
+            "RUSTFLAGS=\"-D warnings\" cargo build",
+            "timeout 300 cargo test",
+            "timeout -k 5 --signal=KILL 10m cargo check",
+            "bash -c 'cargo test'",
+            "/bin/zsh -lc \"cd web && npm test\"",
+            "make test",
+            "python -m unittest",
+            "npm run build",
+            "npm run lint",
+            "cargo fmt --check",
+            "npx tsc --noEmit",
+            "swift test",
         ] {
             assert!(is_verification_command(cmd), "expected verification: {cmd}");
         }
@@ -2354,6 +2523,11 @@ mod tests {
             "cargo fmt",
             "cargo run -- test",
             "git log --grep='go test'",
+            "bash -c 'echo cargo test'",
+            "bash scripts/cargo test",
+            "timeout 5 sleep 1",
+            "npm run dev",
+            "make install",
         ] {
             assert!(
                 !is_verification_command(cmd),
@@ -2481,7 +2655,11 @@ mod tests {
         for cache in ["/Library/Caches", "/.npm", "/go\"", "/.gradle"] {
             assert!(profile.contains(cache), "missing {cache}: {profile}");
         }
-        assert!(!profile.contains("/dev/tty"), "{profile}");
+        // Pseudo-terminals and the std streams are fine; the controlling terminal is not.
+        assert!(!profile.contains("\"/dev/tty\""), "{profile}");
+        for dev in ["/dev/stderr", "/dev/fd/", "/dev/ptmx"] {
+            assert!(profile.contains(dev), "missing {dev}: {profile}");
+        }
     }
 
     #[test]
@@ -2522,6 +2700,17 @@ mod tests {
             inside.output.starts_with("exit_code: 0"),
             "{}",
             inside.output
+        );
+
+        let streams = exec
+            .execute(&bash_call(
+                json!({ "command": "echo e > /dev/stderr && echo o > /dev/stdout" }),
+            ))
+            .await;
+        assert!(
+            streams.output.starts_with("exit_code: 0"),
+            "{}",
+            streams.output
         );
 
         let outside = exec

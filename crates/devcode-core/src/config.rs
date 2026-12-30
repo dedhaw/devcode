@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::ThinkLevel;
@@ -235,8 +235,44 @@ impl AgentsConfig {
     }
 }
 
+const DEFAULT_OLLAMA_URL: &str = "http://127.0.0.1:11434";
+
 fn default_ollama_url() -> String {
-    std::env::var("OLLAMA_HOST").unwrap_or_else(|_| "http://127.0.0.1:11434".to_string())
+    std::env::var("OLLAMA_HOST")
+        .ok()
+        .and_then(|raw| ollama_url_from_host(&raw))
+        .unwrap_or_else(|| DEFAULT_OLLAMA_URL.to_string())
+}
+
+/// Turns Ollama's `OLLAMA_HOST` forms (`127.0.0.1:11435`, `0.0.0.0`, `http://box:11434/`)
+/// into a base URL: the scheme and port are optional there, and the bind-all address is
+/// not one a client can connect to.
+fn ollama_url_from_host(raw: &str) -> Option<String> {
+    let raw = raw.trim().trim_matches(['"', '\'']).trim_end_matches('/');
+    if raw.is_empty() {
+        return None;
+    }
+    let (scheme, rest) = raw.split_once("://").unwrap_or(("", raw));
+    let (authority, path) = match rest.find('/') {
+        Some(i) => rest.split_at(i),
+        None => (rest, ""),
+    };
+    // A colon after any `]` is a port; colons inside `[::1]` are not.
+    let (host, port) = match authority.rfind(':') {
+        Some(i) if !authority[i..].contains(']') => (&authority[..i], &authority[i + 1..]),
+        _ => (authority, ""),
+    };
+    let host = match host {
+        "" | "0.0.0.0" => "127.0.0.1",
+        "[::]" => "[::1]",
+        other => other,
+    };
+    Some(match (scheme, port) {
+        ("", "") => format!("http://{host}:11434{path}"),
+        ("", port) => format!("http://{host}:{port}{path}"),
+        (scheme, "") => format!("{scheme}://{host}{path}"),
+        (scheme, port) => format!("{scheme}://{host}:{port}{path}"),
+    })
 }
 
 fn default_local_model() -> String {
@@ -307,8 +343,10 @@ fn default_swarm_worker_max_steps() -> usize {
     24
 }
 
+// Longer than one bash call may run (600s): a worker that edits and then builds in a
+// cold worktree must not be dropped mid-command.
 fn default_swarm_worker_timeout_secs() -> u64 {
-    300
+    900
 }
 
 fn default_swarm_max_rounds() -> usize {
@@ -446,19 +484,187 @@ impl DevcodeConfig {
             .join("devcode")
     }
 
+    /// Loads the global config with the repo's `.devcode/config.toml` laid over it, so a
+    /// repo file only overrides the keys it sets.
     pub fn load(repo_root: Option<&Path>) -> Result<Self> {
-        if let Some(root) = repo_root {
-            let repo_cfg = root.join(".devcode").join("config.toml");
-            if repo_cfg.exists() {
-                let raw = std::fs::read_to_string(&repo_cfg)?;
-                return Ok(toml::from_str(&raw)?);
+        let global = read_config_table(&Self::config_dir().join("config.toml"))?;
+        let repo = match repo_root {
+            Some(root) => read_config_table(&root.join(".devcode").join("config.toml"))?,
+            None => None,
+        };
+        Self::from_layers(global, repo)
+    }
+
+    fn from_layers(global: Option<toml::Table>, repo: Option<toml::Table>) -> Result<Self> {
+        let merged = match (global, repo) {
+            (Some(mut global), Some(mut repo)) => {
+                promote_legacy_keys(&global, &mut repo);
+                merge_tables(&mut global, repo);
+                global
+            }
+            (Some(table), None) | (None, Some(table)) => table,
+            (None, None) => return Ok(Self::default()),
+        };
+        Ok(merged.try_into()?)
+    }
+}
+
+fn read_config_table(path: &Path) -> Result<Option<toml::Table>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(path)?;
+    Ok(Some(raw.parse::<toml::Table>().with_context(|| {
+        format!("invalid config file {}", path.display())
+    })?))
+}
+
+fn merge_tables(base: &mut toml::Table, over: toml::Table) {
+    for (key, value) in over {
+        match (base.get_mut(&key), value) {
+            (Some(toml::Value::Table(base)), toml::Value::Table(over)) => merge_tables(base, over),
+            (_, value) => {
+                base.insert(key, value);
             }
         }
-        let global_cfg = Self::config_dir().join("config.toml");
-        if global_cfg.exists() {
-            let raw = std::fs::read_to_string(&global_cfg)?;
-            return Ok(toml::from_str(&raw)?);
+    }
+}
+
+/// Flat keys from before `[agents]` existed and the role settings that now take precedence
+/// over them once setup has run.
+const LEGACY_AGENT_KEYS: &[(&str, &[(&str, &str)])] = &[
+    ("local_model", &[("coding", "model"), ("research", "model")]),
+    ("builder_think", &[("coding", "think")]),
+    ("scout_think", &[("research", "think")]),
+    ("cloud_backend", &[("orchestrator", "backend")]),
+    ("cloud_model", &[("orchestrator", "model")]),
+];
+
+/// A repo file that sets only a legacy key (`local_model = "x"`) would lose to the global
+/// file's `[agents]`; copy such keys onto the roles the repo file leaves unset.
+fn promote_legacy_keys(global: &toml::Table, repo: &mut toml::Table) {
+    if !global.contains_key("agents") {
+        return;
+    }
+    for (legacy, targets) in LEGACY_AGENT_KEYS {
+        let Some(value) = repo.get(*legacy).cloned() else {
+            continue;
+        };
+        for (role, field) in *targets {
+            let agents = repo
+                .entry("agents")
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            let Some(role) = agents.as_table_mut().map(|agents| {
+                agents
+                    .entry(*role)
+                    .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            }) else {
+                continue;
+            };
+            if let Some(role) = role.as_table_mut() {
+                role.entry(*field).or_insert_with(|| value.clone());
+            }
         }
-        Ok(Self::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ollama_host_forms_become_base_urls() {
+        for (raw, want) in [
+            ("127.0.0.1:11500", "http://127.0.0.1:11500"),
+            ("0.0.0.0:11434", "http://127.0.0.1:11434"),
+            ("0.0.0.0", "http://127.0.0.1:11434"),
+            ("gpu-box", "http://gpu-box:11434"),
+            (":11500", "http://127.0.0.1:11500"),
+            ("http://127.0.0.1:11500/", "http://127.0.0.1:11500"),
+            ("http://0.0.0.0:11434", "http://127.0.0.1:11434"),
+            ("https://ollama.example.com", "https://ollama.example.com"),
+            ("https://example.com/ollama/", "https://example.com/ollama"),
+            ("[::1]", "http://[::1]:11434"),
+            ("[::1]:11500", "http://[::1]:11500"),
+            (" \"localhost:11434\" ", "http://localhost:11434"),
+        ] {
+            assert_eq!(ollama_url_from_host(raw).as_deref(), Some(want), "{raw}");
+        }
+        assert_eq!(ollama_url_from_host("  "), None);
+    }
+
+    fn table(raw: &str) -> Option<toml::Table> {
+        Some(raw.parse().unwrap())
+    }
+
+    const GLOBAL: &str = r#"
+ollama_base_url = "http://10.0.0.5:11434"
+local_model = "mid:12b"
+setup_completed = true
+
+[agents.orchestrator]
+backend = "local"
+model = "big-plan:30b"
+
+[agents.coding]
+backend = "local"
+model = "mid:12b"
+think = "high"
+
+[agents.research]
+backend = "local"
+model = "mid:12b"
+"#;
+
+    #[test]
+    fn repo_config_overrides_only_the_keys_it_sets() {
+        let cfg = DevcodeConfig::from_layers(table(GLOBAL), table("swarm_parallel = 1")).unwrap();
+        assert_eq!(cfg.swarm_parallel, 1);
+        assert_eq!(cfg.ollama_base_url, "http://10.0.0.5:11434");
+        assert!(cfg.setup_completed);
+        assert_eq!(
+            cfg.agents.orchestrator.model.as_deref(),
+            Some("big-plan:30b")
+        );
+        assert_eq!(cfg.coding_model(), "mid:12b");
+
+        let cfg = DevcodeConfig::from_layers(
+            table(GLOBAL),
+            table("[agents.coding]\nmodel = \"repo:7b\""),
+        )
+        .unwrap();
+        assert_eq!(cfg.coding_model(), "repo:7b");
+        assert_eq!(cfg.coding_think(), ThinkLevel::High);
+        assert_eq!(cfg.research_model(), "mid:12b");
+    }
+
+    #[test]
+    fn repo_legacy_keys_still_win_over_global_agents() {
+        let mut cfg =
+            DevcodeConfig::from_layers(table(GLOBAL), table("local_model = \"repo:7b\"")).unwrap();
+        cfg.sync_legacy_from_agents();
+        assert_eq!(cfg.local_model, "repo:7b");
+        assert_eq!(cfg.research_model(), "repo:7b");
+        assert_eq!(
+            cfg.agents.orchestrator.model.as_deref(),
+            Some("big-plan:30b")
+        );
+
+        let cfg = DevcodeConfig::from_layers(
+            table(GLOBAL),
+            table("local_model = \"repo:7b\"\n[agents.coding]\nmodel = \"explicit:1b\""),
+        )
+        .unwrap();
+        assert_eq!(cfg.coding_model(), "explicit:1b");
+        assert_eq!(cfg.research_model(), "repo:7b");
+    }
+
+    #[test]
+    fn single_layer_and_no_layer_load_as_before() {
+        let cfg = DevcodeConfig::from_layers(None, table("local_model = \"solo:1b\"")).unwrap();
+        assert_eq!(cfg.coding_model(), "solo:1b");
+        assert!(!cfg.setup_completed);
+        let cfg = DevcodeConfig::from_layers(None, None).unwrap();
+        assert_eq!(cfg.swarm_worker_timeout_secs, 900);
     }
 }

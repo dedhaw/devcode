@@ -195,6 +195,11 @@ impl OllamaProvider {
         if self.is_reachable().await {
             return true;
         }
+        // `ollama serve` binds its own address, so spawning one cannot help a
+        // URL that points anywhere else.
+        if !local_serve_can_answer(&self.base_url, std::env::var("OLLAMA_HOST").ok().as_deref()) {
+            return false;
+        }
         if std::process::Command::new("ollama")
             .arg("--version")
             .stdout(std::process::Stdio::null())
@@ -362,13 +367,21 @@ impl OllamaProvider {
         }
     }
 
-    /// True when `err_text` is Ollama rejecting the think level and the
-    /// request is worth re-sending with a basic level (first rejection only).
-    fn should_retry_with_basic_think(&self, err_text: &str) -> bool {
-        err_text.contains("invalid think value")
-            && !self
-                .basic_think_only
-                .swap(true, std::sync::atomic::Ordering::Relaxed)
+    /// True when `err_text` is Ollama rejecting the think level and re-sending
+    /// would use a different one. Decided from what this request sent, so
+    /// concurrent requests rejected together all retry (once each).
+    fn should_retry_with_basic_think(
+        &self,
+        err_text: &str,
+        sent_body: &Value,
+        think: ThinkLevel,
+    ) -> bool {
+        if !err_text.contains("invalid think value") {
+            return false;
+        }
+        self.basic_think_only
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        sent_body.get("think") != Some(&self.wire_think(think))
     }
 
     #[must_use]
@@ -439,8 +452,11 @@ impl ModelProvider for OllamaProvider {
         if !raw_resp.status().is_success() {
             let status = raw_resp.status();
             let err_text = raw_resp.text().await.unwrap_or_default();
-            if self.should_retry_with_basic_think(&err_text) {
+            if self.should_retry_with_basic_think(&err_text, &body, req.think) {
                 return self.complete(req).await;
+            }
+            if is_truncated_tool_call_error(&err_text) {
+                anyhow::bail!(tool_call_truncation_error());
             }
             anyhow::bail!("Ollama returned {status}: {err_text}");
         }
@@ -455,6 +471,9 @@ impl ModelProvider for OllamaProvider {
             })?
             .context("failed decoding Ollama /api/chat response")?;
         if let Some(msg) = parsed.error.as_deref() {
+            if is_truncated_tool_call_error(msg) {
+                anyhow::bail!(tool_call_truncation_error());
+            }
             anyhow::bail!("Ollama error: {msg}");
         }
 
@@ -537,8 +556,11 @@ impl ModelProvider for OllamaProvider {
         if !raw_resp.status().is_success() {
             let status = raw_resp.status();
             let err_text = raw_resp.text().await.unwrap_or_default();
-            if self.should_retry_with_basic_think(&err_text) {
+            if self.should_retry_with_basic_think(&err_text, &body, req.think) {
                 return self.complete_streaming(req, sink).await;
+            }
+            if is_truncated_tool_call_error(&err_text) {
+                anyhow::bail!(tool_call_truncation_error());
             }
             anyhow::bail!("Ollama returned {status}: {err_text}");
         }
@@ -659,6 +681,9 @@ impl NdjsonStreamAssembler {
         // Ollama reports a mid-stream failure (runner crash, out of memory)
         // as a bare `{"error": "..."}` line.
         if let Some(msg) = frame.error.as_deref() {
+            if is_truncated_tool_call_error(msg) {
+                anyhow::bail!(tool_call_truncation_error());
+            }
             anyhow::bail!("Ollama error: {msg}");
         }
         if frame.done_reason.is_some() {
@@ -884,6 +909,39 @@ fn truncation_error(eval_count: u64) -> String {
     )
 }
 
+/// Ollama reports a native tool call cut off by `num_predict` as an error
+/// (a stream frame, or HTTP 500 when not streaming) instead of
+/// `done_reason: "length"`.
+fn is_truncated_tool_call_error(err_text: &str) -> bool {
+    err_text.contains("invalid tool call arguments")
+        && err_text.contains("unexpected end of JSON input")
+}
+
+/// Guard-worded like `truncation_error` so callers correct the model instead
+/// of re-sending the identical request.
+fn tool_call_truncation_error() -> String {
+    "local model hit the thinking guard: output truncated at num_predict inside a tool call's arguments; lower /think or split the edit into smaller tool calls".to_string()
+}
+
+/// True when a locally spawned `ollama serve` (which binds `OLLAMA_HOST`, or
+/// port 11434 by default) would answer on `base_url`.
+fn local_serve_can_answer(base_url: &str, ollama_host: Option<&str>) -> bool {
+    let Ok(url) = url::Url::parse(base_url) else {
+        return false;
+    };
+    let is_local = match url.host() {
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        None => false,
+    };
+    let serve_port = ollama_host
+        .and_then(|host| host.trim().trim_end_matches('/').rsplit_once(':'))
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+        .unwrap_or(11434);
+    is_local && url.port_or_known_default() == Some(serve_port)
+}
+
 const LOOP_WINDOW_CHARS: usize = 160;
 const LOOP_MIN_REPEATS: usize = 4;
 
@@ -1078,14 +1136,62 @@ mod tests {
     fn downgrades_think_levels_after_a_rejection() {
         let provider = OllamaProvider::new("http://localhost:11434", "ornith-1.5:9b", 8192);
         assert_eq!(provider.wire_think(ThinkLevel::None), json!("none"));
-        assert!(!provider.should_retry_with_basic_think("model not found"));
-        assert!(provider
-            .should_retry_with_basic_think("{\"error\":\"invalid think value: \\\"none\\\"\"}"));
-        assert!(!provider.should_retry_with_basic_think("invalid think value"));
+        let rejected = "{\"error\":\"invalid think value: \\\"none\\\"\"}";
+        // Two requests sent before the downgrade are rejected together.
+        let first = json!({ "think": provider.wire_think(ThinkLevel::None) });
+        let second = json!({ "think": provider.wire_think(ThinkLevel::XHigh) });
+        assert!(!provider.should_retry_with_basic_think(
+            "model not found",
+            &first,
+            ThinkLevel::None
+        ));
+        assert!(provider.should_retry_with_basic_think(rejected, &first, ThinkLevel::None));
+        assert!(provider.should_retry_with_basic_think(rejected, &second, ThinkLevel::XHigh));
+        // A request already sent with the basic level is not retried again.
+        let resent = json!({ "think": provider.wire_think(ThinkLevel::None) });
+        assert!(!provider.should_retry_with_basic_think(rejected, &resent, ThinkLevel::None));
         assert_eq!(provider.wire_think(ThinkLevel::None), json!(false));
         assert_eq!(provider.wire_think(ThinkLevel::Minimal), json!("low"));
         assert_eq!(provider.wire_think(ThinkLevel::XHigh), json!("high"));
         assert_eq!(provider.wire_think(ThinkLevel::Max), json!("max"));
+    }
+
+    #[test]
+    fn truncated_native_tool_call_error_is_a_guard_error() {
+        let mut asm = NdjsonStreamAssembler::new("m", true);
+        let err = asm
+            .push_bytes(
+                b"{\"error\":\"llama-server returned invalid tool call arguments for \\\"write_file\\\": unexpected end of JSON input\"}\n",
+                &devcode_core::NoopEventSink,
+            )
+            .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("thinking guard"), "{text}");
+        assert!(text.contains("truncated at num_predict"), "{text}");
+        // The HTTP 500 body carries the same text, JSON-escaped.
+        assert!(is_truncated_tool_call_error(
+            "{\"error\":\"llama-server returned invalid tool call arguments for \\\"write_file\\\": unexpected end of JSON input\"}"
+        ));
+        assert!(!is_truncated_tool_call_error(
+            "invalid tool call arguments for \"write_file\": invalid character 'x'"
+        ));
+    }
+
+    #[test]
+    fn serve_is_only_spawned_for_a_url_it_would_answer() {
+        assert!(local_serve_can_answer("http://localhost:11434", None));
+        assert!(local_serve_can_answer("http://127.0.0.1:11434/", None));
+        assert!(!local_serve_can_answer("http://127.0.0.1:9", None));
+        assert!(!local_serve_can_answer("http://gpu-box.lan:11434", None));
+        assert!(!local_serve_can_answer("not a url", None));
+        assert!(local_serve_can_answer(
+            "http://127.0.0.1:9000",
+            Some("0.0.0.0:9000")
+        ));
+        assert!(!local_serve_can_answer(
+            "http://127.0.0.1:11434",
+            Some("0.0.0.0:9000")
+        ));
     }
 
     #[test]

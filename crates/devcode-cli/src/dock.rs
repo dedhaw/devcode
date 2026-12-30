@@ -1761,7 +1761,8 @@ impl ReplDock {
             g.collapse_thinking_if_active();
             g.flush_streaming_partial_to_scrollback();
             g.end_turn_state();
-            if restore_queued && !g.queued.is_empty() {
+            // Piped stdin is a script: nothing would ever submit a restored composer.
+            if restore_queued && g.is_tty && !g.queued.is_empty() {
                 let n = g.queued.len();
                 g.restore_queued_to_composer();
                 g.transient_notice = Some((
@@ -2152,13 +2153,23 @@ mod tests {
         dock.mark_interrupted();
         assert_idle(&dock, 0);
 
-        // A failed turn must not let queued follow-ups auto-run into the same failure.
+        // Piped stdin: the queue is the rest of the script, and nothing could submit a
+        // restored composer, so a failed turn leaves it queued.
         dock.shared.lock().unwrap().composer.clear();
+        arm(&dock);
+        dock.print_turn_error("ollama went away");
+        assert_idle(&dock, 1);
+        assert_eq!(dock.pop_next_queued().as_deref(), Some("follow-up"));
+
+        // At a terminal a failed turn must not let queued follow-ups auto-run into the
+        // same failure.
+        dock.shared.lock().unwrap().is_tty = true;
         arm(&dock);
         dock.print_turn_error("ollama went away");
         assert_idle(&dock, 0);
         assert_eq!(dock.shared.lock().unwrap().composer.text(), "follow-up");
         assert_eq!(dock.pop_next_queued(), None);
+        dock.shared.lock().unwrap().is_tty = false;
 
         // A plain (non-turn) error leaves the queue alone.
         arm(&dock);

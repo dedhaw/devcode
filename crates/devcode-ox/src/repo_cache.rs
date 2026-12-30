@@ -102,11 +102,48 @@ struct DiskCachePayload {
     notes: VecDeque<ExplorationNote>,
 }
 
+/// The fields every session on one repository shares through the cache file. `files` and
+/// `skills` describe a single checkout and are not merged.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct SharedCacheFields {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    head_sha: Option<String>,
+    #[serde(default)]
+    ox_insights_digest: Option<String>,
+    #[serde(default)]
+    last_synced_fingerprint: Option<String>,
+    #[serde(default)]
+    ledger_plan_id: Option<String>,
+    #[serde(default)]
+    ledger_plan_url: Option<String>,
+    #[serde(default)]
+    notes: VecDeque<ExplorationNote>,
+}
+
+impl SharedCacheFields {
+    fn of(payload: &DiskCachePayload) -> Self {
+        Self {
+            version: payload.version,
+            head_sha: payload.head_sha.clone(),
+            ox_insights_digest: payload.ox_insights_digest.clone(),
+            last_synced_fingerprint: payload.last_synced_fingerprint.clone(),
+            ledger_plan_id: payload.ledger_plan_id.clone(),
+            ledger_plan_url: payload.ledger_plan_url.clone(),
+            notes: VecDeque::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RepoExplorationCache {
     repo_root: PathBuf,
     cache_path: PathBuf,
     payload: DiskCachePayload,
+    /// Shared scalar fields as last read from or written to the cache file, so a save can
+    /// tell what this session changed from what another session wrote meanwhile.
+    disk_base: SharedCacheFields,
     pub last_stats: RefreshStats,
     last_walk_finished: Option<Instant>,
     last_walk_cost: Duration,
@@ -172,6 +209,7 @@ impl RepoExplorationCache {
         let mut instance = Self {
             repo_root: repo_root.to_path_buf(),
             cache_path,
+            disk_base: SharedCacheFields::of(&payload),
             payload,
             last_stats: RefreshStats::default(),
             last_walk_finished: None,
@@ -920,14 +958,67 @@ impl RepoExplorationCache {
         out
     }
 
-    fn save_quietly(&self) {
+    /// Folds in what another session sharing this cache file wrote since this one last read
+    /// it. A scalar this session changed wins, otherwise the on-disk value is adopted.
+    /// Returns the notes to write: this session's, preceded by on-disk notes it does not
+    /// hold. Those may be stale against this checkout yet valid in the other worktree, so
+    /// they stay on disk without entering memory.
+    fn merge_shared_from_disk(&mut self) -> VecDeque<ExplorationNote> {
+        let disk = fs::read_to_string(&self.cache_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<SharedCacheFields>(&raw).ok())
+            .filter(|d| d.version == CACHE_SCHEMA_VERSION);
+        let Some(disk) = disk else {
+            return self.payload.notes.clone();
+        };
+
+        let (payload, base) = (&mut self.payload, &self.disk_base);
+        if payload.head_sha == base.head_sha
+            && payload.ox_insights_digest == base.ox_insights_digest
+        {
+            payload.head_sha = disk.head_sha;
+            payload.ox_insights_digest = disk.ox_insights_digest;
+        }
+        if payload.last_synced_fingerprint == base.last_synced_fingerprint {
+            payload.last_synced_fingerprint = disk.last_synced_fingerprint;
+        }
+        if payload.ledger_plan_id == base.ledger_plan_id {
+            payload.ledger_plan_id = disk.ledger_plan_id;
+        }
+        if payload.ledger_plan_url == base.ledger_plan_url {
+            payload.ledger_plan_url = disk.ledger_plan_url;
+        }
+
+        let mut merged: VecDeque<ExplorationNote> = disk
+            .notes
+            .into_iter()
+            .filter(|theirs| {
+                !payload
+                    .notes
+                    .iter()
+                    .any(|ours| ours.query.eq_ignore_ascii_case(&theirs.query))
+            })
+            .collect();
+        merged.extend(payload.notes.iter().cloned());
+        while merged.len() > MAX_EXPLORATION_NOTES {
+            merged.pop_front();
+        }
+        merged
+    }
+
+    fn save_quietly(&mut self) {
         let Some(parent) = self.cache_path.parent() else {
             return;
         };
         if fs::create_dir_all(parent).is_err() {
             return;
         }
-        let Ok(json) = serde_json::to_string(&self.payload) else {
+        let merged_notes = self.merge_shared_from_disk();
+        let own_notes = std::mem::replace(&mut self.payload.notes, merged_notes);
+        let json = serde_json::to_string(&self.payload);
+        self.payload.notes = own_notes;
+        self.disk_base = SharedCacheFields::of(&self.payload);
+        let Ok(json) = json else {
             return;
         };
         // Per-process temp name: sessions sharing one cache must not rename each other's
@@ -1736,6 +1827,47 @@ mod tests {
         let stats = cache.refresh_incremental_async().await;
         assert_eq!(stats.total_files, 2);
         assert!(cache.files().contains_key("src/b.rs"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sessions_sharing_a_cache_file_do_not_lose_each_others_updates() {
+        let tmp = scratch("shared");
+        let cache_file = tmp.join("cache.json");
+        let (wt_a, wt_b) = (tmp.join("a"), tmp.join("b"));
+        for wt in [&wt_a, &wt_b] {
+            fs::create_dir_all(wt.join("src")).unwrap();
+            fs::write(wt.join("src/a.rs"), "pub fn alpha_one() {}\n").unwrap();
+            fs::write(wt.join("src/b.rs"), "pub fn beta_one() {}\n").unwrap();
+        }
+        let mut a = RepoExplorationCache::load_or_refresh_at(&wt_a, cache_file.clone());
+        let mut b = RepoExplorationCache::load_or_refresh_at(&wt_b, cache_file.clone());
+
+        a.record_exploration_note("where is alpha", "in src/a.rs");
+        a.store_insights_for_head(SHA_A.to_string(), "digest a".to_string());
+        b.record_exploration_note("where is beta", "in src/b.rs");
+        b.record_ledger_sync("fp".to_string(), Some("plan-1".to_string()), None);
+        assert_eq!(
+            b.cached_insights_for_head(SHA_A).as_deref(),
+            Some("digest a")
+        );
+
+        // A file that differs only in B's worktree must not delete A's note for everyone.
+        fs::write(wt_b.join("src/a.rs"), "pub fn alpha_changed_here() {}\n").unwrap();
+        b.refresh_forced();
+        a.record_exploration_note("where is alpha", "moved, still src/a.rs");
+
+        let c = RepoExplorationCache::load_or_refresh_at(&wt_a, cache_file);
+        let queries: Vec<&str> = c.notes().iter().map(|n| n.query.as_str()).collect();
+        assert_eq!(queries, ["where is beta", "where is alpha"]);
+        assert_eq!(c.notes()[1].summary, "moved, still src/a.rs");
+        assert_eq!(
+            c.cached_insights_for_head(SHA_A).as_deref(),
+            Some("digest a")
+        );
+        assert_eq!(c.ledger_plan_id(), Some("plan-1"));
+        assert_eq!(a.ledger_plan_id(), Some("plan-1"));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 

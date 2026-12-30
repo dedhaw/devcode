@@ -428,8 +428,9 @@ pub async fn check_single_provider(
 fn prompt_secret_line(prompt: &str) -> Result<String> {
     print!("{prompt}");
     io::stdout().flush()?;
-    let mut buf = String::new();
-    io::stdin().read_line(&mut buf)?;
+    // Not a direct stdin read: an earlier browser login may have left a reader
+    // thread holding the next line.
+    let buf = callback_server::read_stdin_line()?;
     let trimmed = buf.trim().to_string();
     if trimmed.is_empty() {
         anyhow::bail!("empty API key aborted");

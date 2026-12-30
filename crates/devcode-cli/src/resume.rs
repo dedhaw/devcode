@@ -277,7 +277,18 @@ fn run_picker(
         let _ = out.flush();
         printed_lines = lines.len();
 
-        let Ok(ev) = event::read() else {
+        // Poll so a SIGTERM/SIGHUP that arrives while the picker is open is acted on.
+        let next = loop {
+            if crate::shutdown_requested() {
+                break None;
+            }
+            match event::poll(std::time::Duration::from_millis(200)) {
+                Ok(true) => break event::read().ok(),
+                Ok(false) => {}
+                Err(_) => break None,
+            }
+        };
+        let Some(ev) = next else {
             erase_picker(&mut out, printed_lines);
             let _ = out.flush();
             return None;

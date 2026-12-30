@@ -31,7 +31,9 @@ pub fn terminate_process_group(pgid: u32) {
         if pgid <= 1 {
             return;
         }
-        let script = r#"(kill -TERM -- -"$0"; sleep 2; kill -KILL -- -"$0") >/dev/null 2>&1 &"#;
+        // `-s NAME --` is the form dash accepts for a negative (group) id; `kill -TERM --`
+        // fails there with "Illegal number", which left the group running on Debian/Ubuntu.
+        let script = r#"(kill -s TERM -- -"$0"; sleep 2; kill -s KILL -- -"$0") >/dev/null 2>&1 &"#;
         let _ = Command::new("/bin/sh")
             .arg("-c")
             .arg(script)

@@ -6,12 +6,16 @@ mod ui;
 
 use std::fmt::Write as FmtWrite;
 use std::io::{self, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
-use devcode_core::{config::DevcodeConfig, ThinkLevel};
+use devcode_core::{
+    config::{AgentConfig, AgentKind, DevcodeConfig},
+    Message, ThinkLevel,
+};
 use devcode_ox::OxRuntime;
 use devcode_providers::{
     auth::{
@@ -203,15 +207,18 @@ async fn main() -> Result<()> {
     install_terminal_panic_hook();
 
     let cli = Cli::parse();
-    let cwd = cli
-        .cwd
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let cwd = resolve_cwd(cli.cwd.as_deref())?;
+    if let Some(usage) = empty_one_shot_input(&cli) {
+        let _ = writeln!(io::stderr(), "error: {usage}");
+        std::process::exit(2);
+    }
+    let cloud_override = cli.cloud.as_deref().map(parse_cloud_flag).transpose()?;
 
     match &cli.command {
         Some(Commands::Auth { action }) => return handle_auth_action(action).await,
         Some(Commands::Login(args)) => return execute_login(args).await,
         Some(Commands::Logout { provider }) => return execute_logout(provider),
-        Some(Commands::Doctor) => return run_doctor(&cwd).await,
+        Some(Commands::Doctor) => return run_doctor(&cwd, cli.local_model.as_deref()).await,
         Some(Commands::Setup {
             force,
             local_only,
@@ -291,22 +298,11 @@ async fn main() -> Result<()> {
     if !ran_setup && cfg.setup_completed {
         cfg.sync_legacy_from_agents();
     }
-    if let Some(m) = cli.local_model {
-        // The per-role agents take precedence over `local_model`, so the flag
-        // has to replace every local role or it is silently ignored after setup.
-        for agent in [
-            &mut cfg.agents.coding,
-            &mut cfg.agents.research,
-            &mut cfg.agents.orchestrator,
-        ] {
-            if agent.backend.eq_ignore_ascii_case("local") && agent.model.is_some() {
-                agent.model = Some(m.clone());
-            }
-        }
-        cfg.local_model = m;
+    if let Some(m) = &cli.local_model {
+        apply_local_model_override(&mut cfg, m);
     }
-    if let Some(c) = cli.cloud {
-        cfg.cloud_backend = c;
+    if let Some(backend) = &cloud_override {
+        apply_cloud_override(&mut cfg, backend);
     }
     if cli.no_worktree {
         cfg.auto_worktree = false;
@@ -370,10 +366,169 @@ async fn main() -> Result<()> {
     repl_res
 }
 
+/// `-C`: made absolute (the repo-root walk needs real parents) and required to be a directory.
+fn resolve_cwd(arg: Option<&Path>) -> Result<PathBuf> {
+    let Some(raw) = arg else {
+        return Ok(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    };
+    let cwd = std::fs::canonicalize(raw)
+        .with_context(|| format!("--cwd `{}` does not exist", raw.display()))?;
+    anyhow::ensure!(cwd.is_dir(), "--cwd `{}` is not a directory", raw.display());
+    Ok(cwd)
+}
+
+/// A one-shot run with nothing to do: the model would otherwise invent a task.
+fn empty_one_shot_input(cli: &Cli) -> Option<&'static str> {
+    let blank = |parts: &[String]| parts.iter().all(|p| p.trim().is_empty());
+    match &cli.command {
+        Some(Commands::Plan { topic }) if blank(topic) => {
+            Some("`devcode plan` needs a topic, e.g. `devcode plan \"Add SSE streaming\"`")
+        }
+        Some(Commands::Scout { question }) if blank(question) => {
+            Some("`devcode scout` needs a question, e.g. `devcode scout \"Where is OxMode?\"`")
+        }
+        None if cli.prompt.as_deref().is_some_and(|p| p.trim().is_empty()) => {
+            Some("`--prompt` needs a non-empty prompt")
+        }
+        _ => None,
+    }
+}
+
+/// `--cloud`: `auto` or a provider id, normalised to the id the config stores.
+fn parse_cloud_flag(raw: &str) -> Result<String> {
+    if raw.trim().eq_ignore_ascii_case("auto") {
+        return Ok("auto".to_string());
+    }
+    ProviderId::parse(raw)
+        .map(|p| p.as_str().to_string())
+        .ok_or_else(|| {
+            let valid: Vec<&str> = ProviderId::ALL.iter().map(|p| p.as_str()).collect();
+            anyhow::anyhow!("unknown --cloud `{raw}`. Valid: auto, {}", valid.join(", "))
+        })
+}
+
+/// The per-role agents take precedence over `local_model`, so the flag has to replace
+/// every local role or it is silently ignored after setup.
+fn apply_local_model_override(cfg: &mut DevcodeConfig, model: &str) {
+    for agent in [
+        &mut cfg.agents.coding,
+        &mut cfg.agents.research,
+        &mut cfg.agents.orchestrator,
+    ] {
+        if agent.backend.eq_ignore_ascii_case("local") && agent.model.is_some() {
+            agent.model = Some(model.to_string());
+        }
+    }
+    cfg.local_model = model.to_string();
+}
+
+/// The setup-assigned orchestrator takes precedence over `cloud_backend` (and a local one
+/// disables the cloud lead), so the flag has to replace it for this session.
+fn apply_cloud_override(cfg: &mut DevcodeConfig, backend: &str) {
+    let orch = &mut cfg.agents.orchestrator;
+    let same = match (ProviderId::parse(&orch.backend), ProviderId::parse(backend)) {
+        (Some(a), Some(b)) => a.as_str() == b.as_str(),
+        _ => orch.backend.eq_ignore_ascii_case(backend),
+    };
+    if !same {
+        // A model picked for the configured provider means nothing to another one.
+        if orch.model.is_some() && !orch.backend.eq_ignore_ascii_case("local") {
+            cfg.cloud_model = None;
+        }
+        *orch = AgentConfig {
+            backend: backend.to_string(),
+            model: None,
+            think: None,
+        };
+    }
+    cfg.cloud_backend = backend.to_string();
+}
+
+/// Roles without a model of their own follow `local_model`, which tracks the coding role;
+/// pin them first so changing one role cannot move another.
+fn pin_inherited_local_models(cfg: &mut DevcodeConfig) {
+    let inherited = cfg.local_model.clone();
+    for agent in [&mut cfg.agents.coding, &mut cfg.agents.research] {
+        if agent.backend.eq_ignore_ascii_case("local") && agent.model.is_none() {
+            agent.model = Some(inherited.clone());
+        }
+    }
+}
+
+/// Applies `/agents <role> <model>` to the saved global config: that one role only, never
+/// this session's flag overrides or a repo-level config.
+fn persist_agent_model(global: &mut DevcodeConfig, kind: AgentKind, model: &str) {
+    pin_inherited_local_models(global);
+    let agent = global.agents.get_mut(kind);
+    if !agent.backend.eq_ignore_ascii_case("local") {
+        agent.think = None;
+    }
+    agent.backend = "local".to_string();
+    agent.model = Some(model.to_string());
+    if agent.think.is_none() {
+        agent.think = Some(setup::role_think(kind));
+    }
+    global.setup_completed = true;
+    global.sync_legacy_from_agents();
+}
+
+/// Exit status for a one-shot turn that returned a report. The router reports a paused
+/// Builder turn and a failed swarm as an ordinary answer, so they are recognised by the
+/// fixed wording the router itself writes: 2 = paused part-way, 1 = swarm failed.
+fn one_shot_exit_code(route: TaskRouteKind, answer: &str) -> i32 {
+    let answer = answer.trim_start();
+    if route == TaskRouteKind::Swarm {
+        let failed = answer.lines().any(|line| {
+            let line = line.trim_start();
+            (line.starts_with("Verification:") && line.contains(" still FAILED after "))
+                || (line.starts_with(|c: char| c.is_ascii_digit()) && line.contains(" - FAILED"))
+        });
+        return i32::from(failed);
+    }
+    if answer.starts_with("Paused: ") || answer.starts_with("Paused automatically (") {
+        return 2;
+    }
+    0
+}
+
+/// 128 + signal number, the status a shell reports for a process the signal killed.
+fn signal_exit_code(sig: &str) -> i32 {
+    match sig {
+        "SIGHUP" => 129,
+        "SIGTERM" => 143,
+        _ => 130,
+    }
+}
+
+/// Set when a termination signal arrived while a blocking prompt held the runtime thread.
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn shutdown_requested() -> bool {
+    SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
+}
+
+/// Listens for SIGTERM/SIGHUP on another runtime thread while the REPL thread is inside a
+/// synchronous prompt (the `/resume` picker, a `/login` stdin read) and cannot poll
+/// `ShutdownSignals`. Abort the handle when the prompt returns. With `exit_if_stuck` the
+/// process exits after a short grace if the prompt still has not returned (cooked mode only).
+fn spawn_blocking_flow_guard(exit_if_stuck: bool) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut signals = ShutdownSignals::new(false);
+        let sig = signals.recv().await;
+        SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+        if exit_if_stuck {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let _ = writeln!(io::stderr(), "\n  Interrupted ({sig}).");
+            std::process::exit(signal_exit_code(sig));
+        }
+    })
+}
+
 const PRIME_TIMEOUT: Duration = Duration::from_secs(60);
 const RECORDING_START_TIMEOUT: Duration = Duration::from_secs(45);
-// Backstop only: `finalize_session` bounds its own steps.
-const FINALIZE_TIMEOUT: Duration = Duration::from_secs(45);
+// Backstop only: `finalize_session` bounds its own steps (20s telemetry tail,
+// 10s flush, 30s stop), so this must stay above their sum.
+const FINALIZE_TIMEOUT: Duration = Duration::from_secs(75);
 const SESSION_LOG_TIMEOUT: Duration = Duration::from_secs(10);
 const SLASH_OX_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -453,17 +608,21 @@ impl ShutdownSignals {
 async fn finalize_session_bounded(orch: &HybridOrchestrator, signals: &mut ShutdownSignals) {
     let recording = orch.ox.is_recording();
     let sp = recording.then(|| SpinnerTask::start("Saving SageOx session…"));
-    let saved = tokio::select! {
-        res = tokio::time::timeout(FINALIZE_TIMEOUT, orch.finalize_session()) => res.is_ok(),
-        _ = signals.recv() => false,
+    let failure = tokio::select! {
+        res = tokio::time::timeout(FINALIZE_TIMEOUT, orch.finalize_session()) => match res {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => Some(format!("{err:#}")),
+            Err(_) => Some("timed out".to_string()),
+        },
+        _ = signals.recv() => Some("interrupted".to_string()),
     };
     if let Some(sp) = sp {
         sp.finish_clear();
     }
-    if recording && !saved {
+    if let Some(reason) = failure.filter(|_| recording) {
         let _ = writeln!(
             io::stderr(),
-            "  SageOx session was not confirmed saved (timed out or interrupted). Run `ox session list` to check; the ox daemon may still sync it."
+            "  SageOx session was not confirmed saved ({reason}). Run `ox session list` to check; the ox daemon may still sync it."
         );
     }
 }
@@ -478,8 +637,16 @@ async fn run_one_shot_turn(orch: &mut HybridOrchestrator, prompt: &str) -> Resul
     };
     match outcome {
         Ok(Ok(report)) => {
+            let code = one_shot_exit_code(report.route, &report.answer);
             ui.finish_turn(&report);
             finalize_session_bounded(orch, &mut signals).await;
+            if code != 0 {
+                let _ = writeln!(
+                    io::stderr(),
+                    "devcode: the turn did not complete (exit {code}); changes made so far are on disk. Re-run the command to continue."
+                );
+                std::process::exit(code);
+            }
             Ok(())
         }
         Ok(Err(err)) => {
@@ -505,7 +672,17 @@ async fn run_one_shot_scout(orch: &mut HybridOrchestrator, question: &str) -> Re
     match outcome {
         Ok(Ok(ans)) => {
             let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
-            ui.finish_scout_only(&ans, ms, orch.local.model_id(), orch.config.scout_think);
+            ui.finish_scout_only(
+                &ans,
+                ms,
+                orch.research.model_id(),
+                orch.config.research_think(),
+            );
+            let _ = orch.session_recorder.append(&Message::user(question), None);
+            let _ = orch.session_recorder.append(
+                &Message::assistant(ans.clone(), Vec::new()),
+                Some(orch.research.model_id()),
+            );
             let _ = tokio::time::timeout(SESSION_LOG_TIMEOUT, async {
                 orch.ox.log_session_entry("user", question).await;
                 orch.ox.log_session_entry("assistant", &ans).await;
@@ -533,7 +710,7 @@ async fn exit_after_signal(
 ) -> Result<()> {
     let _ = writeln!(io::stderr(), "\n  Interrupted ({sig}) — turn cancelled.");
     finalize_session_bounded(orch, signals).await;
-    std::process::exit(130);
+    std::process::exit(signal_exit_code(sig));
 }
 
 /// What the REPL should do with a terminal event that arrives while something is running.
@@ -584,9 +761,11 @@ fn animation_ticker() -> tokio::time::Interval {
 }
 
 /// Awaits a slow non-turn operation (an `ox` call from a slash command) with a dock spinner,
-/// keeping Esc/Ctrl+C responsive. `None` means the user cancelled it.
+/// keeping Esc/Ctrl+C responsive. `None` means the user cancelled it or a termination signal
+/// arrived (then `shutdown_requested()` is set).
 async fn run_with_status<T>(
     dock: &mut ReplDock,
+    signals: &mut ShutdownSignals,
     label: &str,
     fut: impl std::future::Future<Output = T>,
 ) -> Option<T> {
@@ -601,6 +780,11 @@ async fn run_with_status<T>(
                 return Some(out);
             }
             _ = anim_tick.tick() => dock.tick_animation(),
+            _ = signals.recv() => {
+                SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+                dock.end_status();
+                return None;
+            }
             maybe_ev = dock.next_event(), if !input_closed => {
                 match handle_busy_event(dock, maybe_ev) {
                     BusyEvent::Interrupt => {
@@ -801,27 +985,16 @@ fn format_auth_status_table(rows: &[devcode_providers::auth::ProviderAuthStatus]
     out
 }
 
-async fn run_repl(orch: &mut HybridOrchestrator, signals: &mut ShutdownSignals) -> Result<()> {
-    print_repl_banner(orch);
-
-    let mut dock = ReplDock::enter(orch.config.builder_think, orch.debug)?;
-    dock.set_context(crate::dock::DockContext {
+/// Top/bottom-bar context; rebuilt whenever a command changes the agents or the cloud lead.
+fn dock_context(orch: &HybridOrchestrator) -> crate::dock::DockContext {
+    crate::dock::DockContext {
         session_id: orch.session_recorder.session_id.clone(),
         cloud_name: orch.cloud.as_ref().map(|c| c.name().to_string()),
         ox_label: orch.ox.status_line(),
         agents: [
-            (
-                devcode_core::config::AgentKind::Research,
-                &orch.config.agents.research,
-            ),
-            (
-                devcode_core::config::AgentKind::Coding,
-                &orch.config.agents.coding,
-            ),
-            (
-                devcode_core::config::AgentKind::Orchestrator,
-                &orch.config.agents.orchestrator,
-            ),
+            (AgentKind::Research, &orch.config.agents.research),
+            (AgentKind::Coding, &orch.config.agents.coding),
+            (AgentKind::Orchestrator, &orch.config.agents.orchestrator),
         ]
         .into_iter()
         .map(|(kind, a)| crate::dock::DockAgent {
@@ -838,13 +1011,23 @@ async fn run_repl(orch: &mut HybridOrchestrator, signals: &mut ShutdownSignals) 
         top_bar_template: orch.config.ui.top_bar_template.clone(),
         top_bar_enabled: orch.config.ui.top_bar,
         bottom_bar_enabled: orch.config.ui.bottom_bar,
-    });
+    }
+}
+
+async fn run_repl(orch: &mut HybridOrchestrator, signals: &mut ShutdownSignals) -> Result<()> {
+    print_repl_banner(orch);
+
+    let mut dock = ReplDock::enter(orch.config.builder_think, orch.debug)?;
+    dock.set_context(dock_context(orch));
     dock.set_skills(orch.skills.list());
     let mut idle_tick = tokio::time::interval(Duration::from_millis(250));
     // Not polled while a turn runs; the default (Burst) would replay every missed tick after it.
     idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
+        if shutdown_requested() {
+            break;
+        }
         let next_input = if let Some(queued) = dock.pop_next_queued() {
             queued
         } else {
@@ -935,6 +1118,7 @@ async fn run_repl(orch: &mut HybridOrchestrator, signals: &mut ShutdownSignals) 
         if input == "/auth" {
             if let Some(rows) = run_with_status(
                 &mut dock,
+                signals,
                 "Checking providers",
                 inspect_all_providers(false),
             )
@@ -958,10 +1142,21 @@ async fn run_repl(orch: &mut HybridOrchestrator, signals: &mut ShutdownSignals) 
                 keychain: false,
                 domain: None,
             };
-            let login_res = dock.run_suspended(|| execute_login(&args)).await;
+            let guard = spawn_blocking_flow_guard(true);
+            let login_res = dock
+                .run_suspended(|| async {
+                    tokio::select! {
+                        res = execute_login(&args) => Some(res),
+                        _ = signals.recv() => None,
+                    }
+                })
+                .await;
+            guard.abort();
             match login_res {
-                Ok(()) => {
+                None => break,
+                Some(Ok(())) => {
                     orch.cloud = resolve_cloud_provider(&orch.config);
+                    dock.set_context(dock_context(orch));
                     if let Some(c) = &orch.cloud {
                         dock.print_block(&format!(
                             "  Active Cloud Lead is now `{}` ({}).\n",
@@ -970,7 +1165,7 @@ async fn run_repl(orch: &mut HybridOrchestrator, signals: &mut ShutdownSignals) 
                         ));
                     }
                 }
-                Err(e) => dock.print_error(&format!("Login error: {e:#}")),
+                Some(Err(e)) => dock.print_error(&format!("Login error: {e:#}")),
             }
             continue;
         }
@@ -978,6 +1173,7 @@ async fn run_repl(orch: &mut HybridOrchestrator, signals: &mut ShutdownSignals) 
             match execute_logout(rest.trim()) {
                 Ok(()) => {
                     orch.cloud = resolve_cloud_provider(&orch.config);
+                    dock.set_context(dock_context(orch));
                 }
                 Err(e) => dock.print_error(&format!("Logout error: {e:#}")),
             }
@@ -993,6 +1189,7 @@ async fn run_repl(orch: &mut HybridOrchestrator, signals: &mut ShutdownSignals) 
                             p.model_id()
                         );
                         orch.cloud = Some(p);
+                        dock.set_context(dock_context(orch));
                         dock.print_block(&msg);
                     } else {
                         dock.print_error(&format!(
@@ -1022,6 +1219,7 @@ async fn run_repl(orch: &mut HybridOrchestrator, signals: &mut ShutdownSignals) 
             let target = if arg.is_empty() {
                 let Some(lists) = run_with_status(
                     &mut dock,
+                    signals,
                     "Loading sessions",
                     resume::load_session_lists(&ox_root),
                 )
@@ -1034,8 +1232,12 @@ async fn run_repl(orch: &mut HybridOrchestrator, signals: &mut ShutdownSignals) 
                     continue;
                 }
                 let interactive = dock.is_tty();
-                dock.run_raw_modal(|| resume::pick_session(&lists, interactive))
-                    .await
+                let guard = spawn_blocking_flow_guard(false);
+                let picked = dock
+                    .run_raw_modal(|| resume::pick_session(&lists, interactive))
+                    .await;
+                guard.abort();
+                picked
             } else if let Some(rest) = arg.strip_prefix("ox ") {
                 Some(resume::ResumeTarget::Ox(rest.trim().to_string()))
             } else {
@@ -1052,6 +1254,7 @@ async fn run_repl(orch: &mut HybridOrchestrator, signals: &mut ShutdownSignals) 
                 Some(resume::ResumeTarget::Ox(id)) => {
                     let fetched = run_with_status(
                         &mut dock,
+                        signals,
                         "Fetching ox session",
                         tokio::time::timeout(SLASH_OX_TIMEOUT, resume::resume_ox(&ox_root, &id)),
                     )
@@ -1078,24 +1281,30 @@ async fn run_repl(orch: &mut HybridOrchestrator, signals: &mut ShutdownSignals) 
             let args: Vec<&str> = input.split_whitespace().skip(1).collect();
             let mut info = String::new();
             match args.as_slice() {
-                [role, model] => match devcode_core::config::AgentKind::parse(role) {
+                [role, model] => match AgentKind::parse(role) {
                     None => {
                         dock.print_error("Usage: /agents <orchestrator|coding|research> <model>")
                     }
-                    Some(kind) => {
-                        let installed = orch.local.list_local_models().await.unwrap_or_default();
-                        match setup::resolve_installed(&installed, model) {
+                    Some(kind) => match orch.local.list_local_models().await {
+                        Err(e) => dock.print_error(&format!(
+                            "Ollama is not reachable at {}: {e:#}",
+                            orch.config.ollama_base_url
+                        )),
+                        Ok(installed) => match setup::resolve_installed(&installed, model) {
                             None => dock.print_error(&format!(
                                 "`{model}` is not an installed Ollama model. Installed: {}",
                                 installed.join(", ")
                             )),
                             Some(resolved) => {
+                                // `/think` set this for the session; the sync inside would
+                                // reset it to the saved level.
+                                let builder_think = orch.config.builder_think;
+                                pin_inherited_local_models(&mut orch.config);
                                 orch.set_local_agent_model(kind, &resolved);
-                                // Persist only the agents, not this session's flag overrides.
+                                orch.config.builder_think = builder_think;
+                                dock.set_context(dock_context(orch));
                                 let saved = DevcodeConfig::load(None).and_then(|mut global| {
-                                    global.agents = orch.config.agents.clone();
-                                    global.setup_completed = true;
-                                    global.sync_legacy_from_agents();
+                                    persist_agent_model(&mut global, kind, &resolved);
                                     global.save_global()
                                 });
                                 let _ = writeln!(
@@ -1109,8 +1318,8 @@ async fn run_repl(orch: &mut HybridOrchestrator, signals: &mut ShutdownSignals) 
                                     }
                                 );
                             }
-                        }
-                    }
+                        },
+                    },
                 },
                 [] => {}
                 _ => dock.print_error(
@@ -1211,8 +1420,8 @@ async fn run_repl(orch: &mut HybridOrchestrator, signals: &mut ShutdownSignals) 
             dock.begin_turn(input);
             let started = Instant::now();
             let sink = dock.sink();
-            let model_name = orch.local.model_id().to_string();
-            let scout_think = orch.config.scout_think;
+            let model_name = orch.research.model_id().to_string();
+            let scout_think = orch.config.research_think();
             let mut should_exit = false;
 
             let mut scout_ans_for_cache: Option<String> = None;
@@ -1382,28 +1591,80 @@ Live Controls:\n\
   Esc / Ctrl+C        Interrupt active turn immediately"
 }
 
-async fn run_doctor(cwd: &std::path::Path) -> Result<()> {
+/// A bare `name` means `name:latest`, as in `ollama run`.
+fn model_installed(installed: &[String], model: &str) -> bool {
+    let with_tag = |m: &str| {
+        if m.contains(':') {
+            m.to_string()
+        } else {
+            format!("{m}:latest")
+        }
+    };
+    let wanted = with_tag(model);
+    installed.iter().any(|m| with_tag(m) == wanted)
+}
+
+/// The local model each role will actually load, in the order doctor prints them.
+fn doctor_role_models(cfg: &DevcodeConfig) -> Vec<(&'static str, String)> {
+    let mut roles = Vec::new();
+    let orch = &cfg.agents.orchestrator;
+    if orch.backend.eq_ignore_ascii_case("local") {
+        if let Some(m) = &orch.model {
+            roles.push(("orchestrator", m.clone()));
+        }
+    }
+    roles.push(("coding", cfg.coding_model().to_string()));
+    roles.push(("research", cfg.research_model().to_string()));
+    roles
+}
+
+async fn run_doctor(cwd: &Path, local_model: Option<&str>) -> Result<()> {
     println!("=== devcode doctor ===");
     let ox = OxRuntime::detect(cwd, false).await;
     println!("1. SageOx     : {}", ox.status_line());
 
-    let cfg = DevcodeConfig::load(Some(ox.repo_root()))?;
+    let mut cfg = DevcodeConfig::load(Some(ox.repo_root()))?;
+    if cfg.setup_completed {
+        cfg.sync_legacy_from_agents();
+    }
+    if let Some(m) = local_model {
+        apply_local_model_override(&mut cfg, m);
+    }
+    let mut problems: Vec<String> = Vec::new();
     let ollama = build_local_ollama_provider(&cfg);
     match ollama.list_local_models().await {
         Ok(models) => {
-            let has_target = models
-                .iter()
-                .any(|m| m == &cfg.local_model || m.starts_with("inkling-2-mini"));
             println!(
-                "2. Ollama     : reachable at {} ({} local models; target `{}` installed={})",
+                "2. Ollama     : reachable at {} ({} local models)",
                 cfg.ollama_base_url,
-                models.len(),
-                cfg.local_model,
-                has_target
+                models.len()
             );
+            for (role, model) in doctor_role_models(&cfg) {
+                let installed = model_installed(&models, &model);
+                println!(
+                    "     {role:<13}: `{model}` {}",
+                    if installed {
+                        "installed"
+                    } else {
+                        "NOT installed"
+                    }
+                );
+                if !installed {
+                    problems.push(format!(
+                        "the {role} model `{model}` is not installed (`ollama pull {model}` or `devcode setup`)"
+                    ));
+                }
+            }
         }
         Err(e) => {
-            println!("2. Ollama     : NOT reachable ({e})");
+            println!(
+                "2. Ollama     : NOT reachable at {} ({e:#})",
+                cfg.ollama_base_url
+            );
+            problems.push(format!(
+                "Ollama is not reachable at {}",
+                cfg.ollama_base_url
+            ));
         }
     }
 
@@ -1435,6 +1696,9 @@ async fn run_doctor(cwd: &std::path::Path) -> Result<()> {
         println!("5. Cloud Lead : none configured (run `devcode auth login` to sign in)");
     }
 
+    if !problems.is_empty() {
+        anyhow::bail!("doctor found problems: {}", problems.join("; "));
+    }
     Ok(())
 }
 
@@ -1460,6 +1724,160 @@ mod tests {
         ));
         assert_eq!(dock.pop_next_queued().as_deref(), Some("/quit"));
         assert_eq!(dock.pop_next_queued(), None);
+    }
+
+    #[test]
+    fn one_shot_exit_code_is_non_zero_for_paused_and_failed_turns() {
+        let builder = TaskRouteKind::LocalBuilderWithEscalation;
+        assert_eq!(one_shot_exit_code(builder, "Done: fixed mean."), 0);
+        assert_eq!(
+            one_shot_exit_code(
+                builder,
+                "Paused: local model request failed: connection refused.\n\nProgress this turn"
+            ),
+            2
+        );
+        assert_eq!(
+            one_shot_exit_code(builder, "Paused automatically (step limit). Your"),
+            2
+        );
+        // Prose that merely mentions the word is not a pause.
+        assert_eq!(
+            one_shot_exit_code(builder, "The job is Paused: see the queue."),
+            0
+        );
+        let swarm = TaskRouteKind::Swarm;
+        assert_eq!(
+            one_shot_exit_code(
+                swarm,
+                "Work orders:\n1. Add parser - done\n\nVerification: `cargo test` passed.\n"
+            ),
+            0
+        );
+        assert_eq!(
+            one_shot_exit_code(swarm,
+                "1. Add parser - done\n\nVerification: `cargo test` still FAILED after 2 fix round(s). Last output:\nx\n"
+            ),
+            1
+        );
+        assert_eq!(
+            one_shot_exit_code(swarm,
+                "1. Add parser - FAILED: not finished after 24 steps\n\nVerification: `cargo test` passed.\n"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn signals_exit_with_their_own_status() {
+        assert_eq!(signal_exit_code("SIGINT"), 130);
+        assert_eq!(signal_exit_code("SIGTERM"), 143);
+        assert_eq!(signal_exit_code("SIGHUP"), 129);
+    }
+
+    fn three_role_config() -> DevcodeConfig {
+        let mut cfg = DevcodeConfig {
+            agents: devcode_core::config::AgentsConfig::all_local("mid:12b"),
+            setup_completed: true,
+            ..Default::default()
+        };
+        cfg.agents.orchestrator.model = Some("big-plan:30b".into());
+        cfg.sync_legacy_from_agents();
+        cfg
+    }
+
+    #[test]
+    fn agents_command_persists_only_the_changed_role() {
+        // The session ran with `--local-model small-code:7b`; the saved file must not see it.
+        let mut global = three_role_config();
+        persist_agent_model(&mut global, AgentKind::Research, "tiny:3b");
+        assert_eq!(
+            global.agents.orchestrator.model.as_deref(),
+            Some("big-plan:30b")
+        );
+        assert_eq!(global.agents.coding.model.as_deref(), Some("mid:12b"));
+        assert_eq!(global.agents.research.model.as_deref(), Some("tiny:3b"));
+        assert_eq!(global.agents.research.think, Some(ThinkLevel::Low));
+        assert_eq!(global.local_model, "mid:12b");
+    }
+
+    #[test]
+    fn changing_coding_does_not_move_a_role_that_inherits_local_model() {
+        let mut cfg: DevcodeConfig = toml::from_str("local_model = \"old:1\"\n").unwrap();
+        assert!(cfg.agents.research.model.is_none());
+        persist_agent_model(&mut cfg, AgentKind::Coding, "new:2");
+        assert_eq!(cfg.coding_model(), "new:2");
+        assert_eq!(cfg.research_model(), "old:1");
+        assert!(cfg.agents.orchestrator.model.is_none());
+    }
+
+    #[test]
+    fn cloud_flag_overrides_the_configured_orchestrator() {
+        assert_eq!(parse_cloud_flag("AUTO").unwrap(), "auto");
+        assert_eq!(parse_cloud_flag("anthropic-api").unwrap(), "anthropic");
+        assert!(parse_cloud_flag("bogus").is_err());
+
+        // A local orchestrator would otherwise switch the cloud lead off entirely.
+        let mut cfg = three_role_config();
+        apply_cloud_override(&mut cfg, "anthropic");
+        assert_eq!(cfg.orchestrator_backend(), "anthropic");
+        assert!(cfg.agents.orchestrator.model.is_none());
+        assert_eq!(cfg.cloud_backend, "anthropic");
+
+        // Same provider: the configured model override survives.
+        let mut cfg = three_role_config();
+        cfg.agents.orchestrator = AgentConfig {
+            backend: "openai".into(),
+            model: Some("gpt-x".into()),
+            think: None,
+        };
+        cfg.sync_legacy_from_agents();
+        apply_cloud_override(&mut cfg, "openai");
+        assert_eq!(cfg.agents.orchestrator.model.as_deref(), Some("gpt-x"));
+        apply_cloud_override(&mut cfg, "anthropic");
+        assert!(cfg.agents.orchestrator.model.is_none());
+        assert!(cfg.cloud_model.is_none());
+    }
+
+    #[test]
+    fn cwd_is_made_absolute_and_must_be_a_directory() {
+        let dir = std::env::temp_dir().join(format!("devcode-cwd-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("pkg")).unwrap();
+        std::fs::write(dir.join("file.txt"), "x").unwrap();
+        let resolved = resolve_cwd(Some(&dir.join("pkg").join("..").join("pkg"))).unwrap();
+        assert!(resolved.is_absolute() && resolved.ends_with("pkg"));
+        assert!(resolve_cwd(Some(&dir.join("pkgg"))).is_err());
+        assert!(resolve_cwd(Some(&dir.join("file.txt"))).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_one_shot_input_is_rejected() {
+        let parse = |args: &[&str]| Cli::parse_from(std::iter::once(&"devcode").chain(args));
+        assert!(empty_one_shot_input(&parse(&["-p", "  "])).is_some());
+        assert!(empty_one_shot_input(&parse(&["plan"])).is_some());
+        assert!(empty_one_shot_input(&parse(&["scout", " "])).is_some());
+        assert!(empty_one_shot_input(&parse(&["-p", "fix it"])).is_none());
+        assert!(empty_one_shot_input(&parse(&["plan", "add", "sse"])).is_none());
+        assert!(empty_one_shot_input(&parse(&[])).is_none());
+    }
+
+    #[test]
+    fn doctor_checks_each_role_with_an_exact_tag_match() {
+        let installed = vec!["inkling-2-mini:latest".to_string(), "mid:12b".to_string()];
+        assert!(!model_installed(&installed, "inkling-2-mini-64k:latest"));
+        assert!(model_installed(&installed, "inkling-2-mini"));
+        assert!(model_installed(&installed, "mid:12b"));
+        assert!(!model_installed(&installed, "mid"));
+        let roles = doctor_role_models(&three_role_config());
+        assert_eq!(
+            roles,
+            vec![
+                ("orchestrator", "big-plan:30b".to_string()),
+                ("coding", "mid:12b".to_string()),
+                ("research", "mid:12b".to_string()),
+            ]
+        );
     }
 
     #[tokio::test]
