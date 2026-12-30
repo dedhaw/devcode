@@ -1,15 +1,13 @@
-use std::time::Duration;
-
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use devcode_core::{CompletionResponse, Role, TokenUsage, ToolCall, ToolDefinition};
+use devcode_core::{CompletionResponse, EventSink, Role, TokenUsage, ToolCall, ToolDefinition};
 use reqwest::Client;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::{
     auth::{resolve_fresh_credential, store::ProviderId},
-    CompletionRequest, ModelProvider,
+    cloud_http_client, emit_single_shot, send_with_retry, CompletionRequest, ModelProvider,
 };
 
 #[derive(Debug, Clone)]
@@ -21,12 +19,8 @@ pub struct AnthropicApiProvider {
 impl AnthropicApiProvider {
     #[must_use]
     pub fn new(model_override: Option<String>) -> Self {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(180))
-            .build()
-            .unwrap_or_else(|_| Client::new());
         Self {
-            client,
+            client: cloud_http_client(false),
             model: model_override.unwrap_or_else(|| "claude-sonnet-4-20250514".to_string()),
         }
     }
@@ -47,6 +41,26 @@ impl ModelProvider for AnthropicApiProvider {
     }
 
     async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse> {
+        self.request(req, None).await
+    }
+
+    async fn complete_streaming(
+        &self,
+        req: CompletionRequest,
+        sink: &dyn EventSink,
+    ) -> Result<CompletionResponse> {
+        let resp = self.request(req, Some(sink)).await?;
+        emit_single_shot(&resp, sink);
+        Ok(resp)
+    }
+}
+
+impl AnthropicApiProvider {
+    async fn request(
+        &self,
+        req: CompletionRequest,
+        sink: Option<&dyn EventSink>,
+    ) -> Result<CompletionResponse> {
         let (cred, _) = resolve_fresh_credential(ProviderId::Anthropic, false)
             .await?
             .context(
@@ -87,9 +101,10 @@ impl ModelProvider for AnthropicApiProvider {
         }
 
         let tools: Vec<Value> = req.tools.iter().map(to_anthropic_tool).collect();
+        let max_tokens = max_output_tokens(&self.model);
         let mut payload = json!({
             "model": self.model,
-            "max_tokens": 8192,
+            "max_tokens": max_tokens,
             "messages": wire_msgs,
         });
         if !system_parts.is_empty() {
@@ -99,15 +114,13 @@ impl ModelProvider for AnthropicApiProvider {
             payload["tools"] = json!(tools);
         }
 
-        let resp = self
+        let http_req = self
             .client
             .post("https://api.anthropic.com/v1/messages")
             .header("x-api-key", api_key)
             .header("anthropic-version", "2023-06-01")
-            .json(&payload)
-            .send()
-            .await
-            .context("failed calling Anthropic /v1/messages")?;
+            .json(&payload);
+        let resp = send_with_retry(http_req, "Anthropic API", sink).await?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -115,63 +128,98 @@ impl ModelProvider for AnthropicApiProvider {
             anyhow::bail!("Anthropic API returned {status}: {body}");
         }
 
-        let val: Value = resp.json().await?;
-        let mut text_parts = Vec::new();
-        let mut tool_calls = Vec::new();
+        let val: Value = resp
+            .json()
+            .await
+            .context("failed reading Anthropic /v1/messages response")?;
+        parse_messages_response(&val, max_tokens, &self.model, self.name())
+    }
+}
 
-        if let Some(blocks) = val.get("content").and_then(Value::as_array) {
-            for b in blocks {
-                match b.get("type").and_then(Value::as_str) {
-                    Some("text") => {
-                        if let Some(t) = b.get("text").and_then(Value::as_str) {
-                            text_parts.push(t.to_string());
-                        }
+/// Output cap sent as `max_tokens`. Claude 3.x models reject more than 8,192;
+/// newer models get room for a full multi-file plan.
+fn max_output_tokens(model: &str) -> u64 {
+    if model.contains("claude-3") {
+        8_192
+    } else {
+        16_384
+    }
+}
+
+fn parse_messages_response(
+    val: &Value,
+    max_tokens: u64,
+    model: &str,
+    provider: &str,
+) -> Result<CompletionResponse> {
+    let mut text_parts = Vec::new();
+    let mut tool_calls = Vec::new();
+
+    if let Some(blocks) = val.get("content").and_then(Value::as_array) {
+        for b in blocks {
+            match b.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    if let Some(t) = b.get("text").and_then(Value::as_str) {
+                        text_parts.push(t.to_string());
                     }
-                    Some("tool_use") => {
-                        if let Some(name) = b.get("name").and_then(Value::as_str) {
-                            let id = b
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .map(ToString::to_string)
-                                .unwrap_or_else(|| {
-                                    format!("toolu_{}", &Uuid::new_v4().to_string()[..8])
-                                });
-                            let input = b.get("input").cloned().unwrap_or_else(|| json!({}));
-                            tool_calls.push(ToolCall {
-                                id,
-                                name: name.to_string(),
-                                arguments: input,
-                            });
-                        }
-                    }
-                    _ => {}
                 }
+                Some("tool_use") => {
+                    if let Some(name) = b.get("name").and_then(Value::as_str) {
+                        let id = b
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| {
+                                format!("toolu_{}", &Uuid::new_v4().to_string()[..8])
+                            });
+                        let input = b.get("input").cloned().unwrap_or_else(|| json!({}));
+                        tool_calls.push(ToolCall {
+                            id,
+                            name: name.to_string(),
+                            arguments: input,
+                        });
+                    }
+                }
+                _ => {}
             }
         }
-
-        let input_tokens = val
-            .get("usage")
-            .and_then(|u| u.get("input_tokens"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let output_tokens = val
-            .get("usage")
-            .and_then(|u| u.get("output_tokens"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-
-        Ok(CompletionResponse {
-            content: text_parts.join("\n"),
-            thinking: None,
-            tool_calls,
-            usage: TokenUsage {
-                input_tokens,
-                output_tokens,
-            },
-            model: self.model.clone(),
-            provider: self.name().to_string(),
-        })
     }
+
+    let input_tokens = val
+        .get("usage")
+        .and_then(|u| u.get("input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output_tokens = val
+        .get("usage")
+        .and_then(|u| u.get("output_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    let stop_reason = val.get("stop_reason").and_then(Value::as_str);
+    if stop_reason == Some("max_tokens") {
+        anyhow::bail!(
+            "Anthropic response was cut off at max_tokens ({max_tokens}) before it finished"
+        );
+    }
+    if tool_calls.is_empty() && text_parts.iter().all(|t| t.trim().is_empty()) {
+        anyhow::bail!(
+            "Anthropic returned an empty response (stop_reason: {})",
+            stop_reason.unwrap_or("none")
+        );
+    }
+
+    Ok(CompletionResponse {
+        content: text_parts.join("\n"),
+        thinking: None,
+        tool_calls,
+        usage: TokenUsage {
+            input_tokens,
+            output_tokens,
+        },
+        model: model.to_string(),
+        provider: provider.to_string(),
+    })
 }
 
 fn to_anthropic_tool(def: &ToolDefinition) -> Value {
@@ -180,4 +228,38 @@ fn to_anthropic_tool(def: &ToolDefinition) -> Value {
         "description": def.description,
         "input_schema": def.parameters,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_truncated_and_empty_responses() {
+        let truncated = json!({
+            "content": [{ "type": "text", "text": "{\"steps\": [" }],
+            "stop_reason": "max_tokens"
+        });
+        let err = parse_messages_response(&truncated, 16_384, "m", "anthropic-api").unwrap_err();
+        assert!(err.to_string().contains("cut off at max_tokens"));
+
+        let empty = json!({ "content": [], "stop_reason": "refusal" });
+        let err = parse_messages_response(&empty, 16_384, "m", "anthropic-api").unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("empty response (stop_reason: refusal)"));
+
+        let ok = json!({
+            "content": [
+                { "type": "text", "text": "plan" },
+                { "type": "tool_use", "id": "toolu_1", "name": "read_file", "input": { "path": "a" } }
+            ],
+            "stop_reason": "tool_use",
+            "usage": { "input_tokens": 3, "output_tokens": 5 }
+        });
+        let resp = parse_messages_response(&ok, 16_384, "m", "anthropic-api").unwrap();
+        assert_eq!(resp.content, "plan");
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(resp.usage.output_tokens, 5);
+    }
 }

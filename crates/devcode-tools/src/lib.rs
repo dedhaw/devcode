@@ -1,15 +1,35 @@
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use devcode_core::process::{terminate_process_group, NONINTERACTIVE_ENV};
 use devcode_core::{ReadTracker, ToolCall, ToolDefinition};
 use devcode_ox::{CodeQueryKind, OxCodeOutcome, OxRuntime};
 use ignore::WalkBuilder;
 use regex::RegexBuilder;
 use serde_json::{json, Value};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
+
+const BASH_DEFAULT_TIMEOUT_SECS: u64 = 120;
+/// Session worktrees start without `target/` / `node_modules`, so the first build is cold.
+const BASH_VERIFICATION_TIMEOUT_SECS: u64 = 300;
+const BASH_MAX_TIMEOUT_SECS: u64 = 600;
+/// Per-stream capture cap (head + tail kept) so a runaway command cannot exhaust memory.
+const CAPTURE_CAP_BYTES: usize = 256 * 1024;
+/// How long to keep draining pipes after the process exits; background jobs may hold them open.
+const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(400);
+const SEARCH_DEADLINE: Duration = Duration::from_secs(10);
+const SEARCH_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const SEARCH_LIVE_HITS: usize = 25;
+const SEARCH_MAX_HITS: usize = 60;
+const READ_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const READ_MAX_LINE_CHARS: usize = 1_000;
 
 #[derive(Debug, Clone)]
 pub struct ToolOutcome {
@@ -67,16 +87,37 @@ impl ToolExecutor {
     }
 
     pub async fn execute(&self, call: &ToolCall) -> ToolOutcome {
+        if call.name == "bash" {
+            return self
+                .exec_bash(&call.arguments)
+                .await
+                .unwrap_or_else(|err| ToolOutcome {
+                    output: format!("ERROR: {err:#}"),
+                    is_error: true,
+                    is_verification_failure: false,
+                });
+        }
         let res = match call.name.as_str() {
-            "list_files" => self.exec_list_files(&call.arguments).map(|s| (s, false)),
-            "read_file" => self.exec_read_file(&call.arguments).map(|s| (s, false)),
-            "write_file" => self.exec_write_file(&call.arguments).map(|s| (s, false)),
-            "edit_file" => self.exec_edit_file(&call.arguments).map(|s| (s, false)),
+            "list_files" => self
+                .run_blocking(&call.arguments, Self::exec_list_files)
+                .await
+                .map(|s| (s, false)),
+            "read_file" => self
+                .run_blocking(&call.arguments, Self::exec_read_file)
+                .await
+                .map(|s| (s, false)),
+            "write_file" => self
+                .run_blocking(&call.arguments, Self::exec_write_file)
+                .await
+                .map(|s| (s, false)),
+            "edit_file" => self
+                .run_blocking(&call.arguments, Self::exec_edit_file)
+                .await
+                .map(|s| (s, false)),
             "search_code" => self
                 .exec_search_code(&call.arguments)
                 .await
                 .map(|s| (s, false)),
-            "bash" => self.exec_bash(&call.arguments).await,
             "create_pr" => self
                 .exec_create_pr(&call.arguments)
                 .await
@@ -89,7 +130,10 @@ impl ToolExecutor {
                 .exec_pr_checks(&call.arguments)
                 .await
                 .map(|s| (s, false)),
-            "load_skill" => self.exec_load_skill(&call.arguments).map(|s| (s, false)),
+            "load_skill" => self
+                .run_blocking(&call.arguments, Self::exec_load_skill)
+                .await
+                .map(|s| (s, false)),
             "ask_user" => Ok((
                 "Interactive prompting is unavailable in non-interactive mode — make a reasonable default choice and proceed."
                     .to_string(),
@@ -110,6 +154,21 @@ impl ToolExecutor {
                 is_verification_failure: false,
             },
         }
+    }
+
+    /// Runs a synchronous filesystem tool off the async task: the CLI polls the turn
+    /// future in the same loop as key and animation events, so blocking here would
+    /// freeze the spinner and Ctrl+C.
+    async fn run_blocking(
+        &self,
+        args: &Value,
+        f: fn(&Self, &Value) -> Result<String>,
+    ) -> Result<String> {
+        let this = self.clone();
+        let args = args.clone();
+        tokio::task::spawn_blocking(move || f(&this, &args))
+            .await
+            .context("tool task failed")?
     }
 
     fn resolve_scoped_path(&self, raw: &str) -> Result<PathBuf> {
@@ -245,8 +304,22 @@ impl ToolExecutor {
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-        let raw = fs::read_to_string(&path)
-            .with_context(|| format!("failed reading `{}`", path.display()))?;
+        if meta.len() > READ_MAX_FILE_BYTES {
+            anyhow::bail!(
+                "`{path_str}` is {} bytes — too large for read_file; use search_code to locate the relevant lines",
+                meta.len()
+            );
+        }
+        let bytes =
+            fs::read(&path).with_context(|| format!("failed reading `{}`", path.display()))?;
+        if looks_binary(&bytes) {
+            anyhow::bail!(
+                "`{path_str}` looks like a binary file ({} bytes); read_file only returns text",
+                bytes.len()
+            );
+        }
+        let raw = String::from_utf8(bytes)
+            .map_err(|_| anyhow::anyhow!("`{path_str}` is not valid UTF-8 text"))?;
 
         self.read_tracker.record_read(&path);
 
@@ -276,7 +349,7 @@ impl ToolExecutor {
             .check_and_record_turn_slice(&path, start, line_capped_end, mtime_ms)
         {
             return Ok(format!(
-                "File: {} (lines {start}-{line_capped_end} of {}) — already in context above and unchanged.",
+                "File: {} (lines {start}-{line_capped_end} of {}) — already in context above and unchanged. If that earlier output was compacted or is no longer visible, repeat this exact read_file call to get the content.",
                 path_str,
                 lines.len()
             ));
@@ -286,7 +359,17 @@ impl ToolExecutor {
         let mut actual_end = start - 1;
         let mut hit_char_cap = false;
         for (idx, line) in lines[(start - 1)..line_capped_end].iter().enumerate() {
-            let formatted = format!("{:>4} | {}\n", start + idx, line);
+            // Cap each line so a minified / generated one-liner cannot blow the budget.
+            let formatted = if line.chars().nth(READ_MAX_LINE_CHARS).is_some() {
+                let shown: String = line.chars().take(READ_MAX_LINE_CHARS).collect();
+                format!(
+                    "{:>4} | {shown}...[line truncated: {} chars total]\n",
+                    start + idx,
+                    line.chars().count()
+                )
+            } else {
+                format!("{:>4} | {}\n", start + idx, line)
+            };
             if body.len() + formatted.len() > MAX_READ_CHARS && actual_end >= start {
                 hit_char_cap = true;
                 break;
@@ -386,14 +469,20 @@ impl ToolExecutor {
             _ => CodeQueryKind::Search,
         };
 
-        // 1. For exact text/definition queries, collect live working-tree matches first (<5ms)
-        //    so uncommitted edits and exact multi-word signatures always have exact line numbers.
-        let live_hits =
-            if !query.is_empty() && matches!(kind, CodeQueryKind::Search | CodeQueryKind::Defs) {
-                ripgrep_collect_hits(&self.repo_root, query, 25).unwrap_or_default()
-            } else {
-                Vec::new()
-            };
+        // 1. For exact text/definition queries, collect live working-tree matches first so
+        //    uncommitted edits and exact multi-word signatures always have exact line numbers.
+        //    One bounded walk serves both the CodeDB fusion and the local fallback.
+        let wants_live =
+            !query.is_empty() && matches!(kind, CodeQueryKind::Search | CodeQueryKind::Defs);
+        let local = if wants_live {
+            Some(run_local_search(&self.repo_root, query).await)
+        } else {
+            None
+        };
+        let live_hits: &[String] = local
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .map_or(&[], |l| &l.hits[..l.hits.len().min(SEARCH_LIVE_HITS)]);
 
         // 2. Try SageOx CodeDB when `OxMode::Active` and fuse with live working-tree hits.
         if self.ox.is_active() {
@@ -440,17 +529,14 @@ impl ToolExecutor {
         if query.is_empty() {
             return Ok("No query provided.".to_string());
         }
-        if !live_hits.is_empty() {
-            return Ok(format!(
-                "[source: local-search ({} matches)]\n{}",
-                live_hits.len(),
-                live_hits.join("\n")
-            ));
-        }
-        ripgrep_fallback(&self.repo_root, query)
+        let local = match local {
+            Some(res) => res?,
+            None => run_local_search(&self.repo_root, query).await?,
+        };
+        Ok(format_local_search(query, &local))
     }
 
-    async fn exec_bash(&self, args: &Value) -> Result<(String, bool)> {
+    async fn exec_bash(&self, args: &Value) -> Result<ToolOutcome> {
         let cmd_str = args
             .get("command")
             .and_then(Value::as_str)
@@ -458,55 +544,35 @@ impl ToolExecutor {
 
         validate_safe_shell_command(cmd_str)?;
 
-        let mut command = if self.sandbox_bash
+        let is_verif_cmd = is_verification_command(cmd_str);
+        let limit_secs = bash_timeout_secs(args.get("timeout_secs"), is_verif_cmd);
+
+        // pipefail: `cargo test 2>&1 | tail` must report the test failure, not tail's success.
+        let shell_args = ["-o", "pipefail", "-lc", cmd_str];
+        let sandboxed = self.sandbox_bash
             && cfg!(target_os = "macos")
-            && Path::new("/usr/bin/sandbox-exec").exists()
-        {
+            && Path::new("/usr/bin/sandbox-exec").exists();
+        let mut command = if sandboxed {
             let profile = build_macos_seatbelt_profile(&self.repo_root);
             let mut c = Command::new("/usr/bin/sandbox-exec");
-            c.arg("-p")
-                .arg(profile)
-                .arg("/bin/zsh")
-                .arg("-lc")
-                .arg(cmd_str);
+            c.arg("-p").arg(profile).arg("/bin/zsh").args(shell_args);
             c
         } else {
             let mut c = Command::new("/bin/zsh");
-            c.arg("-lc").arg(cmd_str);
+            c.args(shell_args);
             c
         };
+        command.current_dir(&self.repo_root);
 
-        let child_fut = command
-            .current_dir(&self.repo_root)
-            .kill_on_drop(true)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output();
-
-        let output = tokio::time::timeout(Duration::from_secs(90), child_fut)
+        let captured = run_captured(command, Duration::from_secs(limit_secs))
             .await
-            .context("command timed out after 90s")??;
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let code = output.status.code().unwrap_or(-1);
-
-        let mut combined = format!("exit_code: {code}\n");
-        if !stdout.trim().is_empty() {
-            combined.push_str("stdout:\n");
-            combined.push_str(&truncate_middle(&stdout, 12_000));
-            combined.push('\n');
-        }
-        if !stderr.trim().is_empty() {
-            combined.push_str("stderr:\n");
-            combined.push_str(&truncate_middle(&stderr, 8_000));
-            combined.push('\n');
-        }
-
-        let is_verif_cmd = is_verification_command(cmd_str);
-        let is_verif_fail = code != 0 && is_verif_cmd;
-        Ok((combined, is_verif_fail))
+            .context("failed spawning shell")?;
+        Ok(format_bash_outcome(
+            &captured,
+            limit_secs,
+            is_verif_cmd,
+            sandboxed,
+        ))
     }
 
     async fn exec_create_pr(&self, args: &Value) -> Result<String> {
@@ -745,7 +811,8 @@ impl ToolExecutor {
             .and_then(Value::as_bool)
             .unwrap_or(true);
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+        let started = tokio::time::Instant::now();
+        let deadline = started + Duration::from_secs(timeout_secs);
         let last_json: Value = loop {
             let mut view_args = vec!["pr", "view"];
             if let Some(pr) = pr_target {
@@ -766,16 +833,19 @@ impl ToolExecutor {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            let any_pending = checks.is_empty()
-                || checks.iter().any(|c| {
-                    let st = c.get("status").and_then(Value::as_str).unwrap_or("");
-                    !st.eq_ignore_ascii_case("COMPLETED")
-                });
+            // An empty rollup usually means the repo has no CI at all: allow a short grace
+            // period for checks to register instead of sitting out the whole timeout.
+            let any_pending = if checks.is_empty() {
+                started.elapsed() < EMPTY_ROLLUP_GRACE
+            } else {
+                checks.iter().any(|c| !summarize_check(c).done)
+            };
 
-            if !wait || !any_pending || tokio::time::Instant::now() >= deadline {
+            let now = tokio::time::Instant::now();
+            if !wait || !any_pending || now >= deadline {
                 break parsed;
             }
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            tokio::time::sleep(Duration::from_secs(10).min(deadline - now)).await;
         };
 
         let number = last_json.get("number").and_then(Value::as_u64).unwrap_or(0);
@@ -796,26 +866,17 @@ impl ToolExecutor {
             .unwrap_or_default();
 
         if checks.is_empty() {
-            out.push_str("Checks: none reported yet.\n");
+            out.push_str("Checks: none reported (this repository may have no CI configured).\n");
             return Ok(out);
         }
 
         let mut failed_run_id: Option<String> = None;
         out.push_str("Checks:\n");
         for c in &checks {
-            let name = c.get("name").and_then(Value::as_str).unwrap_or("check");
-            let st = c.get("status").and_then(Value::as_str).unwrap_or("UNKNOWN");
-            let conc = c
-                .get("conclusion")
-                .and_then(Value::as_str)
-                .unwrap_or("PENDING");
-            let details = c.get("detailsUrl").and_then(Value::as_str).unwrap_or("");
-            out.push_str(&format!("- {name}: {st} / {conc}\n"));
-            if failed_run_id.is_none()
-                && conc.eq_ignore_ascii_case("FAILURE")
-                && !details.is_empty()
-            {
-                failed_run_id = extract_github_run_id(details);
+            let check = summarize_check(c);
+            out.push_str(&format!("- {}: {}\n", check.name, check.label));
+            if failed_run_id.is_none() && check.failed {
+                failed_run_id = extract_github_run_id(&check.details_url);
             }
         }
 
@@ -925,11 +986,12 @@ fn def_write_file() -> ToolDefinition {
 fn def_bash() -> ToolDefinition {
     ToolDefinition {
         name: "bash".to_string(),
-        description: "Execute a shell command in the repository root (used for cargo/npm builds, tests, git status).".to_string(),
+        description: "Execute a non-interactive shell command in the repository root (used for cargo/npm builds, tests, git status). Start servers in the background with output redirected (`cmd > /tmp/out.log 2>&1 &`).".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "command": { "type": "string", "description": "Shell command line." }
+                "command": { "type": "string", "description": "Shell command line." },
+                "timeout_secs": { "type": "integer", "description": "Seconds before the command is killed (default 120; 300 for build/test commands; max 600)." }
             },
             "required": ["command"]
         }),
@@ -1041,28 +1103,327 @@ fn def_load_skill() -> ToolDefinition {
     }
 }
 
-async fn run_cmd_capture(cwd: &Path, program: &str, args: &[&str]) -> Result<String> {
-    let output = tokio::time::timeout(
-        Duration::from_secs(60),
-        Command::new(program)
-            .args(args)
-            .current_dir(cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output(),
-    )
-    .await
-    .with_context(|| format!("`{program} {}` timed out after 60s", args.join(" ")))?
-    .with_context(|| format!("failed spawning `{program}`"))?;
+/// Bounded head + tail byte buffer for a child's output stream.
+struct CappedBuf {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    dropped: usize,
+    half: usize,
+}
 
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    if !output.status.success() {
+impl CappedBuf {
+    fn new(cap: usize) -> Self {
+        Self {
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            dropped: 0,
+            half: (cap / 2).max(1),
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        let room = self.half.saturating_sub(self.head.len()).min(chunk.len());
+        let (to_head, rest) = chunk.split_at(room);
+        self.head.extend_from_slice(to_head);
+        self.tail.extend(rest);
+        if self.tail.len() > self.half {
+            let over = self.tail.len() - self.half;
+            self.tail.drain(..over);
+            self.dropped += over;
+        }
+    }
+
+    fn into_string(self) -> String {
+        let mut out = String::from_utf8_lossy(&self.head).into_owned();
+        if self.dropped > 0 {
+            out.push_str(&format!(
+                "\n...[dropped {} bytes of output]...\n",
+                self.dropped
+            ));
+        }
+        let tail: Vec<u8> = self.tail.into();
+        out.push_str(&String::from_utf8_lossy(&tail));
+        out
+    }
+}
+
+async fn pump<R: AsyncRead + Unpin>(reader: Option<R>, buf: &mut CappedBuf) {
+    let Some(mut reader) = reader else {
+        return;
+    };
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.push(&chunk[..n]),
+        }
+    }
+}
+
+/// Terminates the child's whole process group unless disarmed. Lives in `Drop` because
+/// a turn is cancelled (Ctrl+C) by dropping its future mid-await.
+struct ProcessGroupGuard(Option<u32>);
+
+impl ProcessGroupGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+
+    fn terminate(&mut self) {
+        if let Some(pgid) = self.0.take() {
+            terminate_process_group(pgid);
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+/// `status` is `None` when the command hit its deadline and was killed.
+struct Captured {
+    status: Option<std::process::ExitStatus>,
+    stdout: String,
+    stderr: String,
+}
+
+/// Runs `command` non-interactively in its own process group, capturing bounded output
+/// incrementally so a timeout still returns what was printed. Waits for the process to
+/// exit rather than for pipe EOF, so a backgrounded job holding the pipes cannot stall
+/// the step; on timeout or cancellation the whole group is terminated.
+async fn run_captured(mut command: Command, limit: Duration) -> std::io::Result<Captured> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .envs(NONINTERACTIVE_ENV.iter().copied())
+        // On unix the group guard does the killing (SIGTERM first so git can drop its locks).
+        .kill_on_drop(cfg!(not(unix)));
+    #[cfg(unix)]
+    command.process_group(0);
+
+    let mut child = command.spawn()?;
+    let mut guard = ProcessGroupGuard(child.id());
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let mut out_buf = CappedBuf::new(CAPTURE_CAP_BYTES);
+    let mut err_buf = CappedBuf::new(CAPTURE_CAP_BYTES);
+
+    let status = {
+        let read_out = pump(stdout_pipe, &mut out_buf);
+        let read_err = pump(stderr_pipe, &mut err_buf);
+        let deadline = tokio::time::sleep(limit);
+        tokio::pin!(read_out, read_err, deadline);
+        let (mut out_done, mut err_done) = (false, false);
+
+        let waited = loop {
+            tokio::select! {
+                res = child.wait() => break Some(res),
+                () = &mut read_out, if !out_done => out_done = true,
+                () = &mut read_err, if !err_done => err_done = true,
+                () = &mut deadline => break None,
+            }
+        };
+
+        let status = match waited {
+            Some(res) => {
+                guard.disarm();
+                Some(res?)
+            }
+            None => {
+                guard.terminate();
+                let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+                let _ = child.start_kill();
+                None
+            }
+        };
+
+        let _ = tokio::time::timeout(PIPE_DRAIN_GRACE, async {
+            tokio::join!(
+                async {
+                    if !out_done {
+                        (&mut read_out).await;
+                    }
+                },
+                async {
+                    if !err_done {
+                        (&mut read_err).await;
+                    }
+                }
+            )
+        })
+        .await;
+        status
+    };
+
+    Ok(Captured {
+        status,
+        stdout: out_buf.into_string(),
+        stderr: err_buf.into_string(),
+    })
+}
+
+/// Accepts the integer the schema asks for plus the float / string forms local models emit.
+fn bash_timeout_secs(raw: Option<&Value>, is_verification: bool) -> u64 {
+    let requested = raw.and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_f64().filter(|f| *f >= 1.0).map(|f| f as u64))
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+    });
+    requested
+        .unwrap_or(if is_verification {
+            BASH_VERIFICATION_TIMEOUT_SECS
+        } else {
+            BASH_DEFAULT_TIMEOUT_SECS
+        })
+        .clamp(1, BASH_MAX_TIMEOUT_SECS)
+}
+
+/// Exit status zsh reports (with pipefail) when an upstream stage died of SIGPIPE
+/// because a downstream `head` closed the pipe; says nothing about success.
+const SIGPIPE_EXIT_CODE: i32 = 141;
+
+fn format_bash_outcome(
+    captured: &Captured,
+    limit_secs: u64,
+    is_verification: bool,
+    sandboxed: bool,
+) -> ToolOutcome {
+    let code = captured.status.map(|s| s.code().unwrap_or(-1));
+    let mut combined = match code {
+        Some(SIGPIPE_EXIT_CODE) => format!(
+            "exit_code: {SIGPIPE_EXIT_CODE} (a pipeline stage was cut off by SIGPIPE, e.g. by `| head`; not a failure by itself)\n"
+        ),
+        Some(code) => format!("exit_code: {code}\n"),
+        None => format!("exit_code: timeout (killed after {limit_secs}s)\n"),
+    };
+    if !captured.stdout.trim().is_empty() {
+        combined.push_str("stdout:\n");
+        combined.push_str(&truncate_middle(&captured.stdout, 12_000));
+        combined.push('\n');
+    }
+    if !captured.stderr.trim().is_empty() {
+        combined.push_str("stderr:\n");
+        combined.push_str(&truncate_middle(&captured.stderr, 8_000));
+        combined.push('\n');
+    }
+    if code.is_none() {
+        combined.push_str(&format!(
+            "[timed out after {limit_secs}s; the command and its child processes were killed. Partial output is above. If it needs longer, call bash again with a larger `timeout_secs` (max {BASH_MAX_TIMEOUT_SECS}), or run a narrower command.]\n"
+        ));
+    }
+    if sandboxed
+        && code != Some(0)
+        && [&captured.stdout, &captured.stderr]
+            .iter()
+            .any(|s| s.contains("peration not permitted") || s.contains("EPERM"))
+    {
+        combined.push_str(
+            "[devcode sandbox: bash may only write inside the repository, temp dirs and common tool caches. If this command must write elsewhere, the user can set `sandbox_bash = false` in the devcode config.]\n",
+        );
+    }
+
+    let failed = !matches!(code, Some(0 | SIGPIPE_EXIT_CODE));
+    ToolOutcome {
+        output: combined,
+        is_error: code.is_none() || (failed && is_verification),
+        is_verification_failure: failed && is_verification,
+    }
+}
+
+/// Commits (hooks), pushes and log downloads legitimately run long; plain queries do not.
+fn cmd_capture_timeout(program: &str, args: &[&str]) -> Duration {
+    let slow = match (program, args.first().copied()) {
+        ("git", Some("commit" | "push")) => true,
+        ("gh", Some("run")) => true,
+        ("gh", Some("pr")) => args.get(1) == Some(&"create"),
+        _ => false,
+    };
+    Duration::from_secs(if slow { 180 } else { 60 })
+}
+
+async fn run_cmd_capture(cwd: &Path, program: &str, args: &[&str]) -> Result<String> {
+    let limit = cmd_capture_timeout(program, args);
+    let mut command = Command::new(program);
+    command.args(args).current_dir(cwd);
+    let captured = run_captured(command, limit)
+        .await
+        .with_context(|| format!("failed spawning `{program}`"))?;
+
+    let stdout = captured.stdout.trim().to_string();
+    let stderr = captured.stderr.trim().to_string();
+    let Some(status) = captured.status else {
+        let detail = if stderr.is_empty() { &stdout } else { &stderr };
+        anyhow::bail!(
+            "`{program} {}` timed out after {}s and was killed{}",
+            args.join(" "),
+            limit.as_secs(),
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", truncate_middle(detail, 2_000))
+            }
+        );
+    };
+    if !status.success() {
         let detail = if !stderr.is_empty() { stderr } else { stdout };
         anyhow::bail!("`{program} {}` failed: {detail}", args.join(" "));
     }
     Ok(stdout)
+}
+
+const EMPTY_ROLLUP_GRACE: Duration = Duration::from_secs(30);
+
+struct CheckSummary {
+    name: String,
+    label: String,
+    details_url: String,
+    done: bool,
+    failed: bool,
+}
+
+/// `statusCheckRollup` mixes Actions check runs (`status` / `conclusion`) with legacy
+/// commit statuses (`context` / `state`); the latter never carry `status`.
+fn summarize_check(check: &Value) -> CheckSummary {
+    let text = |key: &str| {
+        check
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let name = text("name").or_else(|| text("context")).unwrap_or("check");
+    let details_url = text("detailsUrl")
+        .or_else(|| text("targetUrl"))
+        .unwrap_or("");
+
+    let (label, done, failed) = match (text("status"), text("state")) {
+        (None, Some(state)) => {
+            let state = state.to_ascii_uppercase();
+            let done = !matches!(state.as_str(), "PENDING" | "EXPECTED");
+            let failed = matches!(state.as_str(), "FAILURE" | "ERROR");
+            (state, done, failed)
+        }
+        (status, _) => {
+            let status = status.unwrap_or("UNKNOWN");
+            let conclusion = text("conclusion").unwrap_or("PENDING");
+            (
+                format!("{status} / {conclusion}"),
+                status.eq_ignore_ascii_case("COMPLETED"),
+                conclusion.eq_ignore_ascii_case("FAILURE"),
+            )
+        }
+    };
+
+    CheckSummary {
+        name: name.to_string(),
+        label,
+        details_url: details_url.to_string(),
+        done,
+        failed,
+    }
 }
 
 #[must_use]
@@ -1108,17 +1469,92 @@ pub fn slugify_branch_name(raw: &str) -> String {
     }
 }
 
-fn ripgrep_collect_hits(repo_root: &Path, query: &str, max_hits: usize) -> Result<Vec<String>> {
-    let re = RegexBuilder::new(query)
+#[derive(Debug, Default)]
+struct LocalSearch {
+    hits: Vec<String>,
+    /// The walk stopped at its deadline, so `hits` may be incomplete.
+    timed_out: bool,
+}
+
+fn build_search_regex(query: &str) -> Result<regex::Regex> {
+    Ok(RegexBuilder::new(query)
         .case_insensitive(true)
         .build()
         .or_else(|_| {
             RegexBuilder::new(&regex::escape(query))
                 .case_insensitive(true)
                 .build()
-        })?;
+        })?)
+}
 
-    let mut hits = Vec::new();
+fn looks_binary(bytes: &[u8]) -> bool {
+    bytes[..bytes.len().min(8192)].contains(&0)
+}
+
+/// Returns the file's text, or `None` for anything not worth grepping (oversized
+/// assets and data dumps, binaries, non-UTF-8).
+fn read_searchable_text(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > SEARCH_MAX_FILE_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    if looks_binary(&bytes) {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn collect_file_hits(
+    path: &Path,
+    rel: &str,
+    re: &regex::Regex,
+    max_hits: usize,
+    hits: &mut Vec<String>,
+) {
+    let Some(content) = read_searchable_text(path) else {
+        return;
+    };
+    for (idx, line) in content.lines().enumerate() {
+        if hits.len() >= max_hits {
+            break;
+        }
+        if re.is_match(line) {
+            let snippet: String = line.chars().take(160).collect();
+            hits.push(format!("{rel}:{}: {snippet}", idx + 1));
+        }
+    }
+}
+
+/// Stops a blocking search when its deadline passes or the awaiting future is dropped.
+struct SearchBudget {
+    deadline: Instant,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl SearchBudget {
+    fn exhausted(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed) || Instant::now() >= self.deadline
+    }
+}
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+fn ripgrep_collect_hits(
+    repo_root: &Path,
+    query: &str,
+    max_hits: usize,
+    budget: &SearchBudget,
+) -> Result<LocalSearch> {
+    let re = build_search_regex(query)?;
+
+    let mut out = LocalSearch::default();
     let walker = WalkBuilder::new(repo_root)
         .hidden(false)
         .git_ignore(true)
@@ -1129,103 +1565,117 @@ fn ripgrep_collect_hits(repo_root: &Path, query: &str, max_hits: usize) -> Resul
                 && name != ".refs"
                 && name != "node_modules"
                 && name != ".claw"
+                && name != ".devcode"
         })
         .build();
 
     for entry in walker.flatten() {
-        if hits.len() >= max_hits {
+        if out.hits.len() >= max_hits {
+            break;
+        }
+        if budget.exhausted() {
+            out.timed_out = true;
             break;
         }
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
-        let Ok(content) = fs::read_to_string(entry.path()) else {
-            continue;
-        };
         let rel = entry
             .path()
             .strip_prefix(repo_root)
-            .unwrap_or_else(|_| entry.path());
-        for (idx, line) in content.lines().enumerate() {
-            if re.is_match(line) {
-                let snippet: String = line.chars().take(160).collect();
-                hits.push(format!("{}:{}: {}", rel.display(), idx + 1, snippet));
-                if hits.len() >= max_hits {
-                    break;
-                }
-            }
-        }
+            .unwrap_or_else(|_| entry.path())
+            .display()
+            .to_string();
+        collect_file_hits(entry.path(), &rel, &re, max_hits, &mut out.hits);
     }
 
-    Ok(hits)
+    Ok(out)
 }
 
-fn ripgrep_fallback(repo_root: &Path, query: &str) -> Result<String> {
-    let hits = ripgrep_collect_hits(repo_root, query, 60)?;
-    if hits.is_empty() {
-        Ok(format!("[source: local-search] 0 matches for `{query}`."))
+/// Walks the working tree on the blocking pool with a hard deadline so a large
+/// repository can never freeze the UI task.
+async fn run_local_search(repo_root: &Path, query: &str) -> Result<LocalSearch> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancelled));
+    let budget = SearchBudget {
+        deadline: Instant::now() + SEARCH_DEADLINE,
+        cancelled,
+    };
+    let root = repo_root.to_path_buf();
+    let query = query.to_string();
+    tokio::task::spawn_blocking(move || {
+        ripgrep_collect_hits(&root, &query, SEARCH_MAX_HITS, &budget)
+    })
+    .await
+    .context("local search task failed")?
+}
+
+fn format_local_search(query: &str, local: &LocalSearch) -> String {
+    let note = if local.timed_out {
+        format!(
+            "\n[search stopped after {}s — results may be incomplete; narrow the query]",
+            SEARCH_DEADLINE.as_secs()
+        )
     } else {
-        Ok(format!(
-            "[source: local-search ({} matches)]\n{}",
-            hits.len(),
-            hits.join("\n")
-        ))
+        String::new()
+    };
+    if local.hits.is_empty() {
+        format!("[source: local-search] 0 matches for `{query}`.{note}")
+    } else {
+        format!(
+            "[source: local-search ({} matches)]\n{}{note}",
+            local.hits.len(),
+            local.hits.join("\n")
+        )
     }
 }
 
 async fn search_untracked_files(repo_root: &Path, query: &str) -> Option<String> {
-    let output = Command::new("git")
+    let mut ls_files = Command::new("git");
+    ls_files
         .args(["ls-files", "--others", "--exclude-standard"])
-        .current_dir(repo_root)
-        .kill_on_drop(true)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .await
-        .ok()?;
-    if !output.status.success() {
+        .current_dir(repo_root);
+    let listing = run_captured(ls_files, Duration::from_secs(10)).await.ok()?;
+    if !listing.status.is_some_and(|s| s.success()) {
         return None;
     }
 
-    let raw_paths = String::from_utf8_lossy(&output.stdout);
-    let untracked: Vec<&str> = raw_paths
+    let untracked: Vec<String> = listing
+        .stdout
         .lines()
         .map(str::trim)
-        .filter(|p| !p.is_empty() && !p.starts_with(".claw/") && !p.starts_with(".refs/"))
+        .filter(|p| {
+            !p.is_empty()
+                && !p.starts_with(".claw/")
+                && !p.starts_with(".refs/")
+                && !p.starts_with(".devcode/")
+        })
+        .map(ToString::to_string)
         .collect();
     if untracked.is_empty() {
         return None;
     }
 
-    let re = RegexBuilder::new(query)
-        .case_insensitive(true)
-        .build()
-        .or_else(|_| {
-            RegexBuilder::new(&regex::escape(query))
-                .case_insensitive(true)
-                .build()
-        })
-        .ok()?;
-
-    let mut hits = Vec::new();
-    for rel in untracked {
-        if hits.len() >= 25 {
-            break;
-        }
-        let Ok(content) = fs::read_to_string(repo_root.join(rel)) else {
-            continue;
-        };
-        for (idx, line) in content.lines().enumerate() {
-            if re.is_match(line) {
-                let snippet: String = line.chars().take(160).collect();
-                hits.push(format!("{rel}:{}: {snippet}", idx + 1));
-                if hits.len() >= 25 {
-                    break;
-                }
+    let re = build_search_regex(query).ok()?;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancelled));
+    let budget = SearchBudget {
+        deadline: Instant::now() + SEARCH_DEADLINE,
+        cancelled,
+    };
+    let root = repo_root.to_path_buf();
+    let hits = tokio::task::spawn_blocking(move || {
+        let mut hits = Vec::new();
+        for rel in &untracked {
+            if hits.len() >= SEARCH_LIVE_HITS || budget.exhausted() {
+                break;
             }
+            collect_file_hits(&root.join(rel), rel, &re, SEARCH_LIVE_HITS, &mut hits);
         }
-    }
+        hits
+    })
+    .await
+    .ok()?;
 
     (!hits.is_empty()).then(|| hits.join("\n"))
 }
@@ -1247,19 +1697,95 @@ fn validate_safe_shell_command(cmd: &str) -> Result<()> {
     Ok(())
 }
 
+/// Splits a shell line into simple commands at `;`, `&`, `|` and newlines outside quotes.
+fn split_shell_segments(cmd: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in cmd.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        match (quote, ch) {
+            (None | Some('"'), '\\') => {
+                escaped = true;
+                current.push(ch);
+            }
+            (None, '\'' | '"') => {
+                quote = Some(ch);
+                current.push(ch);
+            }
+            (Some(q), c) if c == q => {
+                quote = None;
+                current.push(ch);
+            }
+            (None, ';' | '&' | '|' | '\n') => segments.push(std::mem::take(&mut current)),
+            _ => current.push(ch),
+        }
+    }
+    segments.push(current);
+    segments
+}
+
+/// True when one simple command of the line *runs* a build / test tool. Matching on the
+/// leading command (not a substring) keeps `grep "cargo test" .` from counting.
 fn is_verification_command(cmd: &str) -> bool {
-    let lower = cmd.to_ascii_lowercase();
-    [
-        "cargo check",
-        "cargo test",
-        "cargo clippy",
-        "cargo build",
-        "pytest",
-        "npm test",
-        "go test",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw))
+    split_shell_segments(&cmd.to_ascii_lowercase())
+        .iter()
+        .any(|segment| segment_is_verification(segment))
+}
+
+fn segment_is_verification(segment: &str) -> bool {
+    let mut tokens: Vec<&str> = segment
+        .split_whitespace()
+        .map(|t| t.trim_start_matches(['(', '{']))
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    // Strip env assignments, harmless wrappers and package-runner prefixes.
+    loop {
+        match tokens.as_slice() {
+            [first, ..] if first.contains('=') && !first.starts_with('-') => {
+                tokens.remove(0);
+            }
+            ["time" | "env" | "nice" | "command" | "exec" | "nohup" | "npx" | "bunx", ..] => {
+                tokens.remove(0);
+            }
+            ["uv" | "poetry" | "pipenv" | "pdm" | "hatch", "run", ..]
+            | ["python" | "python3", "-m", ..] => {
+                tokens.drain(..2);
+            }
+            _ => break,
+        }
+    }
+
+    let Some((&program, rest)) = tokens.split_first() else {
+        return false;
+    };
+    let program = program.rsplit('/').next().unwrap_or(program);
+    let mut words = rest
+        .iter()
+        .copied()
+        .filter(|t| !t.starts_with('-') && !t.starts_with('+'));
+    match program {
+        "cargo" => matches!(
+            words.next(),
+            Some("check" | "test" | "clippy" | "build" | "nextest")
+        ),
+        "pytest" => true,
+        "go" => words.next() == Some("test"),
+        "npm" | "pnpm" | "yarn" | "bun" => match words.next() {
+            Some("test") => true,
+            Some("run") => words
+                .next()
+                .is_some_and(|script| script.starts_with("test")),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 fn extract_github_run_id(details_url: &str) -> Option<String> {
@@ -1349,11 +1875,22 @@ fn build_macos_seatbelt_profile(repo_root: &Path) -> String {
   (subpath "{home}/.cargo")
   (subpath "{home}/.rustup")
   (subpath "{home}/.cache")
+  (subpath "{home}/Library/Caches")
+  (subpath "{home}/.npm")
+  (subpath "{home}/.pnpm-store")
+  (subpath "{home}/Library/pnpm")
+  (subpath "{home}/.local/share/pnpm")
+  (subpath "{home}/.yarn")
+  (subpath "{home}/.bun")
+  (subpath "{home}/.deno")
+  (subpath "{home}/go")
+  (subpath "{home}/.gradle")
+  (subpath "{home}/.m2")
+  (subpath "{home}/.local/share/uv")
   (subpath "{home}/.local/share/sageox")
   (subpath "{home}/.config/sageox")
   (subpath "{home}/Library/Application Support/sageox")
-  (literal "/dev/null")
-  (literal "/dev/tty"))"#,
+  (literal "/dev/null"))"#,
         root = root.display(),
         extra_git_rules = extra_git_rules,
         home = home,
@@ -1487,6 +2024,11 @@ mod tests {
             .output
             .contains("already in context above and unchanged"));
 
+        // The stub is one-shot: the earlier output may have been compacted away, so an
+        // immediate repeat must return the real content instead of refusing forever.
+        let third = exec.execute(&call).await;
+        assert!(third.output.contains("let line_1 = 1;"), "{}", third.output);
+
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -1587,6 +2129,416 @@ mod tests {
             .await;
         assert!(missing.is_error);
         assert!(missing.output.contains("not found"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "devcode-tools-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn bash_call(args: Value) -> ToolCall {
+        ToolCall {
+            id: "b".to_string(),
+            name: "bash".to_string(),
+            arguments: args,
+        }
+    }
+
+    #[cfg(unix)]
+    fn pid_alive(pid: &str) -> bool {
+        std::process::Command::new("/bin/sh")
+            .args(["-c", "kill -0 \"$0\" 2>/dev/null", pid])
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    #[cfg(unix)]
+    async fn wait_until_dead(pid: &str) -> bool {
+        for _ in 0..80 {
+            if !pid_alive(pid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_timeout_returns_partial_output_and_marks_verification_failure() {
+        let tmp = test_dir("bash-timeout");
+        let ox = OxRuntime::detect(&tmp, false).await;
+        let exec = ToolExecutor::new(tmp.clone(), ox, false);
+
+        let started = Instant::now();
+        let out = exec
+            .execute(&bash_call(json!({
+                "command": "echo begin; echo warn >&2; sleep 30",
+                "timeout_secs": 1
+            })))
+            .await;
+        assert!(started.elapsed() < Duration::from_secs(15));
+        assert!(out.is_error);
+        assert!(!out.is_verification_failure);
+        assert!(out.output.contains("exit_code: timeout"), "{}", out.output);
+        assert!(out.output.contains("begin"), "{}", out.output);
+        assert!(out.output.contains("warn"), "{}", out.output);
+        assert!(out.output.contains("timeout_secs"), "{}", out.output);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_does_not_wait_for_background_jobs_and_propagates_pipeline_failures() {
+        let tmp = test_dir("bash-bg");
+        let ox = OxRuntime::detect(&tmp, false).await;
+        let exec = ToolExecutor::new(tmp.clone(), ox, false);
+
+        let started = Instant::now();
+        let out = exec
+            .execute(&bash_call(json!({ "command": "sleep 20 & echo started" })))
+            .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "step waited on the background job's pipe"
+        );
+        assert!(!out.is_error);
+        assert!(out.output.starts_with("exit_code: 0"), "{}", out.output);
+        assert!(out.output.contains("started"));
+
+        let piped = exec
+            .execute(&bash_call(
+                json!({ "command": "(echo boom; exit 3) | tail -5" }),
+            ))
+            .await;
+        assert!(piped.output.starts_with("exit_code: 3"), "{}", piped.output);
+        assert!(piped.output.contains("boom"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_and_cancellation_kill_the_whole_process_group() {
+        let tmp = test_dir("group-kill");
+
+        // Timeout: the grandchild `sleep` must die with the shell.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 60 & echo $!; wait"]);
+        let captured = run_captured(cmd, Duration::from_millis(400)).await.unwrap();
+        assert!(captured.status.is_none());
+        let grandchild = captured.stdout.trim().to_string();
+        assert!(!grandchild.is_empty());
+        assert!(
+            wait_until_dead(&grandchild).await,
+            "grandchild survived timeout"
+        );
+
+        // Cancellation: dropping the future (how Ctrl+C cancels a turn) must do the same.
+        let pid_file = tmp.join("pid");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg("sleep 60 & echo $! > \"$0\"; wait")
+            .arg(&pid_file);
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(500),
+            run_captured(cmd, Duration::from_secs(60)),
+        )
+        .await;
+        assert!(cancelled.is_err());
+        let grandchild = fs::read_to_string(&pid_file).unwrap().trim().to_string();
+        assert!(!grandchild.is_empty());
+        assert!(
+            wait_until_dead(&grandchild).await,
+            "grandchild survived cancellation"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn child_processes_get_a_non_interactive_environment() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "echo $GIT_TERMINAL_PROMPT/$GIT_EDITOR/$GH_PROMPT_DISABLED/$PAGER",
+        ]);
+        let captured = run_captured(cmd, Duration::from_secs(10)).await.unwrap();
+        assert_eq!(captured.stdout.trim(), "0/true/1/cat");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_outcome_classifies_exit_codes() {
+        use std::os::unix::process::ExitStatusExt;
+        let with = |raw: Option<i32>, stderr: &str| Captured {
+            status: raw.map(|code| std::process::ExitStatus::from_raw(code << 8)),
+            stdout: String::new(),
+            stderr: stderr.to_string(),
+        };
+
+        let failed = format_bash_outcome(&with(Some(101), "test failed"), 300, true, false);
+        assert!(failed.is_verification_failure && failed.is_error);
+
+        // `cargo test | head` killing cargo with SIGPIPE says nothing about the tests.
+        let sigpipe = format_bash_outcome(&with(Some(141), ""), 300, true, false);
+        assert!(!sigpipe.is_verification_failure && !sigpipe.is_error);
+
+        let timed_out = format_bash_outcome(&with(None, "Compiling foo"), 300, true, false);
+        assert!(timed_out.is_verification_failure);
+        assert!(timed_out.output.contains("Compiling foo"));
+
+        let plain = format_bash_outcome(&with(Some(1), ""), 120, false, false);
+        assert!(!plain.is_error && !plain.is_verification_failure);
+
+        let denied = with(Some(1), "open /Users/x/.foo: Operation not permitted");
+        assert!(format_bash_outcome(&denied, 120, false, true)
+            .output
+            .contains("devcode sandbox"));
+        assert!(!format_bash_outcome(&denied, 120, false, false)
+            .output
+            .contains("devcode sandbox"));
+    }
+
+    #[test]
+    fn bash_timeout_defaults_and_clamps() {
+        assert_eq!(bash_timeout_secs(None, false), BASH_DEFAULT_TIMEOUT_SECS);
+        assert_eq!(
+            bash_timeout_secs(None, true),
+            BASH_VERIFICATION_TIMEOUT_SECS
+        );
+        assert_eq!(bash_timeout_secs(Some(&json!(45)), true), 45);
+        assert_eq!(bash_timeout_secs(Some(&json!("240")), false), 240);
+        assert_eq!(bash_timeout_secs(Some(&json!(90.0)), false), 90);
+        assert_eq!(
+            bash_timeout_secs(Some(&json!(99_999)), false),
+            BASH_MAX_TIMEOUT_SECS
+        );
+        assert_eq!(bash_timeout_secs(Some(&json!(0)), false), 1);
+        assert_eq!(
+            bash_timeout_secs(Some(&json!("soon")), false),
+            BASH_DEFAULT_TIMEOUT_SECS
+        );
+    }
+
+    #[test]
+    fn verification_detection_matches_leading_commands_only() {
+        for cmd in [
+            "cargo test",
+            "cd crates/x && cargo test -p foo 2>&1 | tail -30",
+            "RUSTFLAGS=-Dwarnings cargo +nightly clippy --all-targets",
+            "cargo -q build",
+            "(cd web && npm run test:unit)",
+            "uv run pytest -x",
+            "python3 -m pytest tests/",
+            "go test ./...",
+            "git status; pnpm test",
+        ] {
+            assert!(is_verification_command(cmd), "expected verification: {cmd}");
+        }
+        for cmd in [
+            "grep -rn \"cargo test\" .",
+            "rg pytest",
+            "echo 'run cargo build; then go test'",
+            "cat docs/npm test.md",
+            "cargo fmt",
+            "cargo run -- test",
+            "git log --grep='go test'",
+        ] {
+            assert!(
+                !is_verification_command(cmd),
+                "unexpected verification: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn capped_buffer_keeps_head_and_tail() {
+        let mut buf = CappedBuf::new(8);
+        buf.push(b"abcdef");
+        buf.push(b"ghijklmnop");
+        let text = buf.into_string();
+        assert!(text.starts_with("abcd"), "{text}");
+        assert!(text.ends_with("mnop"), "{text}");
+        assert!(text.contains("dropped 8 bytes"), "{text}");
+
+        let mut small = CappedBuf::new(64);
+        small.push(b"hello ");
+        small.push(b"world");
+        assert_eq!(small.into_string(), "hello world");
+    }
+
+    #[tokio::test]
+    async fn read_file_caps_giant_lines_and_refuses_binaries() {
+        let tmp = test_dir("read-caps");
+        fs::write(
+            tmp.join("bundle.min.js"),
+            format!("{}\nsecond line\n", "x".repeat(300_000)),
+        )
+        .unwrap();
+        fs::write(tmp.join("blob.bin"), [0u8, 159, 146, 150, 0, 1, 2]).unwrap();
+
+        let ox = OxRuntime::detect(&tmp, false).await;
+        let exec = ToolExecutor::new(tmp.clone(), ox, false);
+        let read = |path: &str| ToolCall {
+            id: "r".to_string(),
+            name: "read_file".to_string(),
+            arguments: json!({ "path": path }),
+        };
+
+        let out = exec.execute(&read("bundle.min.js")).await;
+        assert!(!out.is_error);
+        assert!(out.output.len() < 2_000, "got {} bytes", out.output.len());
+        assert!(out.output.contains("line truncated: 300000 chars total"));
+        assert!(out.output.contains("second line"));
+
+        let bin = exec.execute(&read("blob.bin")).await;
+        assert!(bin.is_error);
+        assert!(bin.output.contains("binary"), "{}", bin.output);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn local_search_skips_binary_and_oversized_files_and_honours_its_budget() {
+        let tmp = test_dir("search");
+        fs::write(tmp.join("a.rs"), "fn needle_fn() {}\n").unwrap();
+        fs::write(tmp.join("blob.bin"), b"\0\0needle_fn\0").unwrap();
+        let mut huge = "needle_fn\n".repeat(10);
+        huge.push_str(&"pad\n".repeat(usize::try_from(SEARCH_MAX_FILE_BYTES).unwrap() / 4 + 1));
+        fs::write(tmp.join("dump.txt"), huge).unwrap();
+
+        let local = run_local_search(&tmp, "needle_fn").await.unwrap();
+        assert_eq!(local.hits, vec!["a.rs:1: fn needle_fn() {}".to_string()]);
+        assert!(!local.timed_out);
+
+        let spent = SearchBudget {
+            deadline: Instant::now(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let stopped = ripgrep_collect_hits(&tmp, "needle_fn", 60, &spent).unwrap();
+        assert!(stopped.timed_out);
+        assert!(stopped.hits.is_empty());
+        assert!(format_local_search("needle_fn", &stopped).contains("may be incomplete"));
+
+        let exec = ToolExecutor::new(tmp.clone(), OxRuntime::detect(&tmp, false).await, false);
+        let miss = exec
+            .execute(&ToolCall {
+                id: "s".to_string(),
+                name: "search_code".to_string(),
+                arguments: json!({ "query": "no_such_symbol_anywhere" }),
+            })
+            .await;
+        assert!(miss.output.contains("0 matches"), "{}", miss.output);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pr_check_summary_handles_check_runs_and_legacy_statuses() {
+        let run = summarize_check(&json!({
+            "__typename": "CheckRun", "name": "build", "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "detailsUrl": "https://github.com/o/r/actions/runs/42/job/7"
+        }));
+        assert!(run.done && run.failed);
+        assert_eq!(run.label, "COMPLETED / FAILURE");
+        assert_eq!(
+            extract_github_run_id(&run.details_url).as_deref(),
+            Some("42")
+        );
+
+        let queued =
+            summarize_check(&json!({ "name": "lint", "status": "IN_PROGRESS", "conclusion": "" }));
+        assert!(!queued.done && !queued.failed);
+        assert_eq!(queued.label, "IN_PROGRESS / PENDING");
+
+        let legacy_ok = summarize_check(&json!({
+            "__typename": "StatusContext", "context": "ci/circleci", "state": "SUCCESS",
+            "targetUrl": "https://circleci.com/x"
+        }));
+        assert!(legacy_ok.done && !legacy_ok.failed);
+        assert_eq!(legacy_ok.name, "ci/circleci");
+        assert_eq!(legacy_ok.label, "SUCCESS");
+
+        assert!(summarize_check(&json!({ "context": "ci", "state": "ERROR" })).failed);
+        assert!(!summarize_check(&json!({ "context": "ci", "state": "PENDING" })).done);
+    }
+
+    #[test]
+    fn seatbelt_profile_allows_tool_caches_but_not_the_terminal() {
+        let profile = build_macos_seatbelt_profile(Path::new("/tmp"));
+        for cache in ["/Library/Caches", "/.npm", "/go\"", "/.gradle"] {
+            assert!(profile.contains(cache), "missing {cache}: {profile}");
+        }
+        assert!(!profile.contains("/dev/tty"), "{profile}");
+    }
+
+    #[test]
+    fn slow_git_and_gh_commands_get_a_longer_budget() {
+        assert_eq!(
+            cmd_capture_timeout("git", &["push", "-u", "origin", "x"]).as_secs(),
+            180
+        );
+        assert_eq!(
+            cmd_capture_timeout("git", &["commit", "-m", "x"]).as_secs(),
+            180
+        );
+        assert_eq!(cmd_capture_timeout("gh", &["pr", "create"]).as_secs(), 180);
+        assert_eq!(cmd_capture_timeout("gh", &["pr", "view"]).as_secs(), 60);
+        assert_eq!(
+            cmd_capture_timeout("git", &["status", "--porcelain"]).as_secs(),
+            60
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn sandboxed_bash_writes_in_repo_and_explains_denials_outside_it() {
+        let tmp = test_dir("sandbox");
+        let exec = ToolExecutor::new(tmp.clone(), OxRuntime::detect(&tmp, false).await, true);
+
+        let inside = exec
+            .execute(&bash_call(
+                json!({ "command": "echo hi > note.txt && cat note.txt" }),
+            ))
+            .await;
+        if inside.output.contains("sandbox_apply") {
+            // Already inside another seatbelt sandbox, which cannot be nested.
+            let _ = fs::remove_dir_all(&tmp);
+            return;
+        }
+        assert!(
+            inside.output.starts_with("exit_code: 0"),
+            "{}",
+            inside.output
+        );
+
+        let outside = exec
+            .execute(&bash_call(json!({
+                "command": "echo hi > \"$HOME/.devcode-sandbox-probe-$$\""
+            })))
+            .await;
+        assert!(
+            !outside.output.starts_with("exit_code: 0"),
+            "{}",
+            outside.output
+        );
+        assert!(
+            outside.output.contains("devcode sandbox"),
+            "{}",
+            outside.output
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

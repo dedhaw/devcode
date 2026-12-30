@@ -308,6 +308,8 @@ fn is_builtin_slash_command(cmd: &str) -> bool {
     matches!(
         cmd.to_ascii_lowercase().as_str(),
         "plan"
+            | "swarm"
+            | "agents"
             | "scout"
             | "think"
             | "map"

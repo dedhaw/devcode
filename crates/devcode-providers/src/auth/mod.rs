@@ -8,6 +8,7 @@ pub mod store;
 
 use std::io::{self, Write};
 use std::process::Command;
+use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -18,11 +19,81 @@ use crate::auth::{
     copilot_oauth::{exchange_copilot_session_token, login_github_copilot},
     meta_oauth::{login_meta_device_code, mint_meta_api_key},
     openrouter_oauth::login_openrouter_pkce,
-    store::{mask_secret, CredentialVault, ProviderId, StorageBackend, StoredCredential},
+    store::{
+        lock_for_refresh, mask_secret, CredentialVault, ProviderId, StorageBackend,
+        StoredCredential,
+    },
 };
 use crate::cli_bridge::{CliBridgeProvider, CliSubscriptionKind};
 
 const REFRESH_SKEW_MS: i64 = 5 * 60 * 1000;
+
+/// Copilot session minted from an env-supplied GitHub token, kept for its
+/// lifetime: (GitHub token, session token, session expiry in ms).
+static COPILOT_ENV_SESSION: Mutex<Option<(String, String, i64)>> = Mutex::new(None);
+
+/// A GitHub OAuth token is not accepted by the Copilot API; it has to be
+/// exchanged for a short-lived session token first.
+async fn copilot_env_session(github_token: &str) -> Result<(String, i64)> {
+    let now_ms = Utc::now().timestamp_millis();
+    let cached = COPILOT_ENV_SESSION
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone());
+    if let Some((token, session, expires_ms)) = cached {
+        if token == github_token && now_ms + 60_000 < expires_ms {
+            return Ok((session, expires_ms));
+        }
+    }
+    let (session, expires_ms) = exchange_copilot_session_token(github_token, None).await?;
+    if let Ok(mut slot) = COPILOT_ENV_SESSION.lock() {
+        *slot = Some((github_token.to_string(), session.clone(), expires_ms));
+    }
+    Ok((session, expires_ms))
+}
+
+/// Refreshes an expiring OAuth credential under the cross-process refresh
+/// lock. Another session may have refreshed while this one waited for the
+/// lock, so the vault is re-read first; and if the refresh call fails while
+/// the current token is still inside its lifetime, that token is used.
+async fn refresh_expiring_credential(
+    provider: ProviderId,
+    source_label: &str,
+) -> Result<(StoredCredential, String)> {
+    let _lock = tokio::task::spawn_blocking(lock_for_refresh)
+        .await
+        .ok()
+        .flatten();
+    let mut vault = CredentialVault::load()?;
+    let current = vault
+        .get(provider)
+        .cloned()
+        .with_context(|| format!("`{}` credentials were removed", provider.as_str()))?;
+    if !current.needs_refresh(REFRESH_SKEW_MS) {
+        return Ok((current, format!("{source_label} (refreshed)")));
+    }
+    let StoredCredential::OAuth { refresh_token, .. } = &current else {
+        return Ok((current, source_label.to_string()));
+    };
+
+    let refreshed = if provider == ProviderId::Meta {
+        mint_meta_api_key(refresh_token).await
+    } else {
+        refresh_codex_credential(refresh_token).await
+    };
+    match refreshed {
+        Ok(fresh) => {
+            let use_kc = vault.backend == StorageBackend::Keychain;
+            vault.set(provider, fresh.clone(), use_kc)?;
+            Ok((fresh, format!("{source_label} (refreshed)")))
+        }
+        Err(_) if !current.needs_refresh(0) => Ok((
+            current,
+            format!("{source_label} (refresh failed; current token still valid)"),
+        )),
+        Err(err) => Err(err),
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct LoginOptions {
@@ -182,14 +253,19 @@ pub async fn resolve_fresh_credential(
             let trimmed = val.trim();
             if !trimmed.is_empty() {
                 let cred = if provider == ProviderId::Copilot {
+                    let session = if allow_refresh {
+                        Some(copilot_env_session(trimmed).await?)
+                    } else {
+                        None
+                    };
                     StoredCredential::OAuth {
                         access_token: trimmed.to_string(),
                         refresh_token: String::new(),
                         expires_at_ms: None,
                         account_id: None,
                         enterprise_domain: None,
-                        cached_session_token: None,
-                        cached_session_expires_ms: None,
+                        cached_session_token: session.as_ref().map(|(tok, _)| tok.clone()),
+                        cached_session_expires_ms: session.map(|(_, exp)| exp),
                     }
                 } else {
                     StoredCredential::ApiKey {
@@ -219,10 +295,9 @@ pub async fn resolve_fresh_credential(
             if !allow_refresh || refresh_token.is_empty() {
                 anyhow::bail!("OpenAI Codex OAuth token is expired");
             }
-            let refreshed = refresh_codex_credential(refresh_token).await?;
-            let use_kc = vault.backend == StorageBackend::Keychain;
-            vault.set(provider, refreshed.clone(), use_kc)?;
-            Ok(Some((refreshed, format!("{source_label} (refreshed)"))))
+            Ok(Some(
+                refresh_expiring_credential(provider, &source_label).await?,
+            ))
         }
         (StoredCredential::OAuth { refresh_token, .. }, ProviderId::Meta)
             if existing.needs_refresh(REFRESH_SKEW_MS) =>
@@ -230,10 +305,9 @@ pub async fn resolve_fresh_credential(
             if !allow_refresh || refresh_token.is_empty() {
                 anyhow::bail!("Meta Muse API key is expired");
             }
-            let refreshed = mint_meta_api_key(refresh_token).await?;
-            let use_kc = vault.backend == StorageBackend::Keychain;
-            vault.set(provider, refreshed.clone(), use_kc)?;
-            Ok(Some((refreshed, format!("{source_label} (re-minted)"))))
+            Ok(Some(
+                refresh_expiring_credential(provider, &source_label).await?,
+            ))
         }
         (
             StoredCredential::OAuth {

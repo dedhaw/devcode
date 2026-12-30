@@ -45,6 +45,36 @@ pub struct DevcodeConfig {
     /// Automatically record turns to the active SageOx team ledger when `.sageox/` is present
     #[serde(default = "default_ox_record")]
     pub ox_record: bool,
+    /// Swarm mode: how many times the orchestrator may issue fix orders after a failed final verification.
+    #[serde(default = "default_swarm_max_rounds")]
+    pub swarm_max_rounds: usize,
+    /// Swarm mode: the most work orders the orchestrator may write per round.
+    #[serde(default = "default_swarm_max_orders")]
+    pub swarm_max_orders: usize,
+    /// Swarm mode: how many workers may run at once. Orders that touch different files run
+    /// together. Ollama serves a model's requests one at a time unless the server was
+    /// started with `OLLAMA_NUM_PARALLEL` at least this high.
+    #[serde(default = "default_swarm_parallel")]
+    pub swarm_parallel: usize,
+    /// Swarm mode: thinking level for a local orchestrator while it writes work orders.
+    /// Low by default: on the benchmark tasks it planned 3-4x faster than xhigh with the
+    /// same pass rate. `/plan` keeps the orchestrator's own level.
+    #[serde(default = "default_swarm_worker_think")]
+    pub swarm_plan_think: ThinkLevel,
+    /// Swarm mode: thinking level for workers. Work orders are copy-and-apply, so low is enough.
+    #[serde(default = "default_swarm_worker_think")]
+    pub swarm_worker_think: ThinkLevel,
+    /// Swarm mode: the most model steps one worker may take.
+    #[serde(default = "default_swarm_worker_max_steps")]
+    pub swarm_worker_max_steps: usize,
+    /// Swarm mode: the longest one worker may run before it is stopped and reported as failed.
+    #[serde(default = "default_swarm_worker_timeout_secs")]
+    pub swarm_worker_timeout_secs: u64,
+    /// Swarm mode: run the Scout before planning. Off by default: the orchestrator gets the
+    /// matched files inlined instead, which costs no model time. The Scout still runs when
+    /// nothing matches.
+    #[serde(default)]
+    pub swarm_scout: bool,
     /// Per-role agent assignments written by `devcode setup` (orchestrator / coding / research).
     /// When `setup_completed` is true these take precedence over the legacy
     /// `local_model` / `*_think` / `cloud_backend` fields above.
@@ -265,6 +295,30 @@ fn default_auto_commit() -> bool {
     true
 }
 
+fn default_swarm_parallel() -> usize {
+    3
+}
+
+fn default_swarm_worker_think() -> ThinkLevel {
+    ThinkLevel::Low
+}
+
+fn default_swarm_worker_max_steps() -> usize {
+    24
+}
+
+fn default_swarm_worker_timeout_secs() -> u64 {
+    300
+}
+
+fn default_swarm_max_rounds() -> usize {
+    2
+}
+
+fn default_swarm_max_orders() -> usize {
+    6
+}
+
 fn default_ox_record() -> bool {
     true
 }
@@ -289,6 +343,14 @@ impl Default for DevcodeConfig {
             auto_worktree: default_auto_worktree(),
             auto_commit: default_auto_commit(),
             ox_record: default_ox_record(),
+            swarm_max_rounds: default_swarm_max_rounds(),
+            swarm_max_orders: default_swarm_max_orders(),
+            swarm_parallel: default_swarm_parallel(),
+            swarm_plan_think: default_swarm_worker_think(),
+            swarm_worker_think: default_swarm_worker_think(),
+            swarm_worker_max_steps: default_swarm_worker_max_steps(),
+            swarm_worker_timeout_secs: default_swarm_worker_timeout_secs(),
+            swarm_scout: false,
             agents: AgentsConfig::all_local("inkling-2-mini-64k:latest"),
             setup_completed: false,
             ui: UiConfig::default(),

@@ -79,7 +79,12 @@ pub fn compact_messages(messages: &[Message], keep_recent: usize) -> Vec<Message
         0
     };
 
-    let split_at = messages.len().saturating_sub(keep_recent);
+    let mut split_at = messages.len().saturating_sub(keep_recent);
+    // Never start the kept tail on a tool result whose originating assistant
+    // tool-call message would be summarized away (backends reject orphan results).
+    while split_at > start_idx && messages[split_at].role == Role::Tool {
+        split_at -= 1;
+    }
     if split_at > start_idx {
         let mut summary_lines = Vec::new();
         for msg in &messages[start_idx..split_at] {
@@ -89,14 +94,18 @@ pub fn compact_messages(messages: &[Message], keep_recent: usize) -> Vec<Message
                 Role::Tool => "tool",
                 Role::System => "system",
             };
-            let preview: String = msg
+            let mut preview: String = msg
                 .content
                 .lines()
-                .next()
+                .find(|l| !l.trim().is_empty())
                 .unwrap_or("")
                 .chars()
                 .take(140)
                 .collect();
+            if preview.is_empty() && !msg.tool_calls.is_empty() {
+                let names: Vec<&str> = msg.tool_calls.iter().map(|tc| tc.name.as_str()).collect();
+                preview = format!("(called {})", names.join(", "));
+            }
             if !preview.is_empty() {
                 summary_lines.push(format!("- [{role_tag}] {preview}"));
             }
@@ -231,6 +240,44 @@ pub fn list_local_sessions() -> Vec<(String, PathBuf, std::time::SystemTime)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_messages_keeps_tool_results_with_their_tool_call() {
+        let call = |id: &str| crate::ToolCall {
+            id: id.to_string(),
+            name: "read_file".to_string(),
+            arguments: serde_json::json!({ "path": "a.rs" }),
+        };
+        let mut msgs = vec![Message::system("sys"), Message::user("do the thing")];
+        for i in 0..4 {
+            msgs.push(Message::assistant(
+                "",
+                vec![call(&format!("a{i}")), call(&format!("b{i}"))],
+            ));
+            msgs.push(Message::tool_result(format!("a{i}"), "read_file", "out a"));
+            msgs.push(Message::tool_result(format!("b{i}"), "read_file", "out b"));
+        }
+
+        // keep_recent=4 would naively start the tail on the second tool result of a pair.
+        for keep in 1..=8 {
+            let out = compact_messages(&msgs, keep);
+            assert_eq!(out[0].role, Role::System);
+            let mut open: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for m in &out {
+                match m.role {
+                    Role::Assistant => open.extend(m.tool_calls.iter().map(|tc| tc.id.clone())),
+                    Role::Tool => {
+                        let id = m.tool_call_id.clone().unwrap_or_default();
+                        assert!(
+                            open.contains(&id),
+                            "orphan tool result {id} with keep={keep}"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
 
     #[test]
     fn compacts_stale_tool_outputs_preserving_system_and_recent_tools() {

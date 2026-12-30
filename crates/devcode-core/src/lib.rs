@@ -1,5 +1,6 @@
 pub mod config;
 pub mod events;
+pub mod process;
 pub mod prompt;
 pub mod session;
 pub mod skills;
@@ -237,6 +238,10 @@ impl ReadTracker {
 
     /// Returns `true` if this exact `(path, start_line, end_line, mtime_ms)` slice was
     /// already returned in the current turn; otherwise records it and returns `false`.
+    ///
+    /// A hit is one-shot: it forgets the slice, so repeating the read returns the real
+    /// content. The earlier output may have been compacted out of the model's context
+    /// (or read by a different agent), and a permanent refusal would loop the model.
     #[must_use]
     pub fn check_and_record_turn_slice(
         &self,
@@ -248,7 +253,12 @@ impl ReadTracker {
         let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let key = (canonical, start_line, end_line, mtime_ms);
         if let Ok(mut guard) = self.turn_slices.write() {
-            !guard.insert(key)
+            if guard.remove(&key) {
+                true
+            } else {
+                guard.insert(key);
+                false
+            }
         } else {
             false
         }
@@ -303,6 +313,18 @@ mod tests {
     fn think_level_roundtrip() {
         assert_eq!(ThinkLevel::from_label("xhigh"), Some(ThinkLevel::XHigh));
         assert_eq!(ThinkLevel::Minimal.as_ollama_str(), "minimal");
+    }
+
+    #[test]
+    fn repeated_slice_read_is_refused_only_once() {
+        let tracker = ReadTracker::new();
+        let path = Path::new("/nonexistent/devcode-read-tracker.rs");
+        assert!(!tracker.check_and_record_turn_slice(path, 1, 220, 7));
+        assert!(tracker.check_and_record_turn_slice(path, 1, 220, 7));
+        assert!(!tracker.check_and_record_turn_slice(path, 1, 220, 7));
+        assert!(tracker.check_and_record_turn_slice(path, 1, 220, 7));
+        tracker.clear_turn_slices();
+        assert!(!tracker.check_and_record_turn_slice(path, 1, 220, 7));
     }
 
     #[test]

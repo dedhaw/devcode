@@ -5,7 +5,7 @@ mod setup;
 mod ui;
 
 use std::fmt::Write as FmtWrite;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -26,7 +26,7 @@ use devcode_providers::{
 use devcode_router::{HybridOrchestrator, TaskRouteKind};
 
 use crate::composer::ComposerAction;
-use crate::dock::ReplDock;
+use crate::dock::{ReplDock, TermEvent};
 use crate::ui::{print_repl_banner, SpinnerTask, TurnUiSession};
 
 #[derive(Debug, Parser)]
@@ -57,8 +57,9 @@ struct Cli {
     #[arg(long)]
     debug: bool,
 
-    /// Sticky session mode: `plan` (always plan first) or `build` (always build, never auto-scout)
-    #[arg(long, value_parser = ["plan", "build"])]
+    /// Sticky session mode: `plan` (always plan first), `build` (always build, never auto-scout)
+    /// or `swarm` (the orchestrator writes work orders, the coding agent executes them)
+    #[arg(long, value_parser = ["plan", "build", "swarm"])]
     mode: Option<String>,
 
     /// Edit directly in the current checkout instead of isolating onto a `devcode/<session>` git worktree
@@ -115,6 +116,30 @@ enum Commands {
         /// Only offer local Ollama agents (skip cloud/CLI choices)
         #[arg(long)]
         local_only: bool,
+        /// Show installed local models, what they support and what they are used for, then exit
+        #[arg(long)]
+        list: bool,
+        /// Accept the suggested (or current) assignment without prompts
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Skip loading and testing the chosen models
+        #[arg(long)]
+        no_test: bool,
+        /// Use one local model for every role (no prompts)
+        #[arg(long, value_name = "MODEL")]
+        all: Option<String>,
+        /// Orchestrator: a local model, a provider id (e.g. `claude-cli`) or `auto` (no prompts)
+        #[arg(long, value_name = "MODEL|PROVIDER")]
+        orchestrator: Option<String>,
+        /// Coding agent: a local model (no prompts)
+        #[arg(long, value_name = "MODEL")]
+        coding: Option<String>,
+        /// Research agent: a local model (no prompts)
+        #[arg(long, value_name = "MODEL")]
+        research: Option<String>,
+        /// Thinking level for a role, e.g. `--think coding=medium` (repeatable)
+        #[arg(long, value_name = "ROLE=LEVEL")]
+        think: Vec<String>,
     },
 }
 
@@ -175,6 +200,8 @@ async fn main() -> Result<()> {
         )
         .init();
 
+    install_terminal_panic_hook();
+
     let cli = Cli::parse();
     let cwd = cli
         .cwd
@@ -185,8 +212,34 @@ async fn main() -> Result<()> {
         Some(Commands::Login(args)) => return execute_login(args).await,
         Some(Commands::Logout { provider }) => return execute_logout(provider),
         Some(Commands::Doctor) => return run_doctor(&cwd).await,
-        Some(Commands::Setup { force, local_only }) => {
-            let cfg = setup::run_setup(*force, *local_only).await?;
+        Some(Commands::Setup {
+            force,
+            local_only,
+            list,
+            yes,
+            no_test,
+            all,
+            orchestrator,
+            coding,
+            research,
+            think,
+        }) => {
+            let opts = setup::SetupOptions {
+                force: *force,
+                local_only: *local_only,
+                list: *list,
+                yes: *yes,
+                no_test: *no_test,
+                all: all.clone(),
+                orchestrator: orchestrator.clone(),
+                coding: coding.clone(),
+                research: research.clone(),
+                think: think.clone(),
+            };
+            let cfg = setup::run_setup(&opts).await?;
+            if *list {
+                return Ok(());
+            }
             println!(
                 "\nActive agents: research={} · coding={} · orchestrator={}",
                 cfg.research_model(),
@@ -201,18 +254,33 @@ async fn main() -> Result<()> {
     // First interactive launch with no config file: configure agents first.
     let setup_cfg = setup::maybe_first_run_setup(Some(&cwd)).await;
     let run_prime = !cli.no_prime;
-    let prime_spinner = if run_prime && cwd.join(".sageox").is_dir() {
+    // `detect` walks up to the repo root, so a launch from a subdirectory primes too.
+    let sageox_root = devcode_ox::find_repo_root(&cwd).unwrap_or_else(|| cwd.clone());
+    let prime_spinner = if run_prime && sageox_root.join(".sageox").is_dir() {
         Some(SpinnerTask::start("Priming SageOx team context…"))
     } else {
         None
     };
-    let mut ox = OxRuntime::detect(&cwd, run_prime).await;
+    let (mut ox, prime_timed_out) = if run_prime {
+        match tokio::time::timeout(PRIME_TIMEOUT, OxRuntime::detect(&cwd, true)).await {
+            Ok(ox) => (ox, false),
+            Err(_) => (OxRuntime::detect(&cwd, false).await, true),
+        }
+    } else {
+        (OxRuntime::detect(&cwd, false).await, false)
+    };
     if let Some(sp) = prime_spinner {
-        if ox.is_active() {
+        if ox.is_active() && !prime_timed_out {
             sp.finish_receipt("SageOx team context primed");
         } else {
             sp.finish_clear();
         }
+    }
+    if prime_timed_out {
+        eprintln!(
+            "  `ox agent prime` did not answer within {}s — continuing without team context or session recording (check `ox doctor`).",
+            PRIME_TIMEOUT.as_secs()
+        );
     }
 
     let ran_setup = setup_cfg.is_some();
@@ -224,6 +292,17 @@ async fn main() -> Result<()> {
         cfg.sync_legacy_from_agents();
     }
     if let Some(m) = cli.local_model {
+        // The per-role agents take precedence over `local_model`, so the flag
+        // has to replace every local role or it is silently ignored after setup.
+        for agent in [
+            &mut cfg.agents.coding,
+            &mut cfg.agents.research,
+            &mut cfg.agents.orchestrator,
+        ] {
+            if agent.backend.eq_ignore_ascii_case("local") && agent.model.is_some() {
+                agent.model = Some(m.clone());
+            }
+        }
         cfg.local_model = m;
     }
     if let Some(c) = cli.cloud {
@@ -240,10 +319,24 @@ async fn main() -> Result<()> {
     }
     ox.set_recording_enabled(cfg.ox_record);
     if ox.is_recording() {
-        ox.ensure_recording_started().await;
+        let sp = SpinnerTask::start("Starting SageOx session recording…");
+        let started =
+            tokio::time::timeout(RECORDING_START_TIMEOUT, ox.ensure_recording_started()).await;
+        sp.finish_clear();
+        if started.is_err() {
+            eprintln!(
+                "  SageOx recording did not start within {}s — continuing; this session may not be recorded.",
+                RECORDING_START_TIMEOUT.as_secs()
+            );
+        }
     }
 
-    let mut orchestrator = HybridOrchestrator::initialize(cfg, ox).await?;
+    // Worktree creation and the repo-map walk are synchronous inside `initialize`; the spinner
+    // runs on another runtime thread so the terminal does not look frozen meanwhile.
+    let init_spinner = SpinnerTask::start("Preparing workspace (worktree + repo map)…");
+    let initialized = HybridOrchestrator::initialize(cfg, ox).await;
+    init_spinner.finish_clear();
+    let mut orchestrator = initialized?;
     orchestrator.debug = cli.debug;
     if let Some(mode) = &cli.mode {
         if let Some(route) = parse_mode(mode) {
@@ -251,33 +344,10 @@ async fn main() -> Result<()> {
         }
     }
 
-    match cli.command {
-        Some(Commands::Plan { topic }) => {
-            let joined = topic.join(" ");
-            let ui = TurnUiSession::start(orchestrator.debug);
-            let report = orchestrator
-                .run_turn_with_sink(&format!("/plan {joined}"), &ui)
-                .await?;
-            ui.finish_turn(&report);
-            orchestrator.finalize_session().await;
-            return Ok(());
-        }
+    let one_shot_prompt = match cli.command {
+        Some(Commands::Plan { topic }) => Some(format!("/plan {}", topic.join(" "))),
         Some(Commands::Scout { question }) => {
-            let joined = question.join(" ");
-            let started = Instant::now();
-            let ui = TurnUiSession::start(orchestrator.debug);
-            let ans = orchestrator.run_scout_with_sink(&joined, &ui).await?;
-            let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
-            ui.finish_scout_only(
-                &ans,
-                ms,
-                orchestrator.local.model_id(),
-                orchestrator.config.scout_think,
-            );
-            orchestrator.ox.log_session_entry("user", &joined).await;
-            orchestrator.ox.log_session_entry("assistant", &ans).await;
-            orchestrator.finalize_session().await;
-            return Ok(());
+            return run_one_shot_scout(&mut orchestrator, &question.join(" ")).await;
         }
         Some(
             Commands::Auth { .. }
@@ -286,20 +356,268 @@ async fn main() -> Result<()> {
             | Commands::Doctor
             | Commands::Setup { .. },
         ) => unreachable!(),
-        None => {}
+        None => cli.prompt,
+    };
+    if let Some(prompt) = one_shot_prompt {
+        return run_one_shot_turn(&mut orchestrator, &prompt).await;
     }
 
-    if let Some(one_shot) = cli.prompt {
-        let ui = TurnUiSession::start(orchestrator.debug);
-        let report = orchestrator.run_turn_with_sink(&one_shot, &ui).await?;
-        ui.finish_turn(&report);
-        orchestrator.finalize_session().await;
-        return Ok(());
-    }
-
-    let repl_res = run_repl(&mut orchestrator).await;
-    orchestrator.finalize_session().await;
+    // SIGINT keeps its default action here: in raw mode Ctrl+C arrives as a key, and in the
+    // cooked-mode `/login` flow it must still be able to kill a blocking prompt.
+    let mut signals = ShutdownSignals::new(false);
+    let repl_res = run_repl(&mut orchestrator, &mut signals).await;
+    finalize_session_bounded(&orchestrator, &mut signals).await;
     repl_res
+}
+
+const PRIME_TIMEOUT: Duration = Duration::from_secs(60);
+const RECORDING_START_TIMEOUT: Duration = Duration::from_secs(45);
+// Backstop only: `finalize_session` bounds its own steps.
+const FINALIZE_TIMEOUT: Duration = Duration::from_secs(45);
+const SESSION_LOG_TIMEOUT: Duration = Duration::from_secs(10);
+const SLASH_OX_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A panic while the dock is live would otherwise print into a raw-mode terminal.
+fn install_terminal_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if crossterm::terminal::is_raw_mode_enabled().unwrap_or(false) {
+            let _ = crossterm::terminal::disable_raw_mode();
+            let _ = crossterm::execute!(io::stdout(), crossterm::event::DisableBracketedPaste);
+        }
+        if io::stderr().is_terminal() {
+            let _ = write!(io::stderr(), "\x1b[?25h");
+        }
+        default_hook(info);
+    }));
+}
+
+/// Termination signals that should end a run cleanly (terminal restored, ox session stopped).
+/// Once a signal is registered with tokio its default action is gone for the whole process, so
+/// every later long await must keep listening on this.
+struct ShutdownSignals {
+    #[cfg(unix)]
+    streams: Vec<(&'static str, tokio::signal::unix::Signal)>,
+    #[cfg(not(unix))]
+    include_interrupt: bool,
+}
+
+impl ShutdownSignals {
+    #[cfg(unix)]
+    fn new(include_interrupt: bool) -> Self {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut kinds = vec![
+            ("SIGTERM", SignalKind::terminate()),
+            ("SIGHUP", SignalKind::hangup()),
+        ];
+        if include_interrupt {
+            kinds.push(("SIGINT", SignalKind::interrupt()));
+        }
+        Self {
+            streams: kinds
+                .into_iter()
+                .filter_map(|(name, kind)| signal(kind).ok().map(|s| (name, s)))
+                .collect(),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn new(include_interrupt: bool) -> Self {
+        Self { include_interrupt }
+    }
+
+    /// Resolves with the signal's name when one arrives; pends forever otherwise.
+    #[cfg(unix)]
+    async fn recv(&mut self) -> &'static str {
+        std::future::poll_fn(|cx| {
+            for (name, stream) in &mut self.streams {
+                if let std::task::Poll::Ready(Some(())) = stream.poll_recv(cx) {
+                    return std::task::Poll::Ready(*name);
+                }
+            }
+            std::task::Poll::Pending
+        })
+        .await
+    }
+
+    #[cfg(not(unix))]
+    async fn recv(&mut self) -> &'static str {
+        if self.include_interrupt && tokio::signal::ctrl_c().await.is_ok() {
+            return "Ctrl+C";
+        }
+        std::future::pending().await
+    }
+}
+
+/// Stops the ox recording with visible progress and an upper bound, so exit never hangs on it.
+async fn finalize_session_bounded(orch: &HybridOrchestrator, signals: &mut ShutdownSignals) {
+    let recording = orch.ox.is_recording();
+    let sp = recording.then(|| SpinnerTask::start("Saving SageOx session…"));
+    let saved = tokio::select! {
+        res = tokio::time::timeout(FINALIZE_TIMEOUT, orch.finalize_session()) => res.is_ok(),
+        _ = signals.recv() => false,
+    };
+    if let Some(sp) = sp {
+        sp.finish_clear();
+    }
+    if recording && !saved {
+        let _ = writeln!(
+            io::stderr(),
+            "  SageOx session was not confirmed saved (timed out or interrupted). Run `ox session list` to check; the ox daemon may still sync it."
+        );
+    }
+}
+
+/// `-p` / `plan`: one turn, always followed by `finalize_session`, also on error or a signal.
+async fn run_one_shot_turn(orch: &mut HybridOrchestrator, prompt: &str) -> Result<()> {
+    let mut signals = ShutdownSignals::new(true);
+    let ui = TurnUiSession::start(orch.debug);
+    let outcome = tokio::select! {
+        res = orch.run_turn_with_sink(prompt, &ui) => Ok(res),
+        sig = signals.recv() => Err(sig),
+    };
+    match outcome {
+        Ok(Ok(report)) => {
+            ui.finish_turn(&report);
+            finalize_session_bounded(orch, &mut signals).await;
+            Ok(())
+        }
+        Ok(Err(err)) => {
+            drop(ui);
+            finalize_session_bounded(orch, &mut signals).await;
+            Err(err)
+        }
+        Err(sig) => {
+            drop(ui);
+            exit_after_signal(orch, &mut signals, sig).await
+        }
+    }
+}
+
+async fn run_one_shot_scout(orch: &mut HybridOrchestrator, question: &str) -> Result<()> {
+    let mut signals = ShutdownSignals::new(true);
+    let started = Instant::now();
+    let ui = TurnUiSession::start(orch.debug);
+    let outcome = tokio::select! {
+        res = orch.run_scout_with_sink(question, &ui) => Ok(res),
+        sig = signals.recv() => Err(sig),
+    };
+    match outcome {
+        Ok(Ok(ans)) => {
+            let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+            ui.finish_scout_only(&ans, ms, orch.local.model_id(), orch.config.scout_think);
+            let _ = tokio::time::timeout(SESSION_LOG_TIMEOUT, async {
+                orch.ox.log_session_entry("user", question).await;
+                orch.ox.log_session_entry("assistant", &ans).await;
+            })
+            .await;
+            finalize_session_bounded(orch, &mut signals).await;
+            Ok(())
+        }
+        Ok(Err(err)) => {
+            drop(ui);
+            finalize_session_bounded(orch, &mut signals).await;
+            Err(err)
+        }
+        Err(sig) => {
+            drop(ui);
+            exit_after_signal(orch, &mut signals, sig).await
+        }
+    }
+}
+
+async fn exit_after_signal(
+    orch: &HybridOrchestrator,
+    signals: &mut ShutdownSignals,
+    sig: &str,
+) -> Result<()> {
+    let _ = writeln!(io::stderr(), "\n  Interrupted ({sig}) — turn cancelled.");
+    finalize_session_bounded(orch, signals).await;
+    std::process::exit(130);
+}
+
+/// What the REPL should do with a terminal event that arrives while something is running.
+enum BusyEvent {
+    /// Nothing for the caller to do.
+    Handled,
+    /// Shift+Tab: flip next-turn mode once the running future has released the orchestrator.
+    ToggleMode,
+    Interrupt,
+    /// `/quit` typed at a terminal: cancel and leave.
+    Quit,
+    /// Piped stdin reached EOF: no more input, but the running work must be allowed to finish.
+    InputClosed,
+}
+
+fn handle_busy_event(dock: &ReplDock, ev: Option<TermEvent>) -> BusyEvent {
+    let Some(ev) = ev else {
+        return BusyEvent::InputClosed;
+    };
+    if matches!(ev, TermEvent::EofLine(None)) {
+        return BusyEvent::InputClosed;
+    }
+    match dock.handle_term_event(ev, true) {
+        ComposerAction::ToggleMode => BusyEvent::ToggleMode,
+        ComposerAction::Submit(line) => {
+            // Piped input is a script: `/quit` there means "after the earlier lines".
+            if dock.is_tty() && (line == "/quit" || line == "/exit") {
+                return BusyEvent::Quit;
+            }
+            dock.enqueue_prompt(line);
+            BusyEvent::Handled
+        }
+        ComposerAction::PopQueuedToEditor => {
+            dock.pop_queued_to_editor();
+            BusyEvent::Handled
+        }
+        ComposerAction::InterruptTurn => BusyEvent::Interrupt,
+        ComposerAction::Exit => BusyEvent::InputClosed,
+        _ => BusyEvent::Handled,
+    }
+}
+
+fn animation_ticker() -> tokio::time::Interval {
+    let mut tick = tokio::time::interval(Duration::from_millis(80));
+    // The default (Burst) replays every tick missed while the turn future held the thread.
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tick
+}
+
+/// Awaits a slow non-turn operation (an `ox` call from a slash command) with a dock spinner,
+/// keeping Esc/Ctrl+C responsive. `None` means the user cancelled it.
+async fn run_with_status<T>(
+    dock: &mut ReplDock,
+    label: &str,
+    fut: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    dock.begin_status(label);
+    tokio::pin!(fut);
+    let mut anim_tick = animation_ticker();
+    let mut input_closed = false;
+    loop {
+        tokio::select! {
+            out = &mut fut => {
+                dock.end_status();
+                return Some(out);
+            }
+            _ = anim_tick.tick() => dock.tick_animation(),
+            maybe_ev = dock.next_event(), if !input_closed => {
+                match handle_busy_event(dock, maybe_ev) {
+                    BusyEvent::Interrupt => {
+                        dock.mark_interrupted();
+                        return None;
+                    }
+                    BusyEvent::Quit => {
+                        dock.end_status();
+                        dock.enqueue_prompt("/quit".to_string());
+                        return None;
+                    }
+                    BusyEvent::InputClosed => input_closed = true,
+                    BusyEvent::Handled | BusyEvent::ToggleMode => {}
+                }
+            }
+        }
+    }
 }
 
 /// Parses a mode name into a route: `plan` -> PlanFirst, `build` -> LocalBuilderWithEscalation.
@@ -308,6 +626,7 @@ fn parse_mode(s: &str) -> Option<TaskRouteKind> {
     match s.trim().to_ascii_lowercase().as_str() {
         "plan" => Some(TaskRouteKind::PlanFirst),
         "build" => Some(TaskRouteKind::LocalBuilderWithEscalation),
+        "swarm" => Some(TaskRouteKind::Swarm),
         _ => None,
     }
 }
@@ -318,6 +637,7 @@ fn mode_label(route: TaskRouteKind) -> &'static str {
         TaskRouteKind::PlanFirst => "plan",
         TaskRouteKind::LocalBuilderWithEscalation => "build",
         TaskRouteKind::ScoutOnly => "scout",
+        TaskRouteKind::Swarm => "swarm",
     }
 }
 
@@ -481,7 +801,7 @@ fn format_auth_status_table(rows: &[devcode_providers::auth::ProviderAuthStatus]
     out
 }
 
-async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
+async fn run_repl(orch: &mut HybridOrchestrator, signals: &mut ShutdownSignals) -> Result<()> {
     print_repl_banner(orch);
 
     let mut dock = ReplDock::enter(orch.config.builder_think, orch.debug)?;
@@ -521,6 +841,8 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
     });
     dock.set_skills(orch.skills.list());
     let mut idle_tick = tokio::time::interval(Duration::from_millis(250));
+    // Not polled while a turn runs; the default (Burst) would replay every missed tick after it.
+    idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         let next_input = if let Some(queued) = dock.pop_next_queued() {
@@ -531,6 +853,7 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
                     dock.tick_animation();
                     continue;
                 }
+                _ = signals.recv() => break,
                 maybe_ev = dock.next_event() => {
                     let Some(ev) = maybe_ev else { break; };
                     match dock.handle_term_event(ev, false) {
@@ -610,8 +933,15 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
             continue;
         }
         if input == "/auth" {
-            let rows = inspect_all_providers(false).await;
-            dock.print_block(&format_auth_status_table(&rows));
+            if let Some(rows) = run_with_status(
+                &mut dock,
+                "Checking providers",
+                inspect_all_providers(false),
+            )
+            .await
+            {
+                dock.print_block(&format_auth_status_table(&rows));
+            }
             continue;
         }
         if input == "/login" || input.starts_with("/login ") {
@@ -688,33 +1018,129 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
                 .unwrap_or("")
                 .trim()
                 .to_string();
+            let ox_root = orch.ox.repo_root().to_path_buf();
             let target = if arg.is_empty() {
-                resume::pick_session()
+                let Some(lists) = run_with_status(
+                    &mut dock,
+                    "Loading sessions",
+                    resume::load_session_lists(&ox_root),
+                )
+                .await
+                else {
+                    continue;
+                };
+                if lists.is_empty() {
+                    dock.print_block("  No sessions to resume.\n");
+                    continue;
+                }
+                let interactive = dock.is_tty();
+                dock.run_raw_modal(|| resume::pick_session(&lists, interactive))
+                    .await
             } else if let Some(rest) = arg.strip_prefix("ox ") {
                 Some(resume::ResumeTarget::Ox(rest.trim().to_string()))
             } else {
                 Some(resume::ResumeTarget::Devcode(arg))
             };
             match target {
-                None => {
-                    dock.print_block("  No sessions to resume.\n");
-                }
+                None => {}
                 Some(resume::ResumeTarget::Devcode(id)) => {
                     match resume::resume_devcode(orch, &id) {
                         Ok(msg) => dock.print_block(&format!("  {msg}\n")),
                         Err(e) => dock.print_error(&format!("Resume error: {e:#}")),
                     }
                 }
-                Some(resume::ResumeTarget::Ox(id)) => match resume::resume_ox(&id) {
-                    Ok(transcript) => dock.print_block(&format!("  {transcript}\n")),
-                    Err(e) => dock.print_error(&format!("Resume error: {e:#}")),
-                },
+                Some(resume::ResumeTarget::Ox(id)) => {
+                    let fetched = run_with_status(
+                        &mut dock,
+                        "Fetching ox session",
+                        tokio::time::timeout(SLASH_OX_TIMEOUT, resume::resume_ox(&ox_root, &id)),
+                    )
+                    .await;
+                    match fetched {
+                        None => {}
+                        Some(Ok(Ok(transcript))) => dock.print_block(&format!("  {transcript}\n")),
+                        Some(Ok(Err(e))) => dock.print_error(&format!("Resume error: {e:#}")),
+                        Some(Err(_)) => {
+                            dock.print_error("Resume error: `ox session view` timed out")
+                        }
+                    }
+                }
             }
+            idle_tick.reset();
             continue;
         }
         if input == "/clear" {
             orch.clear_history();
             dock.print_block("  Cleared conversation history (system prompt preserved).\n");
+            continue;
+        }
+        if input == "/agents" || input.starts_with("/agents ") {
+            let args: Vec<&str> = input.split_whitespace().skip(1).collect();
+            let mut info = String::new();
+            match args.as_slice() {
+                [role, model] => match devcode_core::config::AgentKind::parse(role) {
+                    None => {
+                        dock.print_error("Usage: /agents <orchestrator|coding|research> <model>")
+                    }
+                    Some(kind) => {
+                        let installed = orch.local.list_local_models().await.unwrap_or_default();
+                        match setup::resolve_installed(&installed, model) {
+                            None => dock.print_error(&format!(
+                                "`{model}` is not an installed Ollama model. Installed: {}",
+                                installed.join(", ")
+                            )),
+                            Some(resolved) => {
+                                orch.set_local_agent_model(kind, &resolved);
+                                // Persist only the agents, not this session's flag overrides.
+                                let saved = DevcodeConfig::load(None).and_then(|mut global| {
+                                    global.agents = orch.config.agents.clone();
+                                    global.setup_completed = true;
+                                    global.sync_legacy_from_agents();
+                                    global.save_global()
+                                });
+                                let _ = writeln!(
+                                    info,
+                                    "  {} now uses `{resolved}`{}",
+                                    kind.label(),
+                                    if saved.is_ok() {
+                                        " (saved)"
+                                    } else {
+                                        " (this session only: saving the config failed)"
+                                    }
+                                );
+                            }
+                        }
+                    }
+                },
+                [] => {}
+                _ => dock.print_error(
+                    "Usage: /agents  or  /agents <orchestrator|coding|research> <model>",
+                ),
+            }
+            if args.is_empty() || !info.is_empty() {
+                let a = &orch.config.agents;
+                for (label, agent) in [
+                    ("orchestrator", &a.orchestrator),
+                    ("coding", &a.coding),
+                    ("research", &a.research),
+                ] {
+                    let _ = writeln!(
+                        info,
+                        "  {label:<13}: {} {}",
+                        agent.model.as_deref().unwrap_or(agent.backend.as_str()),
+                        agent
+                            .think
+                            .map(|t| format!("(think: {})", t.as_ollama_str()))
+                            .unwrap_or_default()
+                    );
+                }
+                if args.is_empty() {
+                    info.push_str(
+                        "  Change one: /agents coding <model>   ·   full wizard: `devcode setup`\n",
+                    );
+                }
+                dock.print_block(&info);
+            }
             continue;
         }
         if input == "/skills" || input.starts_with("/skills ") {
@@ -776,7 +1202,7 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
                 orch.set_next_turn_override(None);
                 dock.print_block("  Next-turn mode override cleared (auto classify).\n");
             } else {
-                dock.print_error("Usage: /mode plan | /mode build | /mode clear");
+                dock.print_error("Usage: /mode plan | /mode build | /mode swarm | /mode clear");
             }
             continue;
         }
@@ -794,7 +1220,8 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
             {
                 let scout_fut = orch.run_scout_with_sink(&query, &sink);
                 tokio::pin!(scout_fut);
-                let mut anim_tick = tokio::time::interval(Duration::from_millis(80));
+                let mut anim_tick = animation_ticker();
+                let mut input_closed = false;
 
                 loop {
                     tokio::select! {
@@ -805,41 +1232,30 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
                                     dock.finish_scout(&ans, ms, &model_name, scout_think);
                                     scout_ans_for_cache = Some(ans);
                                 }
-                                Err(e) => dock.print_error(&format!("Scout error: {e:#}")),
+                                Err(e) => dock.print_turn_error(&format!("Scout error: {e:#}")),
                             }
                             break;
                         }
                         _ = anim_tick.tick() => {
                             dock.tick_animation();
                         }
-                        maybe_ev = dock.next_event() => {
-                            let Some(ev) = maybe_ev else {
-                                should_exit = true;
-                                break;
-                            };
-                            match dock.handle_term_event(ev, true) {
-                                ComposerAction::ToggleMode => {
-                                    pending_toggle = true;
-                                }
-                                ComposerAction::Submit(queued_line) => {
-                                    if queued_line == "/quit" || queued_line == "/exit" {
-                                        should_exit = true;
-                                        break;
-                                    }
-                                    dock.enqueue_prompt(queued_line);
-                                }
-                                ComposerAction::PopQueuedToEditor => {
-                                    dock.pop_queued_to_editor();
-                                }
-                                ComposerAction::InterruptTurn => {
+                        _ = signals.recv() => {
+                            should_exit = true;
+                            break;
+                        }
+                        maybe_ev = dock.next_event(), if !input_closed => {
+                            match handle_busy_event(&dock, maybe_ev) {
+                                BusyEvent::ToggleMode => pending_toggle = true,
+                                BusyEvent::Interrupt => {
                                     dock.mark_interrupted();
                                     break;
                                 }
-                                ComposerAction::Exit => {
+                                BusyEvent::Quit => {
                                     should_exit = true;
                                     break;
                                 }
-                                _ => {}
+                                BusyEvent::InputClosed => input_closed = true,
+                                BusyEvent::Handled => {}
                             }
                         }
                     }
@@ -859,6 +1275,7 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
             if should_exit {
                 break;
             }
+            idle_tick.reset();
             continue;
         }
 
@@ -872,51 +1289,42 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
         {
             let turn_fut = orch.run_turn_with_sink(input, &sink);
             tokio::pin!(turn_fut);
-            let mut anim_tick = tokio::time::interval(Duration::from_millis(80));
+            let mut anim_tick = animation_ticker();
+            let mut input_closed = false;
 
             loop {
                 tokio::select! {
                     res = &mut turn_fut => {
                         match res {
                             Ok(report) => { dock.finish_turn(&report); dock.refresh_worktree(); }
-                            Err(err) => dock.print_error(&format!("{err:#}")),
+                            Err(err) => dock.print_turn_error(&format!("{err:#}")),
                         }
                         break;
                     }
                     _ = anim_tick.tick() => {
                         dock.tick_animation();
                     }
-                    maybe_ev = dock.next_event() => {
-                        let Some(ev) = maybe_ev else {
-                            interrupted = true;
-                            should_exit = true;
-                            break;
-                        };
-                        match dock.handle_term_event(ev, true) {
-                            ComposerAction::ToggleMode => {
-                                pending_toggle = true;
-                            }
-                            ComposerAction::Submit(queued_line) => {
-                                if queued_line == "/quit" || queued_line == "/exit" {
-                                    interrupted = true;
-                                    should_exit = true;
-                                    break;
-                                }
-                                dock.enqueue_prompt(queued_line);
-                            }
-                            ComposerAction::PopQueuedToEditor => {
-                                dock.pop_queued_to_editor();
-                            }
-                            ComposerAction::InterruptTurn => {
+                    _ = signals.recv() => {
+                        interrupted = true;
+                        should_exit = true;
+                        break;
+                    }
+                    maybe_ev = dock.next_event(), if !input_closed => {
+                        match handle_busy_event(&dock, maybe_ev) {
+                            BusyEvent::ToggleMode => pending_toggle = true,
+                            BusyEvent::Interrupt => {
                                 interrupted = true;
                                 break;
                             }
-                            ComposerAction::Exit => {
+                            BusyEvent::Quit => {
                                 interrupted = true;
                                 should_exit = true;
                                 break;
                             }
-                            _ => {}
+                            // EOF on piped stdin arrives right after the last line; the turn
+                            // and anything queued behind it still have to run.
+                            BusyEvent::InputClosed => input_closed = true,
+                            BusyEvent::Handled => {}
                         }
                     }
                 }
@@ -940,6 +1348,7 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
         if should_exit {
             break;
         }
+        idle_tick.reset();
     }
 
     Ok(())
@@ -947,7 +1356,9 @@ async fn run_repl(orch: &mut HybridOrchestrator) -> Result<()> {
 
 fn repl_help_text() -> &'static str {
     "Slash commands:\n\
-  /mode [plan|build|clear]  Set next turn to plan-first or build (one-shot; bare `/mode` shows current)
+  /mode [plan|build|swarm|clear]  Set next turn's mode (one-shot; bare `/mode` shows current)\n\
+  /agents [role model]  Show the model behind each role, or switch one (e.g. `/agents coding ornith-1.5:9b`)
+  /swarm <task>       Orchestrator writes detailed work orders; the coding agent runs each in a fresh context\n\
   /plan <topic>       Create an `ox plan` (when `.sageox/` active) or `.devcode/plans/<slug>.md` (standalone)\n\
   /scout <query>      Run a fast read-only local Scout (`inkling-2-mini-64k` @ `think: low`)\n\
   /skills [refresh]   List (or reload) discovered Agent Skills from `.agents/skills/`, `.claude/skills/`, etc.\n\
@@ -1025,4 +1436,48 @@ async fn run_doctor(cwd: &std::path::Path) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn piped_eof_while_busy_closes_input_instead_of_cancelling() {
+        let dock = ReplDock::headless();
+        assert!(matches!(
+            handle_busy_event(&dock, Some(TermEvent::EofLine(None))),
+            BusyEvent::InputClosed
+        ));
+        assert!(matches!(
+            handle_busy_event(&dock, None),
+            BusyEvent::InputClosed
+        ));
+        // A piped `/quit` waits its turn behind the running prompt.
+        assert!(matches!(
+            handle_busy_event(&dock, Some(TermEvent::EofLine(Some("/quit\n".into())))),
+            BusyEvent::Handled
+        ));
+        assert_eq!(dock.pop_next_queued().as_deref(), Some("/quit"));
+        assert_eq!(dock.pop_next_queued(), None);
+    }
+
+    #[tokio::test]
+    async fn animation_ticker_does_not_replay_missed_ticks() {
+        let mut tick = animation_ticker();
+        tick.tick().await;
+        // The turn future holds the thread: five ticks are missed.
+        std::thread::sleep(Duration::from_millis(420));
+        let mut fired = 0;
+        while tokio::time::timeout(Duration::from_millis(30), tick.tick())
+            .await
+            .is_ok()
+        {
+            fired += 1;
+        }
+        assert!(
+            fired <= 1,
+            "{fired} missed ticks were replayed back to back"
+        );
+    }
 }

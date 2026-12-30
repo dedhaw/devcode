@@ -8,6 +8,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const DOUBLE_CTRL_C_WINDOW: Duration = Duration::from_secs(2);
 
+const TAB_DISPLAY_WIDTH: usize = 4;
+
 const THINK_ARGS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /// An item displayed in the live `/` slash-command & Agent Skill autocomplete menu.
@@ -28,7 +30,19 @@ pub struct SlashMenuEntry {
 }
 
 fn builtin_slash_menu() -> Vec<SlashMenuEntry> {
-    let items: [(&str, &str, bool, bool); 16] = [
+    let items: [(&str, &str, bool, bool); 18] = [
+        (
+            "/agents",
+            "Show or switch the model behind each role",
+            true,
+            false,
+        ),
+        (
+            "/swarm",
+            "Orchestrator writes work orders, the coding agent executes them",
+            true,
+            true,
+        ),
         (
             "/plan",
             "Create a structured plan (`ox plan` or local markdown)",
@@ -253,7 +267,13 @@ impl LineComposer {
     }
 
     pub fn insert_str(&mut self, s: &str) {
-        let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
+        // Pasted control characters (other than newline/tab) would corrupt the dock's layout.
+        let normalized: String = s
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+            .collect();
         if normalized.is_empty() {
             return;
         }
@@ -554,7 +574,9 @@ impl LineComposer {
             }
         }
 
-        let specs: [(&str, &str); 14] = [
+        let specs: [(&str, &str); 16] = [
+            ("/agents", " [role model]"),
+            ("/swarm", " <task>"),
             ("/plan", " <topic>"),
             ("/scout", " <question>"),
             ("/think", " <level>"),
@@ -816,12 +838,21 @@ pub fn layout_composer_rows(
             continue;
         }
 
-        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        // A tab has no fixed width on screen; draw it as spaces so the cursor math holds.
+        let cw = if ch == '\t' {
+            TAB_DISPLAY_WIDTH
+        } else {
+            UnicodeWidthChar::width(ch).unwrap_or(0)
+        };
         if cur_col + cw >= safe_cols {
             rows.push(std::mem::take(&mut cur_row));
             cur_col = 0;
         }
-        cur_row.push(ch);
+        if ch == '\t' {
+            cur_row.push_str(&" ".repeat(TAB_DISPLAY_WIDTH));
+        } else {
+            cur_row.push(ch);
+        }
         cur_col += cw;
     }
 
@@ -977,6 +1008,19 @@ mod tests {
         // Up on empty input when queue has items pops the queued prompt for editing
         let up = comp.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), true, true);
         assert_eq!(up, ComposerAction::PopQueuedToEditor);
+    }
+
+    #[test]
+    fn tabs_and_control_chars_do_not_break_layout_width() {
+        let mut comp = LineComposer::new();
+        comp.insert_str("a\tb\x1b[31m\x07");
+        // ESC and BEL are dropped on insert; the tab is kept in the buffer.
+        assert_eq!(comp.text(), "a\tb[31m");
+        let (rows, row, col) = layout_composer_rows(ThinkLevel::High, &comp, false, 100);
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].contains('\t'));
+        assert_eq!(UnicodeWidthStr::width(rows[0].as_str()), col);
+        assert_eq!((row, col), (0, 17 + 1 + TAB_DISPLAY_WIDTH + 5));
     }
 
     #[test]

@@ -505,6 +505,7 @@ impl TurnUiSession {
                 TaskRouteKind::ScoutOnly => "Scout",
                 TaskRouteKind::LocalBuilderWithEscalation => "Builder",
                 TaskRouteKind::PlanFirst => "Architect Plan",
+                TaskRouteKind::Swarm => "Swarm",
             };
             let dur = format_duration_ms(report.elapsed_ms);
             let tok_part = format_token_usage(&report.usage);
@@ -588,6 +589,10 @@ impl EventSink for TurnUiSession {
 
         match event {
             TurnEvent::PhaseStarted { label } => {
+                if !guard.style.animate_stderr {
+                    // No live status line (piped output): still say what is happening.
+                    eprintln!("· {label}");
+                }
                 let mut err = io::stderr();
                 guard.collapse_thinking_if_active(&mut err);
                 guard.active = Some(ActiveStatus::Phase {
