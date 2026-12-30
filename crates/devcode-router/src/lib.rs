@@ -3647,7 +3647,9 @@ pub fn detect_stuck_builder_loop(
     has_edited: bool,
     duplicate_tool_calls: usize,
 ) -> Option<&'static str> {
-    if duplicate_tool_calls >= 3 {
+    // Before any edit, 3 identical calls is a spin. After edits, repeats are
+    // often legitimate post-edit re-verification reads, so require 5.
+    if duplicate_tool_calls >= if has_edited { 5 } else { 3 } {
         return Some("repeated identical tool calls 3+ times");
     }
     if !has_edited && unproductive_steps >= 12 {
@@ -4039,8 +4041,15 @@ mod tests {
             detect_stuck_builder_loop(12, false, 0),
             Some("12 consecutive search/shell steps without reading new files or making edits")
         );
+        // After edits, 3 repeats are tolerated (post-edit re-verification);
+        // 5 still pauses.
+        assert_eq!(detect_stuck_builder_loop(2, true, 3), None);
         assert_eq!(
-            detect_stuck_builder_loop(2, true, 3),
+            detect_stuck_builder_loop(2, true, 5),
+            Some("repeated identical tool calls 3+ times")
+        );
+        assert_eq!(
+            detect_stuck_builder_loop(2, false, 3),
             Some("repeated identical tool calls 3+ times")
         );
         assert!(is_shell_file_read_command(&serde_json::json!({
