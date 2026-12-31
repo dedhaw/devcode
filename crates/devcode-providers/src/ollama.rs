@@ -23,6 +23,12 @@ const FIRST_BYTE_TIMEOUT_FACTOR: u32 = 3;
 /// file bodies) need room that thinking must not be able to use up.
 const TOOL_CALL_OUTPUT_RESERVE: usize = 4_096;
 const PULL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Lines in the prompt-cache probe prompt (about 17 tokens each). Some runners reuse
+/// a short prompt but not a long one, so the probe has to be the size of a real
+/// agent prompt (about 4k tokens).
+const CACHE_PROBE_LINES: usize = 250;
+/// A first prompt read faster than this says nothing about caching.
+const CACHE_PROBE_MIN_FIRST: Duration = Duration::from_millis(150);
 
 /// First-class native Ollama `/api/chat` provider built specifically around
 /// `inkling-2-mini-64k` (`inkling2` renderer/parser):
@@ -97,6 +103,17 @@ struct OllamaChatResponse {
     prompt_eval_count: u64,
     #[serde(default)]
     eval_count: u64,
+    /// Durations are nanoseconds, sent in the final (`done`) frame only.
+    #[serde(default)]
+    eval_duration: u64,
+    #[serde(default)]
+    prompt_eval_duration: u64,
+    #[serde(default)]
+    load_duration: u64,
+}
+
+fn nanos_to_ms(nanos: u64) -> u64 {
+    nanos.saturating_add(500_000) / 1_000_000
 }
 
 /// One locally installed Ollama model, as reported by `ollama ls` / `/api/tags`.
@@ -430,6 +447,65 @@ impl OllamaProvider {
             .collect())
     }
 
+    /// Measures whether Ollama's runner for `model` reuses its prompt cache the way an
+    /// agent loop needs: `Some(true)` when the follow-up request is read much faster
+    /// than the first, `Some(false)` when it is re-read in full, `None` when a call
+    /// fails or the timings do not settle it.
+    ///
+    /// The follow-up is what a tool loop sends: the same conversation, then an
+    /// assistant turn that is NOT the text the model just generated (devcode drops
+    /// thinking and re-serialises tool calls), then a new user turn. A runner that
+    /// can only continue from exactly what it generated re-reads everything here,
+    /// even though it would pass a "send the same prompt twice" test.
+    ///
+    /// Two requests with this provider's `num_ctx`, so the model is loaded if it was
+    /// not. The prompt starts with a fresh id, so an earlier probe cannot answer it.
+    pub async fn prompt_cache_probe(&self, model: &str) -> Option<bool> {
+        let mut messages = cache_probe_messages(&Uuid::new_v4().to_string());
+        let first = self.cache_probe_call(model, &messages, 16).await?;
+        messages.push(json!({
+            "role": "assistant",
+            "content": "Understood, continuing with the next request.",
+        }));
+        messages.push(json!({ "role": "user", "content": "Reply with the single word OK." }));
+        let follow_up = self.cache_probe_call(model, &messages, 1).await?;
+        judge_prompt_cache(first, follow_up)
+    }
+
+    /// Prompt read time of one non-streaming probe request; `None` on any failure.
+    async fn cache_probe_call(
+        &self,
+        model: &str,
+        messages: &[Value],
+        num_predict: usize,
+    ) -> Option<Duration> {
+        let url = format!("{}/api/chat", self.base_url);
+        let body = json!({
+            "model": model,
+            "messages": messages,
+            "stream": false,
+            "think": false,
+            "keep_alive": "30m",
+            "options": { "num_ctx": self.num_ctx, "num_predict": num_predict, "temperature": 0 },
+        });
+        let resp = self
+            .client
+            .post(&url)
+            .timeout(self.first_byte_timeout())
+            .json(&body)
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let parsed: OllamaChatResponse = resp.json().await.ok()?;
+        if parsed.error.is_some() {
+            return None;
+        }
+        Some(Duration::from_nanos(parsed.prompt_eval_duration))
+    }
+
     /// Most Ollama models accept only `low | medium | high | max | true | false`
     /// for `think`; the granular levels are downgraded once a model rejects them.
     fn wire_think(&self, think: ThinkLevel) -> Value {
@@ -603,6 +679,9 @@ impl ModelProvider for OllamaProvider {
             usage: TokenUsage {
                 input_tokens: parsed.prompt_eval_count,
                 output_tokens: parsed.eval_count,
+                generation_ms: nanos_to_ms(parsed.eval_duration),
+                prompt_ms: nanos_to_ms(parsed.prompt_eval_duration),
+                load_ms: nanos_to_ms(parsed.load_duration),
             },
             model: parsed.model,
             provider: "ollama-local".to_string(),
@@ -706,6 +785,9 @@ struct NdjsonStreamAssembler {
     tool_calls: Vec<ToolCall>,
     prompt_eval_count: u64,
     eval_count: u64,
+    eval_duration: u64,
+    prompt_eval_duration: u64,
+    load_duration: u64,
     done_reason: Option<String>,
 }
 
@@ -737,6 +819,9 @@ impl NdjsonStreamAssembler {
             tool_calls: Vec::new(),
             prompt_eval_count: 0,
             eval_count: 0,
+            eval_duration: 0,
+            prompt_eval_duration: 0,
+            load_duration: 0,
             done_reason: None,
         }
     }
@@ -777,6 +862,15 @@ impl NdjsonStreamAssembler {
         }
         if frame.eval_count > 0 {
             self.eval_count = frame.eval_count;
+        }
+        if frame.eval_duration > 0 {
+            self.eval_duration = frame.eval_duration;
+        }
+        if frame.prompt_eval_duration > 0 {
+            self.prompt_eval_duration = frame.prompt_eval_duration;
+        }
+        if frame.load_duration > 0 {
+            self.load_duration = frame.load_duration;
         }
 
         if let Some(msg) = frame.message {
@@ -868,10 +962,57 @@ impl NdjsonStreamAssembler {
             usage: TokenUsage {
                 input_tokens: self.prompt_eval_count,
                 output_tokens: self.eval_count,
+                generation_ms: nanos_to_ms(self.eval_duration),
+                prompt_ms: nanos_to_ms(self.prompt_eval_duration),
+                load_ms: nanos_to_ms(self.load_duration),
             },
             model: self.model,
             provider: "ollama-local".to_string(),
         })
+    }
+}
+
+/// The prompt of the prompt-cache probe: a long system text that opens with `id`
+/// (so no earlier probe's cache matches it) and a user turn that makes the model
+/// generate a few tokens.
+fn cache_probe_messages(id: &str) -> Vec<Value> {
+    const ADJECTIVES: [&str; 5] = ["amber", "copper", "silver", "cobalt", "ivory"];
+    const PARTS: [&str; 7] = [
+        "valve", "pump", "sensor", "relay", "filter", "gauge", "switch",
+    ];
+    const PLACES: [&str; 4] = ["north", "south", "east", "west"];
+    let mut text =
+        format!("Reference notes {id} for a water plant. Read them, then answer the user.\n");
+    for i in 0..CACHE_PROBE_LINES {
+        text.push_str(&format!(
+            "Note {}: the {} {} feeds the {} tank before the {} {} opens.\n",
+            i + 1,
+            ADJECTIVES[i % ADJECTIVES.len()],
+            PARTS[i % PARTS.len()],
+            PLACES[i % PLACES.len()],
+            ADJECTIVES[(i + 2) % ADJECTIVES.len()],
+            PARTS[(i + 3) % PARTS.len()],
+        ));
+    }
+    vec![
+        json!({ "role": "system", "content": text }),
+        json!({ "role": "user", "content": "Count from one to twenty in words." }),
+    ]
+}
+
+/// Verdict of the prompt-cache probe from the two prompt read times. `None` when
+/// the first read is too fast to compare against, or when the follow-up falls
+/// between "clearly cached" and "clearly re-read".
+fn judge_prompt_cache(first: Duration, follow_up: Duration) -> Option<bool> {
+    if first < CACHE_PROBE_MIN_FIRST {
+        return None;
+    }
+    if follow_up < first / 4 {
+        Some(true)
+    } else if follow_up >= first / 2 {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -1289,6 +1430,7 @@ mod tests {
         assert_eq!(resp.content, "Here is the fix.");
         assert_eq!(resp.usage.input_tokens, 120);
         assert_eq!(resp.usage.output_tokens, 42);
+        assert_eq!(resp.usage.generation_ms, 0);
 
         let events = sink.0.lock().unwrap();
         assert_eq!(events.len(), 4);
@@ -1621,6 +1763,188 @@ ollama serve OLLAMA_HOST=127.0.0.1:11500 OLLAMA_NUM_PARALLEL=4 HOME=/Users/u
             tokio::time::sleep(Duration::from_secs(60)).await;
         });
         format!("http://{addr}")
+    }
+
+    /// Answers each request in turn with the next JSON body, and hands back
+    /// the request bodies it received.
+    async fn serve_json_replies(
+        replies: Vec<String>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        tokio::spawn(async move {
+            for reply in replies {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut raw: Vec<u8> = Vec::new();
+                let mut buf = vec![0u8; 16_384];
+                let body = loop {
+                    let n = stream.read(&mut buf).await.unwrap();
+                    raw.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&raw);
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let want = head
+                            .lines()
+                            .find_map(|l| {
+                                let (name, value) = l.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        if body.len() >= want {
+                            break body.to_string();
+                        }
+                    }
+                    assert!(n > 0, "client closed before sending a full request");
+                };
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_str(&body).unwrap());
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn probe_reply(prompt_ms: u64) -> String {
+        json!({
+            "model": "m",
+            "message": { "role": "assistant", "content": "OK" },
+            "done": true,
+            "prompt_eval_count": 1_700,
+            "prompt_eval_duration": prompt_ms * 1_000_000,
+            "eval_count": 1,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn prompt_cache_verdict_follows_the_follow_up_timing() {
+        let ms = Duration::from_millis;
+        // Measured: ornith (llama.cpp) 2.44s then 0.11s; muse-glimmer (MLX) 6.57s then 6.65s.
+        assert_eq!(judge_prompt_cache(ms(2_440), ms(110)), Some(true));
+        assert_eq!(judge_prompt_cache(ms(6_570), ms(6_650)), Some(false));
+        assert_eq!(judge_prompt_cache(ms(1_700), ms(1_240)), Some(false));
+        // Between a quarter and a half: not settled either way.
+        assert_eq!(judge_prompt_cache(ms(2_400), ms(700)), None);
+        assert_eq!(judge_prompt_cache(ms(2_400), ms(599)), Some(true));
+        // Too fast to compare against.
+        assert_eq!(judge_prompt_cache(ms(149), ms(1)), None);
+    }
+
+    #[test]
+    fn cache_probe_prompt_is_agent_sized_and_unique_per_probe() {
+        let messages = cache_probe_messages("a");
+        assert_eq!(messages, cache_probe_messages("a"));
+        assert_ne!(messages, cache_probe_messages("b"));
+        let text = messages[0]["content"].as_str().unwrap();
+        // About 17 tokens a line (13 words, a number, punctuation, newline): ~4k tokens.
+        assert_eq!(text.lines().count(), CACHE_PROBE_LINES + 1);
+        let words = text.split_whitespace().count();
+        assert!((3_100..=3_600).contains(&words), "{words}");
+    }
+
+    #[tokio::test]
+    async fn prompt_cache_probe_sends_a_tool_loop_shaped_follow_up() {
+        let (base, seen) = serve_json_replies(vec![probe_reply(2_400), probe_reply(35)]).await;
+        let provider = OllamaProvider::new(&base, "configured", 16_384);
+        assert_eq!(provider.prompt_cache_probe("probed").await, Some(true));
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        for body in seen.iter() {
+            assert_eq!(body["model"], "probed");
+            assert_eq!(body["stream"], false);
+            assert_eq!(body["think"], false);
+            assert_eq!(body["options"]["num_ctx"], 16_384);
+            assert_eq!(body["options"]["temperature"], 0);
+        }
+        // The first call generates a few tokens, so the runner's cache runs past the prompt.
+        assert_eq!(seen[0]["options"]["num_predict"], 16);
+        assert_eq!(seen[1]["options"]["num_predict"], 1);
+        let base_turns = seen[0]["messages"].as_array().unwrap();
+        let follow_up = seen[1]["messages"].as_array().unwrap();
+        assert_eq!(&follow_up[..base_turns.len()], &base_turns[..]);
+        assert_eq!(follow_up[base_turns.len()]["role"], "assistant");
+        assert_eq!(follow_up.last().unwrap()["role"], "user");
+    }
+
+    #[tokio::test]
+    async fn prompt_cache_probe_reports_no_reuse_and_failure() {
+        let (base, _) = serve_json_replies(vec![probe_reply(900), probe_reply(880)]).await;
+        let provider = OllamaProvider::new(&base, "m", 8_192);
+        assert_eq!(provider.prompt_cache_probe("m").await, Some(false));
+
+        let (base, _) = serve_json_replies(vec![
+            probe_reply(900),
+            "{\"error\":\"model runner has unexpectedly stopped\"}".to_string(),
+        ])
+        .await;
+        let provider = OllamaProvider::new(&base, "m", 8_192);
+        assert_eq!(provider.prompt_cache_probe("m").await, None);
+    }
+
+    #[tokio::test]
+    async fn non_streaming_completion_carries_ollama_timing() {
+        let (base, _) = serve_json_replies(vec![json!({
+            "model": "m",
+            "message": { "role": "assistant", "content": "done" },
+            "done": true,
+            "total_duration": 12_000_000_000u64,
+            "load_duration": 2_100_400_000u64,
+            "prompt_eval_count": 6_000,
+            "prompt_eval_duration": 8_000_600_000u64,
+            "eval_count": 120,
+            "eval_duration": 1_500_000_000u64,
+        })
+        .to_string()])
+        .await;
+        let provider = OllamaProvider::new(&base, "m", 8_192);
+        let resp = provider.complete(user_request()).await.unwrap();
+        assert_eq!(
+            resp.usage,
+            TokenUsage {
+                input_tokens: 6_000,
+                output_tokens: 120,
+                generation_ms: 1_500,
+                prompt_ms: 8_001,
+                load_ms: 2_100,
+            }
+        );
+        assert_eq!(resp.usage.tokens_per_second(), Some(80.0));
+    }
+
+    #[test]
+    fn streaming_assembler_takes_timing_from_the_final_frame() {
+        use devcode_core::NoopEventSink;
+
+        let ndjson = concat!(
+            "{\"model\":\"m\",\"message\":{\"role\":\"assistant\",\"content\":\"Hi\"},\"done\":false}\n",
+            "{\"model\":\"m\",\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\",",
+            "\"total_duration\":7000000000,\"load_duration\":30000000,\"prompt_eval_count\":12000,",
+            "\"prompt_eval_duration\":6000000000,\"eval_count\":67,\"eval_duration\":1000000000}\n"
+        );
+        let mut assembler = NdjsonStreamAssembler::new("m", false);
+        assembler
+            .push_bytes(ndjson.as_bytes(), &NoopEventSink)
+            .unwrap();
+        let usage = assembler.finish(&[], &NoopEventSink).unwrap().usage;
+        assert_eq!(usage.output_tokens, 67);
+        assert_eq!(usage.generation_ms, 1_000);
+        assert_eq!(usage.prompt_ms, 6_000);
+        assert_eq!(usage.load_ms, 30);
+        assert_eq!(usage.timing_summary(), "67 tok @ 67 tok/s, prompt 6.0s");
     }
 
     fn user_request() -> CompletionRequest {

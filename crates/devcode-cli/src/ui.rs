@@ -202,6 +202,8 @@ struct TurnUiState {
     stdout_at_line_start: bool,
     printed_stream_header_gap: bool,
     stopped: bool,
+    /// Sum of the model steps seen this turn; the footer's timing falls back to it.
+    turn_usage: TokenUsage,
 }
 
 impl TurnUiState {
@@ -216,6 +218,7 @@ impl TurnUiState {
             stdout_at_line_start: true,
             printed_stream_header_gap: false,
             stopped: false,
+            turn_usage: TokenUsage::default(),
         }
     }
 
@@ -517,7 +520,16 @@ impl TurnUiSession {
                 TaskRouteKind::Swarm => "Swarm",
             };
             let dur = format_duration_ms(report.elapsed_ms);
-            let tok_part = format_token_usage(&report.usage);
+            let seen = self
+                .state
+                .lock()
+                .map(|g| g.turn_usage.clone())
+                .unwrap_or_default();
+            let tok_part = format!(
+                "{}{}",
+                format_token_usage(&report.usage),
+                format_speed(timed_usage(&report.usage, &seen))
+            );
             let esc_part = if report.escalated_to_cloud && report.route != TaskRouteKind::PlanFirst
             {
                 format!(" · {}", self.style.paint_out("33", "escalated"))
@@ -546,6 +558,11 @@ impl TurnUiSession {
             .lock()
             .map(|g| g.printed_stream_header_gap)
             .unwrap_or(false);
+        let speed = self
+            .state
+            .lock()
+            .map(|g| format_speed(&g.turn_usage))
+            .unwrap_or_default();
         self.stop_ticker();
 
         if !was_streamed && !answer.trim().is_empty() {
@@ -568,7 +585,7 @@ impl TurnUiSession {
         if self.style.animate_stderr || self.style.color_stdout {
             let dur = format_duration_ms(elapsed_ms);
             let meta = format!(
-                "─ Scout · {model} (think={}) · {dur}",
+                "─ Scout · {model} (think={}) · {dur}{speed}",
                 think.as_ollama_str()
             );
             say_out(format_args!("\n  {}\n", self.style.paint_out("2", &meta)));
@@ -679,11 +696,20 @@ impl EventSink for TurnUiSession {
                 let _ = out.flush();
                 guard.stdout_at_line_start = delta.ends_with('\n');
             }
-            TurnEvent::ModelTurnFinished { .. } => {
+            TurnEvent::ModelTurnFinished { usage, .. } => {
                 let mut err = io::stderr();
                 guard.collapse_thinking_if_active(&mut err);
                 guard.clear_live_line(&mut err);
                 guard.active = None;
+                guard.turn_usage.accumulate(&usage);
+                if guard.debug {
+                    if let Some(line) = format_step_timing(&usage) {
+                        guard.ensure_stdout_newline();
+                        let text = guard.style.paint_err("2", &line);
+                        let _ = writeln!(err, "    {text}");
+                        let _ = err.flush();
+                    }
+                }
             }
             TurnEvent::ToolStarted { name, summary, .. } => {
                 let mut err = io::stderr();
@@ -976,12 +1002,49 @@ pub fn format_duration_ms(ms: u64) -> String {
     }
 }
 
-fn format_token_usage(u: &TokenUsage) -> String {
+pub(crate) fn format_token_usage(u: &TokenUsage) -> String {
     if u.input_tokens == 0 && u.output_tokens == 0 {
         String::new()
     } else {
         format!(" · {}→{} tok", u.input_tokens, u.output_tokens)
     }
+}
+
+/// Below this a prompt read or model load is a cache hit, not worth a footer part.
+const MIN_SHOWN_MS: u64 = 50;
+
+fn has_timing(u: &TokenUsage) -> bool {
+    u.generation_ms > 0 || u.prompt_ms >= MIN_SHOWN_MS || u.load_ms >= MIN_SHOWN_MS
+}
+
+/// The turn's reported usage when it carries timing, otherwise the sum of the
+/// model steps the UI saw (a report can be totalled from token counts alone).
+pub(crate) fn timed_usage<'a>(reported: &'a TokenUsage, seen: &'a TokenUsage) -> &'a TokenUsage {
+    if has_timing(reported) || !has_timing(seen) {
+        reported
+    } else {
+        seen
+    }
+}
+
+/// Footer suffix such as ` · 61 tok/s · prompt 6.5s`; empty without timing
+/// data, which is every cloud call.
+pub(crate) fn format_speed(u: &TokenUsage) -> String {
+    let mut out = String::new();
+    if let Some(rate) = u.tokens_per_second() {
+        out.push_str(&format!(" · {rate:.0} tok/s"));
+    }
+    for (label, ms) in [("prompt", u.prompt_ms), ("load", u.load_ms)] {
+        if ms >= MIN_SHOWN_MS {
+            out.push_str(&format!(" · {label} {:.1}s", ms as f64 / 1_000.0));
+        }
+    }
+    out
+}
+
+/// `--debug` line for one model step, e.g. `6012 in · 250 tok @ 67 tok/s, prompt 8.0s`.
+pub(crate) fn format_step_timing(u: &TokenUsage) -> Option<String> {
+    has_timing(u).then(|| format!("{} in · {}", u.input_tokens, u.timing_summary()))
 }
 
 #[cfg(test)]
@@ -1002,6 +1065,50 @@ mod tests {
             extract_rolling_preview(mid_newline).as_deref(),
             Some("Now checking HybridOrchestrator::run_turn")
         );
+    }
+
+    fn usage(input: u64, output: u64, gen_ms: u64, prompt_ms: u64, load_ms: u64) -> TokenUsage {
+        TokenUsage {
+            input_tokens: input,
+            output_tokens: output,
+            generation_ms: gen_ms,
+            prompt_ms,
+            load_ms,
+        }
+    }
+
+    #[test]
+    fn footer_speed_appears_only_with_timing_data() {
+        // Cloud usage has token counts and no timing: nothing is added.
+        assert_eq!(format_speed(&usage(6_000, 1_300, 0, 0, 0)), "");
+        assert_eq!(format_step_timing(&usage(6_000, 1_300, 0, 0, 0)), None);
+
+        let slow_prompt = usage(6_000, 1_300, 21_300, 8_000, 0);
+        assert_eq!(format_speed(&slow_prompt), " · 61 tok/s · prompt 8.0s");
+        // A cached prompt read (30 ms) is not worth a part; a reload is.
+        assert_eq!(
+            format_speed(&usage(12_000, 670, 10_000, 30, 2_100)),
+            " · 67 tok/s · load 2.1s"
+        );
+        assert!(!format_speed(&slow_prompt).contains('\n'));
+    }
+
+    #[test]
+    fn debug_step_line_has_input_size_rate_and_prompt_time() {
+        assert_eq!(
+            format_step_timing(&usage(6_012, 250, 3_731, 8_000, 0)).as_deref(),
+            Some("6012 in · 250 tok @ 67 tok/s, prompt 8.0s")
+        );
+    }
+
+    #[test]
+    fn footer_timing_prefers_the_report_and_falls_back_to_seen_steps() {
+        let untimed = usage(6_000, 1_300, 0, 0, 0);
+        let seen = usage(6_000, 1_300, 21_300, 8_000, 0);
+        let timed = usage(100, 50, 1_000, 0, 0);
+        assert_eq!(timed_usage(&untimed, &seen), &seen);
+        assert_eq!(timed_usage(&timed, &seen), &timed);
+        assert_eq!(timed_usage(&untimed, &TokenUsage::default()), &untimed);
     }
 
     #[test]

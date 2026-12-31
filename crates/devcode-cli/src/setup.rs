@@ -716,8 +716,11 @@ async fn test_model(
     let resp = provider
         .complete(CompletionRequest {
             messages: vec![
-                Message::system("You are a tool-calling test. Reply only with the tool call."),
-                Message::user("Call the `ping` tool with {\"ok\": true}."),
+                // Worded like a normal request. "Reply only with the tool call" makes some
+                // models (inkling-2-mini) write the call out as text and fail a test they
+                // pass in real use.
+                Message::system("You are a helpful assistant with tools."),
+                Message::user("Use the `ping` tool to check health, with ok set to true."),
             ],
             tools: vec![ToolDefinition {
                 name: "ping".to_string(),
@@ -741,6 +744,49 @@ fn test_deadline(cfg: &DevcodeConfig) -> std::time::Duration {
     std::time::Duration::from_secs(cfg.local_step_timeout_secs.saturating_mul(3).max(180))
 }
 
+/// The model is already loaded when the probe runs, so its three one-token calls only read
+/// a short prompt; a runner that stalls here must not hold setup for the load deadline.
+const CACHE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn cache_note(cache: Option<bool>) -> &'static str {
+    match cache {
+        Some(true) => " · prompt cache: yes",
+        Some(false) => " · prompt cache: no",
+        None => "",
+    }
+}
+
+/// One line per model that has no working prompt cache and serves a role that runs
+/// multi-step tool loops. The orchestrator makes single calls, so it is not a reason to warn.
+fn prompt_cache_warnings(agents: &AgentsConfig, cache: &[(String, Option<bool>)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (model, cached) in cache {
+        if *cached != Some(false) {
+            continue;
+        }
+        let roles: Vec<&str> = [AgentKind::Coding, AgentKind::Research]
+            .into_iter()
+            .filter(|kind| {
+                let a = agents.get(*kind);
+                a.backend.eq_ignore_ascii_case("local") && a.model.as_deref() == Some(model)
+            })
+            .map(AgentKind::label)
+            .collect();
+        if roles.is_empty() {
+            continue;
+        }
+        let (roles, noun) = if roles.len() == 1 {
+            (roles[0].to_string(), "that role")
+        } else {
+            (roles.join(" and "), "those roles")
+        };
+        out.push(format!(
+            "`{model}` does not reuse its prompt cache, so as the {roles} model it re-reads the whole conversation on every step. A model that caches is faster in {noun}; keep `{model}` for the orchestrator, which makes single calls."
+        ));
+    }
+    out
+}
+
 fn system_memory_bytes() -> Option<u64> {
     let out = std::process::Command::new("sysctl")
         .args(["-n", "hw.memsize"])
@@ -760,6 +806,7 @@ async fn test_agents(
 ) -> bool {
     let models = local_models(agents);
     let mut all_ok = true;
+    let mut cache: Vec<(String, Option<bool>)> = Vec::new();
     println!(
         "\nTesting the models (loads each one at num_ctx {}):",
         cfg.local_num_ctx
@@ -777,10 +824,20 @@ async fn test_agents(
         let outcome = test_model(cfg, model, think).await;
         sp.finish_clear();
         match outcome {
-            Ok((took, true)) => println!(
-                "  ok    {model} — answered with a tool call in {:.1}s",
-                took.as_secs_f64()
-            ),
+            Ok((took, true)) => {
+                let sp = SpinnerTask::start(format!("Checking the prompt cache of `{model}`…"));
+                let cached = OllamaProvider::new(&cfg.ollama_base_url, model, cfg.local_num_ctx)
+                    .with_first_byte_timeout(CACHE_PROBE_TIMEOUT)
+                    .prompt_cache_probe(model)
+                    .await;
+                sp.finish_clear();
+                println!(
+                    "  ok    {model} — answered with a tool call in {:.1}s{}",
+                    took.as_secs_f64(),
+                    cache_note(cached)
+                );
+                cache.push((model.clone(), cached));
+            }
             Ok((took, false)) => {
                 all_ok = false;
                 println!(
@@ -830,6 +887,9 @@ async fn test_agents(
                 models.len()
             ),
         }
+    }
+    for warning in prompt_cache_warnings(agents, &cache) {
+        println!("  Warning: {warning}");
     }
     all_ok
 }
@@ -1149,6 +1209,38 @@ mod tests {
             ..Default::default()
         };
         assert!(local.names_local_model());
+    }
+
+    #[test]
+    fn prompt_cache_result_is_reported_only_when_known() {
+        assert_eq!(cache_note(Some(true)), " · prompt cache: yes");
+        assert_eq!(cache_note(Some(false)), " · prompt cache: no");
+        assert_eq!(cache_note(None), "");
+    }
+
+    #[test]
+    fn only_tool_loop_roles_on_a_model_without_prompt_cache_are_warned_about() {
+        let mut agents = solo_agents("glimmer");
+        let no_cache = vec![("glimmer".to_string(), Some(false))];
+        let warnings = prompt_cache_warnings(&agents, &no_cache);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("as the coding and research model"));
+        assert!(warnings[0].contains("keep `glimmer` for the orchestrator"));
+        assert!(!warnings[0].contains('\n'));
+
+        *agents.get_mut(AgentKind::Research) = local_agent(AgentKind::Research, "inkling");
+        let warnings = prompt_cache_warnings(&agents, &no_cache);
+        assert!(warnings[0].contains("as the coding model"), "{warnings:?}");
+
+        // Orchestrator only: single calls, nothing to warn about.
+        *agents.get_mut(AgentKind::Coding) = local_agent(AgentKind::Coding, "ornith");
+        assert!(prompt_cache_warnings(&agents, &no_cache).is_empty());
+
+        // A working or unmeasured cache is never a warning.
+        let agents = solo_agents("ornith");
+        for known in [Some(true), None] {
+            assert!(prompt_cache_warnings(&agents, &[("ornith".to_string(), known)]).is_empty());
+        }
     }
 
     #[test]
