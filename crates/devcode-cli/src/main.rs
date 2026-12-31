@@ -327,6 +327,8 @@ async fn main() -> Result<()> {
         }
     }
 
+    prepare_ollama(&mut cfg).await;
+
     // Worktree creation and the repo-map walk are synchronous inside `initialize`; the spinner
     // runs on another runtime thread so the terminal does not look frozen meanwhile.
     let init_spinner = SpinnerTask::start("Preparing workspace (worktree + repo map)…");
@@ -522,6 +524,30 @@ fn spawn_blocking_flow_guard(exit_if_stuck: bool) -> tokio::task::JoinHandle<()>
             std::process::exit(signal_exit_code(sig));
         }
     })
+}
+
+fn probe_parallel(cfg: &DevcodeConfig) -> Option<usize> {
+    devcode_providers::ollama::OllamaProvider::new(&cfg.ollama_base_url, "", cfg.local_num_ctx)
+        .server_num_parallel()
+}
+
+/// Starts Ollama if needed and applies `ollama_num_parallel`. When the configured server
+/// runs without parallel slots, this session talks to devcode's own server instead; the
+/// switch is in memory only and never saved.
+async fn prepare_ollama(cfg: &mut DevcodeConfig) {
+    use devcode_providers::ollama::{OllamaProvider, ParallelSlots};
+    let probe = OllamaProvider::new(&cfg.ollama_base_url, "", cfg.local_num_ctx);
+    let sp = SpinnerTask::start("Checking Ollama…");
+    let outcome = probe
+        .ensure_server_with_parallel(cfg.ollama_num_parallel)
+        .await;
+    sp.finish_clear();
+    if let Some(line) = setup::describe_parallel_slots(&outcome) {
+        let _ = writeln!(io::stderr(), "  {line}");
+    }
+    if let ParallelSlots::Side { base_url, .. } = outcome {
+        cfg.ollama_base_url = base_url;
+    }
 }
 
 const PRIME_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1638,6 +1664,17 @@ async fn run_doctor(cwd: &Path, local_model: Option<&str>) -> Result<()> {
                 "2. Ollama     : reachable at {} ({} local models)",
                 cfg.ollama_base_url,
                 models.len()
+            );
+            println!(
+                "     parallel     : {}",
+                match probe_parallel(&cfg) {
+                    Some(n) => format!("{n} request slots per model (OLLAMA_NUM_PARALLEL)"),
+                    None if cfg.ollama_num_parallel > 0 => format!(
+                        "not set on this server; sessions use devcode's own server with {} slots on the next port",
+                        cfg.ollama_num_parallel
+                    ),
+                    None => "not set; one request per model at a time".to_string(),
+                }
             );
             for (role, model) in doctor_role_models(&cfg) {
                 let installed = model_installed(&models, &model);

@@ -18,7 +18,7 @@ use devcode_providers::{
     auth::{
         check_single_provider, login_provider, store::ProviderId, LoginOptions, ReadinessState,
     },
-    ollama::{InstalledModel, OllamaProvider},
+    ollama::{InstalledModel, OllamaProvider, ParallelSlots},
     CompletionRequest, ModelProvider,
 };
 
@@ -101,6 +101,41 @@ fn print_agents(agents: &AgentsConfig) {
     }
 }
 
+pub(crate) fn describe_parallel_slots(outcome: &ParallelSlots) -> Option<String> {
+    match outcome {
+        ParallelSlots::Started(n) => Some(format!(
+            "Started Ollama with {n} parallel request slots per model."
+        )),
+        // Reusing it on later starts is silent; `devcode doctor` shows the arrangement.
+        ParallelSlots::Side {
+            base_url,
+            slots,
+            started: true,
+        } => Some(format!(
+            "Started devcode's own Ollama server at {base_url} ({slots} parallel request slots per model); the one already running has no OLLAMA_NUM_PARALLEL and was left alone."
+        )),
+        ParallelSlots::Side { .. } => None,
+        ParallelSlots::NeedsRestart { want, how } => Some(format!(
+            "Ollama is serving one request per model at a time, so swarm workers will queue ({want} slots wanted): {how}. Set `ollama_num_parallel = 0` to silence this."
+        )),
+        ParallelSlots::Already(_) | ParallelSlots::Unmanaged | ParallelSlots::Unreachable => None,
+    }
+}
+
+/// Starts `ollama serve` (with the configured parallel slots) when nothing answers.
+/// Setup lists and tests models on the configured server; it never switches servers.
+async fn start_if_down(probe: &OllamaProvider, cfg: &DevcodeConfig) -> bool {
+    if probe.is_reachable().await {
+        return true;
+    }
+    !matches!(
+        probe
+            .ensure_server_with_parallel(cfg.ollama_num_parallel)
+            .await,
+        ParallelSlots::Unreachable
+    )
+}
+
 /// Ensures Ollama is up (spawning `ollama serve` if needed) and returns a
 /// provider handle plus the installed-model listing, which is an error when
 /// the server still cannot be reached.
@@ -112,7 +147,7 @@ async fn ensure_ollama(
         println!("  Ollama not reachable at {}.", cfg.ollama_base_url);
         if prompt_yes("Start `ollama serve` for you?", true)? {
             let sp = SpinnerTask::start("Starting `ollama serve`…");
-            let started = probe.ensure_server_running().await;
+            let started = start_if_down(&probe, cfg).await;
             sp.finish_clear();
             if started {
                 println!("  Ollama server started.");
@@ -806,7 +841,7 @@ pub async fn run_setup(opts: &SetupOptions) -> Result<DevcodeConfig> {
 
     let (ollama, listed) = if scripted || opts.list {
         let probe = OllamaProvider::new(&cfg.ollama_base_url, DEFAULT_MODEL, cfg.local_num_ctx);
-        probe.ensure_server_running().await;
+        start_if_down(&probe, &cfg).await;
         let listed = probe.list_installed_models().await;
         (probe, listed)
     } else {
