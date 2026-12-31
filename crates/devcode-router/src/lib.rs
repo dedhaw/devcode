@@ -27,6 +27,8 @@ use devcode_providers::{
 use devcode_tools::{is_verification_command, ToolExecutor};
 use serde::Deserialize;
 
+mod evidence;
+
 /// Background SageOx telemetry (`session log`, murmurs) must never hold a turn open.
 const OX_TELEMETRY_TIMEOUT: Duration = Duration::from_secs(15);
 /// SageOx calls whose result the turn needs (consult, redact, heartbeat).
@@ -673,8 +675,53 @@ impl HybridOrchestrator {
         prior_dialogue: &[Message],
         sink: &dyn EventSink,
     ) -> Result<(String, TokenUsage, bool)> {
+        self.run_scout_call(question, prior_dialogue, &ScoutCall::default(), sink)
+            .await
+    }
+
+    /// The Scout call swarm mode makes for its orchestrator: the short brief of
+    /// [`swarm_brief_request`] under a tighter step budget, then the current text of
+    /// the `path:line-line` targets the brief names, read from disk by devcode.
+    ///
+    /// `seed` is evidence the caller already holds (the failing command and its
+    /// output); it goes ahead of the question in the Scout's first message.
+    async fn run_swarm_scout(
+        &self,
+        task: &str,
+        seed: Option<&str>,
+        sink: &dyn EventSink,
+    ) -> Result<String> {
+        let seed = seed.map(str::trim).filter(|s| !s.is_empty());
+        let call = ScoutCall {
+            seed,
+            max_steps: Some(SWARM_SCOUT_MAX_STEPS),
+            synthesis_request: Some(SWARM_BRIEF_SHAPE),
+        };
+        let question = swarm_brief_request(task, seed.is_some());
+        let (mut brief, _, _) = self.run_scout_call(&question, &[], &call, sink).await?;
+        if let Some(windows) = brief_target_windows(&self.tools.repo_root, &brief) {
+            brief.push_str("\n\n");
+            brief.push_str(&windows);
+        }
+        Ok(brief)
+    }
+
+    /// The Scout loop behind every entry point; `call` holds what swarm mode changes.
+    async fn run_scout_call(
+        &self,
+        question: &str,
+        prior_dialogue: &[Message],
+        call: &ScoutCall<'_>,
+        sink: &dyn EventSink,
+    ) -> Result<(String, TokenUsage, bool)> {
         let sys = build_system_prompt(AgentRoleProfile::Scout, &self.prompt_ctx);
-        let mut enriched_q = question.to_string();
+        let mut enriched_q = match call.seed {
+            Some(seed) => format!(
+                "<already_run>\n{}\n</already_run>\n\n{question}",
+                clip_middle(seed, SCOUT_SEED_MAX_CHARS)
+            ),
+            None => question.to_string(),
+        };
         if let Some(targets) = self.repo_cache.match_relevant_targets(question, 5) {
             enriched_q.push_str(&format!(
                 "\n\n<relevant_cached_symbols>\n{targets}\n</relevant_cached_symbols>"
@@ -696,8 +743,14 @@ impl HybridOrchestrator {
         msgs.push(Message::user(enriched_q));
         let defs = ToolExecutor::scout_definitions();
         let mut total_usage = TokenUsage::default();
-        let max_steps = self.config.scout_max_steps.max(3);
+        let max_steps = call
+            .max_steps
+            .map_or(self.config.scout_max_steps, |cap| {
+                cap.min(self.config.scout_max_steps)
+            })
+            .max(3);
         let scout_think = self.config.research_think();
+        let mut asked_for_answer = false;
 
         let max_ctx_tokens = u64::try_from(self.config.local_num_ctx).unwrap_or(98_304);
         let compact_threshold = 36_000u64.min((max_ctx_tokens * 60) / 100);
@@ -826,9 +879,11 @@ impl HybridOrchestrator {
                 if !resp.content.trim().is_empty() {
                     return Ok((resp.content, total_usage, tracker.did_emit_content()));
                 }
-                msgs.push(Message::user(
-                    "Summarize your findings clearly and concisely.",
-                ));
+                msgs.push(Message::user(call.synthesis_request.map_or_else(
+                    || "Summarize your findings clearly and concisely.".to_string(),
+                    |shape| format!("Write the brief now. {shape}"),
+                )));
+                asked_for_answer = true;
                 break;
             }
 
@@ -875,6 +930,13 @@ impl HybridOrchestrator {
         }
 
         // Request final synthesis without tools if step cap reached
+        if let (Some(shape), false) = (call.synthesis_request, asked_for_answer) {
+            // Many tool outputs back, the format asked for in the first message has
+            // lost to the system prompt's long one unless it is repeated here.
+            msgs.push(Message::user(format!(
+                "[Exploration budget used: no more tool calls.] Write the brief now from what you have read. {shape}"
+            )));
+        }
         if estimate_history_tokens(&msgs) > compact_threshold {
             let (compacted, compacted_count) = compact_stale_tool_outputs(&msgs, 6);
             if compacted_count > 0 {
@@ -2399,17 +2461,13 @@ Respond ONLY with a valid JSON object matching this schema:\n\
     /// Evidence for the orchestrator without a model call: the files the repo cache
     /// matches to the task, inlined with line numbers. `None` when nothing matches.
     fn swarm_context_pack(&self, task: &str) -> Option<String> {
-        const MAX_FILE_LINES: usize = 400;
-        const MAX_PACK_CHARS: usize = 48_000;
+        const MAX_FILE_LINES: usize = SWARM_PACK_MAX_FILE_LINES;
+        const MAX_PACK_CHARS: usize = SWARM_PACK_MAX_CHARS;
         let targets = self.repo_cache.match_relevant_targets(task, 8)?;
         let mut pack = format!("Files matched to the task:\n{targets}\n");
         let mut inlined = 0usize;
         for line in targets.lines() {
-            let Some(path) = line
-                .trim_start()
-                .strip_prefix("- ")
-                .and_then(|rest| rest.split_whitespace().next())
-            else {
+            let Some(path) = target_line_path(line) else {
                 continue;
             };
             let Ok(text) = std::fs::read_to_string(self.tools.repo_root.join(path)) else {
@@ -2436,6 +2494,292 @@ Respond ONLY with a valid JSON object matching this schema:\n\
         (inlined > 0).then_some(pack)
     }
 
+    /// Evidence for a diagnosis task without a model call, built from the output of the
+    /// failing command devcode just ran: the failure excerpt, then the current text
+    /// around each place it points at, the failing tests and the functions they call,
+    /// and the small files involved. `None` when no failure site or test body could
+    /// be read from disk, which leaves the investigation to the Scout.
+    fn swarm_failure_pack(
+        &self,
+        task: &str,
+        cmd: &str,
+        failure: &evidence::FailureEvidence,
+    ) -> Option<String> {
+        let root = &self.tools.repo_root;
+        let mut files: Vec<EvidenceFile> = Vec::new();
+
+        for loc in failure.locations.iter().take(EVIDENCE_MAX_LOCATIONS) {
+            let Some(idx) = self
+                .resolve_failure_path(&loc.path, cmd)
+                .and_then(|rel| evidence_file_index(root, &mut files, &rel))
+            else {
+                continue;
+            };
+            let file = &mut files[idx];
+            let total = file.text.lines().count();
+            if let Some(line) = loc.line.filter(|line| (1..=total).contains(line)) {
+                file.windows.push((
+                    line.saturating_sub(EVIDENCE_WINDOW_PAD).max(1),
+                    (line + EVIDENCE_WINDOW_PAD).min(total),
+                ));
+                file.marks.push(format!("failure at line {line}"));
+            }
+        }
+
+        let tests = evidence::test_fn_candidates(failure);
+        let mut callees: Vec<String> = Vec::new();
+        for name in tests.iter().take(EVIDENCE_MAX_TESTS) {
+            let Some((idx, def_line)) = self.locate_fn(&mut files, name, true) else {
+                continue;
+            };
+            let file = &mut files[idx];
+            let lines: Vec<&str> = file.text.lines().collect();
+            let (start, end) = fn_body_range(&lines, def_line, EVIDENCE_MAX_BODY_LINES);
+            // Calls nearest above the failing line first: the value an assertion rejects
+            // was produced just before it. Calls after the failure never ran.
+            let failed_at = file
+                .windows
+                .iter()
+                .map(|&(lo, hi)| (lo + hi) / 2)
+                .filter(|line| (start..=end).contains(line))
+                .max()
+                .unwrap_or(end);
+            let order = (start..=failed_at).rev().chain(failed_at + 1..=end);
+            for n in order {
+                for callee in called_identifiers(&lines[n - 1..n]) {
+                    if !tests.contains(&callee) && !callees.contains(&callee) {
+                        callees.push(callee);
+                    }
+                }
+            }
+            file.windows.push((start, end));
+            file.marks.push(format!("test `{name}` at line {def_line}"));
+        }
+        // The bug is usually in what the failing test calls, not in the test, and often
+        // one call further down (`load` is fine, the helper it calls is not). `callees`
+        // is ordered nearest-to-the-failure first; each is followed at once by what it
+        // calls, so the chain behind the failing line wins the budget.
+        let mut queue: Vec<(String, bool)> = callees
+            .iter()
+            .rev()
+            .map(|name| (name.clone(), false))
+            .collect();
+        let mut seen: Vec<String> = Vec::new();
+        let mut bodies = 0usize;
+        while let Some((name, depth_two)) = queue.pop() {
+            if bodies == EVIDENCE_MAX_CALLEES {
+                break;
+            }
+            if seen.contains(&name) {
+                continue;
+            }
+            seen.push(name.clone());
+            let Some((idx, def_line)) = self.locate_fn(&mut files, &name, false) else {
+                continue;
+            };
+            let file = &mut files[idx];
+            let lines: Vec<&str> = file.text.lines().collect();
+            let window = fn_body_range(&lines, def_line, EVIDENCE_MAX_BODY_LINES);
+            if !depth_two {
+                let below = called_identifiers(&lines[window.0 - 1..window.1]);
+                for callee in below.into_iter().rev() {
+                    if !tests.contains(&callee) && !seen.contains(&callee) {
+                        queue.push((callee, true));
+                    }
+                }
+            }
+            file.windows.push(window);
+            file.marks.push(if depth_two {
+                format!("`{name}`, one call below a failing test, at line {def_line}")
+            } else {
+                format!("`{name}`, called by a failing test, at line {def_line}")
+            });
+            bodies += 1;
+        }
+
+        let mut pack = format!(
+            "Gathered by devcode, not by a model: it ran `{cmd}` just now and the command failed. Below are the failure output (progress noise removed) and the current text of the code it points at: the failure sites, the failing tests and the functions they call. Line numbers are the ones on disk now. The root cause is usually in the code under test, not in the test. Work out the root cause yourself from these lines and put the exact fix in the work order (the current text and what replaces it), so the worker only has to apply it. Only if the cause is not in the text shown, tell the worker which file and line window to read first. Use `{cmd}` as `final_verify`.\n\nTask: {task}\n\n$ {cmd}\n{}\n",
+            failure.excerpt.trim_end()
+        );
+        if !failure.failing_tests.is_empty() {
+            let shown: Vec<&str> = failure
+                .failing_tests
+                .iter()
+                .take(12)
+                .map(String::as_str)
+                .collect();
+            pack.push_str(&format!("\nFailing tests: {}\n", shown.join(", ")));
+        }
+        let marked: Vec<String> = files
+            .iter()
+            .filter(|file| !file.marks.is_empty())
+            .map(|file| format!("- {}: {}\n", file.path, file.marks.join("; ")))
+            .collect();
+        if !marked.is_empty() {
+            pack.push_str(&format!("\nWhere to look:\n{}", marked.concat()));
+        }
+
+        let mut grounded = false;
+        let mut left_out: Vec<String> = Vec::new();
+        for file in &files {
+            let total = file.text.lines().count();
+            let whole = (1..=EVIDENCE_WHOLE_FILE_LINES)
+                .contains(&total)
+                .then(|| whole_file_block(&file.path, &file.text))
+                .filter(|block| pack.len() + block.len() <= EVIDENCE_LEAN_CHARS);
+            let windows = window_blocks(&file.path, &file.text, &file.windows);
+            match [whole, windows]
+                .into_iter()
+                .flatten()
+                .find(|block| pack.len() + block.len() <= SWARM_PACK_MAX_CHARS)
+            {
+                Some(block) => {
+                    pack.push_str(&block);
+                    grounded = true;
+                }
+                None => left_out.push(format!("{} ({total} lines)", file.path)),
+            }
+        }
+        if !grounded {
+            return None;
+        }
+
+        // Files that define what the failing tests and the failure text name.
+        let query = evidence_query(task, failure, &tests, &callees);
+        let targets = if query.is_empty() {
+            None
+        } else {
+            self.repo_cache
+                .match_relevant_targets(&query, EVIDENCE_MAX_MATCHED_FILES)
+        };
+        for line in targets.as_deref().unwrap_or_default().lines() {
+            let Some(path) = target_line_path(line) else {
+                continue;
+            };
+            if files
+                .iter()
+                .any(|file| order_file_key(&file.path) == order_file_key(path))
+            {
+                continue;
+            }
+            let Some(text) = read_repo_text(root, path) else {
+                continue;
+            };
+            let total = text.lines().count();
+            let block = (1..=EVIDENCE_WHOLE_FILE_LINES)
+                .contains(&total)
+                .then(|| whole_file_block(path, &text))
+                .filter(|block| pack.len() + block.len() <= EVIDENCE_LEAN_CHARS);
+            match block {
+                Some(block) => pack.push_str(&block),
+                None => left_out.push(line.trim().trim_start_matches("- ").to_string()),
+            }
+        }
+        if !left_out.is_empty() {
+            pack.push_str(&format!(
+                "\nRelated, not inlined (tell the worker which window to read):\n- {}\n",
+                left_out.join("\n- ")
+            ));
+        }
+        Some(scrub_secrets(&pack).0)
+    }
+
+    /// The repo-relative file a path printed by a failing command means: as printed,
+    /// under a directory the command changed into, or the one cached file that ends
+    /// with it (Go prints bare file names).
+    fn resolve_failure_path(&self, printed: &str, cmd: &str) -> Option<String> {
+        let root = &self.tools.repo_root;
+        let rel = clean_order_file(root, printed);
+        if rel.is_empty() || rel.starts_with("..") {
+            return None;
+        }
+        if root.join(&rel).is_file() {
+            return Some(rel);
+        }
+        let dirs: Vec<&str> = cmd
+            .split("&&")
+            .filter_map(|part| part.trim().strip_prefix("cd "))
+            .map(|dir| dir.trim().trim_end_matches('/'))
+            .collect();
+        if !dirs.is_empty() {
+            let under = format!("{}/{rel}", dirs.join("/"));
+            if root.join(&under).is_file() {
+                return Some(under);
+            }
+        }
+        let suffix = format!("/{rel}");
+        let mut matches = self
+            .repo_cache
+            .files()
+            .keys()
+            .filter(|path| path.ends_with(&suffix));
+        match (matches.next(), matches.next()) {
+            (Some(only), None) => Some(only.clone()),
+            _ => None,
+        }
+    }
+
+    /// Where function `name` is defined, as an index into `files` (loading the file
+    /// when needed) and a 1-based line. Looks in the files already loaded, then in
+    /// the files whose cached symbols hold the name. `search` adds a bounded read of
+    /// the cached source files, for test functions the symbol cache does not index;
+    /// without it a name defined in several files is left alone.
+    fn locate_fn(
+        &self,
+        files: &mut Vec<EvidenceFile>,
+        name: &str,
+        search: bool,
+    ) -> Option<(usize, usize)> {
+        const MAX_SEARCH_FILES: usize = 600;
+        const MAX_SEARCH_BYTES: u64 = 6_000_000;
+        const MAX_FILE_BYTES: u64 = 400_000;
+
+        for (idx, file) in files.iter().enumerate() {
+            if let Some(line) = find_fn_definition(&file.text, name) {
+                return Some((idx, line));
+            }
+        }
+        let root = &self.tools.repo_root;
+        let cached = self.repo_cache.files();
+        let indexed: Vec<&String> = cached
+            .iter()
+            .filter(|(_, entry)| entry.symbols.iter().any(|sym| sym.name == name))
+            .map(|(path, _)| path)
+            .collect();
+        if search || indexed.len() == 1 {
+            for path in indexed {
+                let found = read_repo_text(root, path)
+                    .and_then(|text| find_fn_definition(&text, name))
+                    .and_then(|line| Some((evidence_file_index(root, files, path)?, line)));
+                if found.is_some() {
+                    return found;
+                }
+            }
+        }
+        if !search {
+            return None;
+        }
+        let mut bytes_left = MAX_SEARCH_BYTES;
+        for (path, entry) in cached
+            .iter()
+            .filter(|(path, entry)| entry.byte_len <= MAX_FILE_BYTES && has_source_extension(path))
+            .take(MAX_SEARCH_FILES)
+        {
+            if entry.byte_len > bytes_left {
+                break;
+            }
+            bytes_left -= entry.byte_len;
+            let Some(line) = std::fs::read_to_string(root.join(path))
+                .ok()
+                .and_then(|text| find_fn_definition(&text, name))
+            else {
+                continue;
+            };
+            return Some((evidence_file_index(root, files, path)?, line));
+        }
+        None
+    }
+
     async fn run_swarm_inner(&mut self, task: &str, sink: &dyn EventSink) -> SwarmRun {
         let mut run = SwarmRun::default();
         let mut timing: Vec<String> = Vec::new();
@@ -2447,32 +2791,75 @@ Respond ONLY with a valid JSON object matching this schema:\n\
         let _ = self.repo_cache.refresh_incremental();
 
         let phase = Instant::now();
-        let pack = if self.config.swarm_scout || needs_investigation(task) {
-            None
-        } else {
-            self.swarm_context_pack(task)
-        };
+        let mut seed: Option<String> = None;
+        // The command behind a direct evidence pack; fix rounds rebuild the pack from it.
+        let mut direct_cmd: Option<String> = None;
+        let mut source = "files the repo cache matched to the task".to_string();
+        let mut pack = None;
+        if !(self.config.swarm_scout || needs_investigation(task)) {
+            pack = self.swarm_context_pack(task);
+        } else if let Some(cmd) =
+            evidence::failing_command(task).filter(|_| self.config.swarm_direct_evidence)
+        {
+            sink.on_event(TurnEvent::PhaseStarted {
+                label: format!("Swarm: running `{cmd}` to see the failure"),
+            });
+            let outcome = self
+                .tools
+                .execute(&ToolCall {
+                    id: "swarm_evidence".to_string(),
+                    name: "bash".to_string(),
+                    arguments: serde_json::json!({ "command": cmd, "verify": true }),
+                })
+                .await;
+            if !outcome.is_verification_failure
+                && bash_outcome_succeeded(&outcome.output, outcome.is_error)
+            {
+                seed = Some(format!(
+                    "$ {cmd}\n(devcode ran this just now and it PASSED, so it does not show the failure the task describes.)\n{}",
+                    tail_chars(&outcome.output, 1_500)
+                ));
+                source = format!("the Scout (`{cmd}` passed when devcode ran it)");
+            } else {
+                let failure = evidence::parse_failure_in(
+                    &outcome.output,
+                    &self.tools.repo_root,
+                    EVIDENCE_EXCERPT_CHARS,
+                );
+                pack = self.swarm_failure_pack(task, &cmd, &failure);
+                if pack.is_some() {
+                    source =
+                        format!("devcode ran `{cmd}` and read the code it points at (no Scout)");
+                    direct_cmd = Some(cmd);
+                } else {
+                    seed = Some(format!("$ {cmd}\n{}", failure.excerpt));
+                    source = format!("the Scout, starting from the output of `{cmd}`");
+                }
+            }
+            timing.push(format!(
+                "{} {}s",
+                if pack.is_some() {
+                    "evidence"
+                } else {
+                    "command"
+                },
+                phase.elapsed().as_secs()
+            ));
+        }
         let evidence = match pack {
             Some(pack) => pack,
             None => {
                 sink.on_event(TurnEvent::PhaseStarted {
                     label: "Swarm: Scout gathering evidence for the orchestrator".to_string(),
                 });
+                if seed.is_none() {
+                    source = "the Scout".to_string();
+                }
+                let phase = Instant::now();
                 let quiet_sink = ThinkingOnlySink(sink);
                 let scout_tap = UsageTapSink::new(&quiet_sink);
                 let brief = self
-                    .run_scout_with_sink(
-                        &format!(
-                            "Produce an evidence brief for splitting this task into work orders: {task}\n\n\
-Return ONLY the Scout output format: ## Answer, ## Evidence, ## Callers / Dependents, ## Edit targets, ## Unknowns.\n\
-- For every file the task will touch: exact repo-relative path, symbol names and line windows.\n\
-- Quote the exact current text of each snippet that must change (verbatim, from files you actually read).\n\
-- List callers/dependents of each changed symbol and the tests that cover it (path + test name).\n\
-- State the build/test commands this project uses.\n\
-- Do not propose a design; only report evidence and unknowns."
-                        ),
-                        &scout_tap,
-                    )
+                    .run_swarm_scout(task, seed.as_deref(), &scout_tap)
                     .await;
                 scout_usage = scout_tap.total();
                 timing.push(format!("scout {}s", phase.elapsed().as_secs()));
@@ -2490,7 +2877,7 @@ Return ONLY the Scout output format: ## Answer, ## Evidence, ## Callers / Depend
         let max_rounds = self.config.swarm_max_rounds;
         let parallel = self.config.swarm_parallel.max(1);
         let worker_sys = build_system_prompt(AgentRoleProfile::Builder, &self.prompt_ctx);
-        let mut report = String::new();
+        let mut report = format!("Evidence: {source}.\n");
         let phase = Instant::now();
         let mut plan = self.plan_swarm(task, &evidence, None, &lead_tap).await;
         timing.push(format!("plan {}s", phase.elapsed().as_secs()));
@@ -2671,8 +3058,20 @@ Return ONLY the Scout output format: ## Answer, ## Evidence, ## Callers / Depend
             };
             // The files changed, so fix orders are written against what is on disk now.
             let _ = self.repo_cache.refresh_incremental();
-            let fresh = self
-                .swarm_context_pack(task)
+            // After a direct evidence pack, the failed final command is read the same way.
+            let reread = match (&direct_cmd, &cmd, &verify_failure) {
+                (Some(_), Some(cmd), Some(Some(output))) => {
+                    let failure = evidence::parse_failure_in(
+                        output,
+                        &self.tools.repo_root,
+                        EVIDENCE_EXCERPT_CHARS,
+                    );
+                    self.swarm_failure_pack(task, cmd, &failure)
+                }
+                _ => None,
+            };
+            let fresh = reread
+                .or_else(|| self.swarm_context_pack(task))
                 .unwrap_or_else(|| evidence.clone());
             let phase = Instant::now();
             plan = self
@@ -2753,8 +3152,14 @@ Return ONLY the Scout output format: ## Answer, ## Evidence, ## Callers / Depend
             (0usize, 0usize, 0usize, 0usize);
         let max_steps = self.config.swarm_worker_max_steps.max(4);
 
+        // A worker applies a written order. Long reasoning means the order was unclear or
+        // the model is circling, and either way the retry with thinking off is quicker.
+        let llm = self
+            .local
+            .clone()
+            .with_guards(Duration::ZERO, self.config.swarm_worker_max_thinking_chars);
         for _ in 0..max_steps {
-            let call = self.local.complete_streaming(
+            let call = llm.complete_streaming(
                 CompletionRequest {
                     messages: history.clone(),
                     tools: defs.clone(),
@@ -2917,9 +3322,16 @@ Return ONLY the Scout output format: ## Answer, ## Evidence, ## Callers / Depend
             ),
             None => "Split the task into work orders.".to_string(),
         };
+        // Only a pack devcode built itself gets the new heading; every other planning
+        // prompt stays word for word what it was.
+        let evidence_label = if scout_brief.starts_with(DIRECT_PACK_OPENING) {
+            "Evidence gathered before planning (trust only quoted, read lines)"
+        } else {
+            "Scout findings (evidence only - trust only quoted, read lines)"
+        };
         let prompt = format!(
             "You are the orchestrator of a swarm of small coding models. Task: {task}\n\n\
-Scout findings (evidence only - trust only quoted, read lines):\n{scout_brief}\n\n\
+{evidence_label}:\n{scout_brief}\n\n\
 {situation}\n\n\
 The workers are small models that need exact direction. Each one starts with an empty context and sees only its own work order. Up to {parallel} run at the same time when their `files` do not overlap. Rules:\n\
 - 1 to {max_orders} work orders; one worker edits one file or one tightly coupled change. Use a single order when the task is small. Two orders must not edit the same file.\n\
@@ -3275,7 +3687,8 @@ const fn think_one_above(level: ThinkLevel) -> ThinkLevel {
 }
 
 /// True when the task is to find out what is wrong, not to apply a known change.
-/// Planning such a task needs someone to read around first, so the Scout runs.
+/// Planning such a task needs the failure read first: from the command the task names
+/// when devcode can run it, else by the Scout.
 fn needs_investigation(task: &str) -> bool {
     let lower = task.to_ascii_lowercase();
     [
@@ -3595,6 +4008,605 @@ fn parse_swarm_plan(raw: &str, max_orders: usize) -> std::result::Result<SwarmPl
 const GUARD_RETRY_CORRECTION: &str = "[System correction: your previous step was cut off by the thinking/timeout guard. Do not reason at length. Emit the next tool call now (or the final answer if the work is done).]";
 const EMPTY_RESPONSE_CORRECTION: &str = "[System correction: your last step produced no tool call and no answer (it may have hit the output limit). Do not reason at length. If work remains, emit the next tool call now - for a large new file, `write_file` a short skeleton first and add the rest with `edit_file`. If the task is complete, reply with the final summary.]";
 const DEGRADED_SCOUT_PREFIX: &str = "Scout could not finish";
+
+/// Step limit for the Scout call swarm mode makes, against 16 for a user's own
+/// question. The brief only has to name edit targets (devcode attaches their text)
+/// and each step re-reads the whole growing transcript, so the measured 10-17 step
+/// hunts spent most of their time past the point where the targets were known.
+/// Eight leaves two batched reads, two searches and a few follow-up reads.
+const SWARM_SCOUT_MAX_STEPS: usize = 8;
+/// Command output handed to the Scout is cut to this, keeping both ends.
+const SCOUT_SEED_MAX_CHARS: usize = 8_000;
+const BRIEF_WINDOWS_HEADING: &str = "## Current text of the edit targets (read from disk by devcode after the Scout finished; `line | text` as read_file prints it)";
+
+/// The shape of the swarm brief; repeated when the Scout is made to answer.
+const SWARM_BRIEF_SHAPE: &str = "Reply in exactly this shape instead of the usual Scout sections, at most about 25 lines:\n\
+Root cause: <the root cause, or the facts the task needs, in 1-4 lines>\n\
+Edit targets:\n\
+- <repo-relative path>:<first line>-<last line> - <symbol> - <one line on what is wrong or must change>\n\
+Verify: <the build/test command that proves the task is done>\n\
+Unknown: <one line, only if something the task needs was not found; otherwise leave this line out>\n\
+Do not quote file contents: devcode attaches the current text of every `path:line-line` window you list, so exact line numbers matter and prose about the code does not.";
+
+/// How one Scout call departs from the standalone Scout a user's question gets.
+#[derive(Default)]
+struct ScoutCall<'a> {
+    /// Evidence the caller already holds, placed before the question.
+    seed: Option<&'a str>,
+    /// Step limit below `scout_max_steps`; never raises it.
+    max_steps: Option<usize>,
+    /// Answer format restated when the Scout must answer without tools.
+    synthesis_request: Option<&'a str>,
+}
+
+/// The question swarm mode puts to the Scout. `seeded` says the first message
+/// carries an `<already_run>` block with the failing command and its output.
+fn swarm_brief_request(task: &str, seeded: bool) -> String {
+    let already_run = if seeded {
+        "The command in <already_run> above was run in this repository a moment ago and that is its output. Do not run it again before reading: start from the files, lines and test names it reports.\n\n"
+    } else {
+        ""
+    };
+    format!(
+        "Find what the orchestrator needs to split this task into work orders: {task}\n\n\
+{already_run}{SWARM_BRIEF_SHAPE}\n\
+- Keep each window tight: the lines that must change plus the enclosing signature. Read windows, not whole files.\n\
+- List a caller or a test only if it must change too.\n\
+- Stop exploring as soon as you can name the targets. Do not propose a design."
+    )
+}
+
+/// A `path:line-line` reference found in a Scout brief.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BriefTarget {
+    path: String,
+    start: usize,
+    end: usize,
+}
+
+/// Finds the line windows a brief names: `path:10-40`, `path:10`, `path:10:5`,
+/// `path lines 10-40` and `path (line 12)`, through backticks, bullets and bold.
+/// Paths are returned as written; [`brief_target_windows`] checks them.
+fn parse_brief_targets(brief: &str) -> Vec<BriefTarget> {
+    let mut targets: Vec<BriefTarget> = Vec::new();
+    for line in brief.lines() {
+        let cleaned = line.replace(['`', '*'], " ");
+        let tokens: Vec<&str> = cleaned
+            .split_whitespace()
+            .map(|t| {
+                t.trim_matches(|c| {
+                    matches!(
+                        c,
+                        '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | ';'
+                    )
+                })
+            })
+            .filter(|t| !t.is_empty())
+            .collect();
+        for (i, raw) in tokens.iter().enumerate() {
+            let token = raw.trim_end_matches(['.', ':']);
+            let found = match token.split_once(':') {
+                Some((path, rest)) if is_path_like(path) => rest
+                    .split(':')
+                    .next()
+                    .and_then(parse_line_range)
+                    .or_else(|| worded_line_range(rest, &tokens[i + 1..]))
+                    .map(|range| (path, range)),
+                Some(_) => None,
+                None if is_path_like(token) => tokens
+                    .get(i + 1)
+                    .and_then(|word| worded_line_range(word, &tokens[i + 2..]))
+                    .map(|range| (token, range)),
+                None => None,
+            };
+            if let Some((path, (start, end))) = found {
+                let target = BriefTarget {
+                    path: path.to_string(),
+                    start,
+                    end,
+                };
+                if !targets.contains(&target) {
+                    targets.push(target);
+                }
+            }
+        }
+    }
+    targets
+}
+
+/// A token that can name a file: has a directory or an extension, and is not a URL
+/// or a number such as `1.5`.
+fn is_path_like(token: &str) -> bool {
+    !token.is_empty()
+        && !token.contains("//")
+        && (token.contains('/') || token.contains('.'))
+        && token.chars().any(char::is_alphabetic)
+        && token
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '+' | '@'))
+}
+
+/// `10-40`, `10`, `L10-L40`, `10..40` or `10–40` as an inclusive 1-indexed range.
+fn parse_line_range(text: &str) -> Option<(usize, usize)> {
+    let number = |part: &str| {
+        part.trim()
+            .trim_start_matches(['L', 'l'])
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+    };
+    let text = text.trim().trim_end_matches(['.', ':']);
+    let (first, last) = match text
+        .split_once("..")
+        .or_else(|| text.split_once(['-', '\u{2013}', '\u{2014}']))
+    {
+        Some((first, last)) => (number(first)?, number(last)?),
+        None => {
+            let only = number(text)?;
+            (only, only)
+        }
+    };
+    Some((first.min(last), first.max(last)))
+}
+
+/// The range after a `line`/`lines` word: `lines 10-40`, `line 12`, `lines 10 to 40`.
+fn worded_line_range(word: &str, after: &[&str]) -> Option<(usize, usize)> {
+    if !matches!(word.to_ascii_lowercase().as_str(), "line" | "lines") {
+        return None;
+    }
+    let (start, end) = parse_line_range(after.first()?)?;
+    let joined = matches!(
+        after.get(1).copied(),
+        Some("-" | "to" | "through" | "\u{2013}" | "\u{2014}")
+    );
+    match after.get(2).and_then(|last| parse_line_range(last)) {
+        Some((_, last)) if joined && start == end => Some((start.min(last), start.max(last))),
+        _ => Some((start, end)),
+    }
+}
+
+/// The current text of the windows a brief names, each widened a few lines and
+/// numbered like `read_file` output. Paths that leave the repo or do not exist are
+/// dropped; `None` when no window survives.
+fn brief_target_windows(repo_root: &std::path::Path, brief: &str) -> Option<String> {
+    const PAD_LINES: usize = 8;
+    const MAX_WINDOW_LINES: usize = 120;
+    const MAX_TOTAL_LINES: usize = 320;
+    const MAX_TOTAL_CHARS: usize = 24_000;
+    const MAX_LINE_CHARS: usize = 400;
+
+    let canonical_root = repo_root.canonicalize().ok()?;
+    // Per file, in the order the brief first names it: the widened windows.
+    let mut files: Vec<(String, Vec<(usize, usize)>)> = Vec::new();
+    for target in parse_brief_targets(brief) {
+        let rel = clean_order_file(repo_root, &target.path);
+        let window = (
+            target.start.saturating_sub(PAD_LINES).max(1),
+            target.end.saturating_add(PAD_LINES),
+        );
+        match files
+            .iter_mut()
+            .find(|(path, _)| order_file_key(path) == order_file_key(&rel))
+        {
+            Some((_, windows)) => windows.push(window),
+            None => files.push((rel, vec![window])),
+        }
+    }
+
+    let mut out = String::new();
+    let mut lines_left = MAX_TOTAL_LINES;
+    let mut skipped: Vec<String> = Vec::new();
+    for (rel, mut windows) in files {
+        let inside = canonical_root
+            .join(&rel)
+            .canonicalize()
+            .ok()
+            .filter(|path| path.starts_with(&canonical_root) && path.is_file());
+        let Some(text) = inside.and_then(|path| std::fs::read_to_string(path).ok()) else {
+            continue;
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        windows.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (start, end) in windows {
+            let end = end.min(lines.len());
+            if start > end {
+                continue;
+            }
+            match merged.last_mut() {
+                Some(last) if start <= last.1 + 1 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+        for (start, end) in merged {
+            if lines_left == 0 || out.len() >= MAX_TOTAL_CHARS {
+                skipped.push(format!("{rel}:{start}-{end}"));
+                continue;
+            }
+            let shown_end = end.min(start + MAX_WINDOW_LINES.min(lines_left) - 1);
+            out.push_str(&format!(
+                "\n=== {rel} lines {start}-{shown_end} (of {}) ===\n",
+                lines.len()
+            ));
+            for (idx, line) in lines[start - 1..shown_end].iter().enumerate() {
+                if line.chars().nth(MAX_LINE_CHARS).is_some() {
+                    let shown: String = line.chars().take(MAX_LINE_CHARS).collect();
+                    out.push_str(&format!(
+                        "{:>4} | {shown}...[line truncated]\n",
+                        start + idx
+                    ));
+                } else {
+                    out.push_str(&format!("{:>4} | {line}\n", start + idx));
+                }
+            }
+            lines_left -= shown_end + 1 - start;
+            if shown_end < end {
+                out.push_str(&format!(
+                    "... (lines {}-{end} not shown; tell the worker to read them)\n",
+                    shown_end + 1
+                ));
+            }
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    if !skipped.is_empty() {
+        out.push_str(&format!(
+            "\nNot attached (size budget), tell the worker to read first: {}\n",
+            skipped.join(", ")
+        ));
+    }
+    let (out, _) = scrub_secrets(&out);
+    Some(format!("{BRIEF_WINDOWS_HEADING}\n{out}"))
+}
+
+/// Caps of an evidence pack inlined for the orchestrator: lines shown per file, and
+/// the size of the whole pack.
+const SWARM_PACK_MAX_FILE_LINES: usize = 400;
+const SWARM_PACK_MAX_CHARS: usize = 48_000;
+/// Limits of the pack built from a failing command's output.
+/// How a pack built from a failing command's output begins.
+const DIRECT_PACK_OPENING: &str = "Gathered by devcode, not by a model";
+const EVIDENCE_EXCERPT_CHARS: usize = 6_000;
+const EVIDENCE_MAX_LOCATIONS: usize = 6;
+const EVIDENCE_WINDOW_PAD: usize = 12;
+const EVIDENCE_MAX_TESTS: usize = 4;
+const EVIDENCE_MAX_CALLEES: usize = 6;
+/// Past this size nothing optional (whole files, matched files) is added: an orchestrator
+/// whose runner has no prompt cache reads every token of the pack before it writes.
+const EVIDENCE_LEAN_CHARS: usize = 14_000;
+/// A file this short is shown whole instead of as windows.
+const EVIDENCE_WHOLE_FILE_LINES: usize = 150;
+const EVIDENCE_MAX_BODY_LINES: usize = 80;
+const EVIDENCE_MAX_MATCHED_FILES: usize = 4;
+
+/// One file of a failure evidence pack: its text and the line windows worth showing.
+struct EvidenceFile {
+    path: String,
+    text: String,
+    /// 1-based inclusive ranges, unsorted and possibly overlapping.
+    windows: Vec<(usize, usize)>,
+    /// Why the file is here, for the pack's "Where to look" list.
+    marks: Vec<String>,
+}
+
+/// The path of a `- path (...)` line of `RepoCache::match_relevant_targets`.
+fn target_line_path(line: &str) -> Option<&str> {
+    line.trim_start()
+        .strip_prefix("- ")
+        .and_then(|rest| rest.split_whitespace().next())
+}
+
+/// A text file inside the repo (symlinks that leave it are refused), up to 2 MB.
+fn read_repo_text(repo_root: &std::path::Path, rel: &str) -> Option<String> {
+    const MAX_BYTES: u64 = 2_000_000;
+    let root = repo_root.canonicalize().ok()?;
+    let path = root.join(rel).canonicalize().ok()?;
+    let meta = path.metadata().ok()?;
+    if !path.starts_with(&root) || !meta.is_file() || meta.len() > MAX_BYTES {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+/// Index of `rel` in `files`, reading it from disk the first time it is named.
+fn evidence_file_index(
+    repo_root: &std::path::Path,
+    files: &mut Vec<EvidenceFile>,
+    rel: &str,
+) -> Option<usize> {
+    let key = order_file_key(rel);
+    if let Some(idx) = files
+        .iter()
+        .position(|file| order_file_key(&file.path) == key)
+    {
+        return Some(idx);
+    }
+    let text = read_repo_text(repo_root, rel)?;
+    files.push(EvidenceFile {
+        path: rel.to_string(),
+        text,
+        windows: Vec::new(),
+        marks: Vec::new(),
+    });
+    Some(files.len() - 1)
+}
+
+fn has_source_extension(path: &str) -> bool {
+    const EXTENSIONS: &[&str] = &[
+        "rs", "py", "go", "js", "jsx", "ts", "tsx", "mjs", "cjs", "java", "kt", "swift", "rb",
+        "php", "c", "h", "cc", "cpp", "hpp", "cs", "scala",
+    ];
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// The 1-based line where function `name` is defined (`fn`, `def`, `func`, `function`).
+fn find_fn_definition(text: &str, name: &str) -> Option<usize> {
+    text.lines()
+        .position(|line| {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with('*') {
+                return false;
+            }
+            ["fn ", "def ", "func ", "function "].iter().any(|keyword| {
+                line.match_indices(keyword).any(|(at, _)| {
+                    !line[..at].chars().next_back().is_some_and(is_ident_char)
+                        && line[at + keyword.len()..]
+                            .strip_prefix(name)
+                            .is_some_and(|rest| !rest.chars().next().is_some_and(is_ident_char))
+                })
+            })
+        })
+        .map(|idx| idx + 1)
+}
+
+/// The 1-based inclusive lines of the function defined at `def_line`: its attributes or
+/// decorators, then the body by braces (by indentation for Python), at most `max_lines`
+/// from the definition. Braces inside string literals are counted too, so the end is a
+/// good guess, not a parse.
+fn fn_body_range(lines: &[&str], def_line: usize, max_lines: usize) -> (usize, usize) {
+    if lines.is_empty() {
+        return (1, 1);
+    }
+    let def = def_line.clamp(1, lines.len()) - 1;
+    let mut start = def;
+    while start > 0 {
+        let above = lines[start - 1].trim_start();
+        if above.starts_with("#[") || above.starts_with('@') || above.starts_with("///") {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let limit = def.saturating_add(max_lines.max(1)).min(lines.len());
+    let head = lines[def].trim_start();
+    let mut end = def;
+    if head.starts_with("def ") || head.starts_with("async def ") {
+        let base = indent(lines[def]);
+        for (idx, line) in lines.iter().enumerate().take(limit).skip(def + 1) {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if indent(line) <= base {
+                break;
+            }
+            end = idx;
+        }
+    } else {
+        let mut depth = 0i32;
+        let mut opened = false;
+        for (idx, line) in lines.iter().enumerate().take(limit).skip(def) {
+            end = idx;
+            for c in line.chars() {
+                match c {
+                    '{' => {
+                        depth += 1;
+                        opened = true;
+                    }
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+            }
+            // Closed, or a declaration without a body.
+            if (opened && depth <= 0) || (!opened && line.trim_end().ends_with(';')) {
+                break;
+            }
+        }
+    }
+    (start + 1, end + 1)
+}
+
+/// Names called in `lines` (`name(`, `path::name(`, `value.name(`), in order, without
+/// macros, keywords and the standard helpers every test uses.
+fn called_identifiers(lines: &[&str]) -> Vec<String> {
+    const COMMON: &[&str] = &[
+        "if",
+        "for",
+        "while",
+        "match",
+        "return",
+        "fn",
+        "def",
+        "func",
+        "function",
+        "self",
+        "super",
+        "Some",
+        "None",
+        "Ok",
+        "Err",
+        "String",
+        "Vec",
+        "Box",
+        "new",
+        "default",
+        "from",
+        "into",
+        "clone",
+        "unwrap",
+        "unwrap_or",
+        "unwrap_err",
+        "expect",
+        "expect_err",
+        "iter",
+        "iter_mut",
+        "map",
+        "and_then",
+        "collect",
+        "to_string",
+        "to_owned",
+        "to_vec",
+        "as_str",
+        "as_ref",
+        "len",
+        "push",
+        "join",
+        "get",
+        "insert",
+        "format",
+        "contains",
+        "is_empty",
+        "is_some",
+        "is_none",
+        "is_ok",
+        "is_err",
+        "assert",
+        "assertEqual",
+        "assertTrue",
+        "assertFalse",
+        "print",
+        "str",
+        "int",
+        "list",
+        "dict",
+        "range",
+        "describe",
+        "test",
+        "toBe",
+        "toEqual",
+        "require",
+    ];
+    let mut names: Vec<String> = Vec::new();
+    for line in lines {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut rest = *line;
+        while let Some(open) = rest.find('(') {
+            let before = &rest[..open];
+            let start = before
+                .char_indices()
+                .rev()
+                .take_while(|(_, c)| is_ident_char(*c))
+                .last()
+                .map_or(before.len(), |(at, _)| at);
+            let name = &before[start..];
+            if name.len() >= 3
+                && !name.starts_with(|c: char| c.is_ascii_digit())
+                && !COMMON.contains(&name)
+                && !names.iter().any(|known| known == name)
+            {
+                names.push(name.to_string());
+            }
+            rest = &rest[open + 1..];
+        }
+    }
+    names
+}
+
+/// Search terms for the repo cache: the failing tests, what they call, and the
+/// code-shaped identifiers (`snake_case`, `camelCase`) of the task and the failure text.
+fn evidence_query(
+    task: &str,
+    failure: &evidence::FailureEvidence,
+    tests: &[String],
+    callees: &[String],
+) -> String {
+    const MAX_TERMS: usize = 16;
+    let mut terms: Vec<&str> = Vec::new();
+    let prose = [task, failure.excerpt.as_str()];
+    let from_prose = prose.iter().flat_map(|text| {
+        text.split(|c: char| !is_ident_char(c)).filter(|word| {
+            let camel = word
+                .as_bytes()
+                .windows(2)
+                .any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase());
+            word.len() >= 5
+                && (word.trim_matches('_').contains('_') || camel)
+                && !matches!(*word, "exit_code" | "RUST_BACKTRACE")
+        })
+    });
+    for term in tests
+        .iter()
+        .chain(callees)
+        .map(String::as_str)
+        .chain(from_prose)
+    {
+        if terms.len() == MAX_TERMS {
+            break;
+        }
+        if !terms.contains(&term) {
+            terms.push(term);
+        }
+    }
+    terms.join(" ")
+}
+
+/// A whole file, numbered like `read_file` output.
+fn whole_file_block(path: &str, text: &str) -> String {
+    let total = text.lines().count();
+    let (_, _, body) = evidence::excerpt_around(text, 1, 0, total);
+    format!("\n=== {path} ({total} lines) ===\n{body}")
+}
+
+/// The given 1-based windows of a file, merged where they touch and numbered like
+/// `read_file` output. `None` when there is nothing to show.
+fn window_blocks(path: &str, text: &str, windows: &[(usize, usize)]) -> Option<String> {
+    let total = text.lines().count();
+    let mut sorted: Vec<(usize, usize)> = windows
+        .iter()
+        .map(|&(start, end)| (start.max(1), end.min(total)))
+        .filter(|(start, end)| start <= end)
+        .collect();
+    sorted.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in sorted {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 + 1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    let mut out = String::new();
+    for (start, end) in merged {
+        let (first, last, body) = evidence::excerpt_around(text, start, 0, end - start);
+        out.push_str(&format!(
+            "\n=== {path} lines {first}-{last} (of {total}) ===\n{body}"
+        ));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// `text` cut to about `max_chars`, dropping the middle.
+fn clip_middle(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max_chars / 3).collect();
+    let tail: String = text
+        .chars()
+        .skip(total - (max_chars - max_chars / 3))
+        .collect();
+    format!("{head}\n... [{} chars cut] ...\n{tail}", total - max_chars)
+}
 
 /// Per-turn record of tool calls for duplicate detection. A call is a duplicate only
 /// while nothing has been mutated (edit, write, state-changing shell command) since its
@@ -5496,6 +6508,266 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[test]
+    fn brief_targets_are_parsed_from_the_spellings_models_use() {
+        let target = |path: &str, start, end| BriefTarget {
+            path: path.to_string(),
+            start,
+            end,
+        };
+        let brief =
+            "Root cause: `parse` drops the last byte (see https://example.com/a.rs:9 and v1.5).\n\
+Edit targets:\n\
+- `crates/core/src/a.rs:10-40` - parse - off by one\n\
+- **src/b.rs:7** - limit - wrong constant\n\
+* `src/c.rs` lines 3-9: rename\n\
+1. src/d.rs (line 12) - helper\n\
+- ./src/e.rs:88:13 - panics here\n\
+- src/f.rs: lines 20 to 25 - caller\n\
+- `src/g.rs:L5-L8`, src/h.rs:30\u{2013}32.\n\
+- crates/core/src/a.rs:10-40 again\n\
+Verify: cargo test -p core";
+        assert_eq!(
+            parse_brief_targets(brief),
+            vec![
+                target("crates/core/src/a.rs", 10, 40),
+                target("src/b.rs", 7, 7),
+                target("src/c.rs", 3, 9),
+                target("src/d.rs", 12, 12),
+                target("./src/e.rs", 88, 88),
+                target("src/f.rs", 20, 25),
+                target("src/g.rs", 5, 8),
+                target("src/h.rs", 30, 32),
+            ]
+        );
+        assert!(parse_brief_targets("Verify: cargo test -p core, e.g. 3 lines").is_empty());
+    }
+
+    #[test]
+    fn brief_windows_attach_numbered_text_from_inside_the_repo_only() {
+        let root = std::env::temp_dir().join(format!("devcode-brief-win-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let numbered = |n: usize| (1..=n).map(|i| format!("line {i}\n")).collect::<String>();
+        std::fs::write(repo.join("src/a.rs"), numbered(60)).unwrap();
+        std::fs::write(repo.join("src/big.rs"), numbered(900)).unwrap();
+        std::fs::write(root.join("outside.rs"), numbered(20)).unwrap();
+
+        let brief = format!(
+            "Edit targets:\n- src/a.rs:20-22 - f - wrong\n- `./src/a.rs` lines 28-30: caller\n\
+- src/a.rs:58 - tail\n- ../outside.rs:1-5 - escape\n- {}:2 - absolute escape\n- src/missing.rs:1-9 - gone",
+            root.join("outside.rs").display()
+        );
+        let text = brief_target_windows(&repo, &brief).unwrap();
+        assert!(text.starts_with(BRIEF_WINDOWS_HEADING), "{text}");
+        // Two nearby targets, each widened by 8 lines, are one window.
+        assert!(
+            text.contains("=== src/a.rs lines 12-38 (of 60) ===\n  12 | line 12\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "  38 | line 38\n\n=== src/a.rs lines 50-60 (of 60) ===\n  50 | line 50\n"
+            ),
+            "{text}"
+        );
+        assert!(text.trim_end().ends_with("  60 | line 60"), "{text}");
+        assert!(
+            !text.contains("outside.rs") && !text.contains("missing.rs"),
+            "{text}"
+        );
+
+        // One oversized window is clipped, and the total stays under its budget.
+        std::fs::write(repo.join("src/c.rs"), numbered(20)).unwrap();
+        let wide = brief_target_windows(
+            &repo,
+            "src/big.rs:100-400\nsrc/big.rs:500-800\nsrc/big.rs:850-900\nsrc/a.rs:1-60\nsrc/c.rs:1-3",
+        )
+        .unwrap();
+        assert!(
+            wide.contains("=== src/big.rs lines 92-211 (of 900) ==="),
+            "{wide}"
+        );
+        assert!(
+            wide.contains("... (lines 212-408 not shown; tell the worker to read them)"),
+            "{wide}"
+        );
+        assert!(
+            wide.contains("=== src/a.rs lines 1-21 (of 60) ==="),
+            "{wide}"
+        );
+        let attached = wide.lines().filter(|l| l.contains(" | line ")).count();
+        assert_eq!(attached, 320, "{wide}");
+        assert!(
+            wide.contains(
+                "Not attached (size budget), tell the worker to read first: src/c.rs:1-11"
+            ),
+            "{wide}"
+        );
+
+        assert!(brief_target_windows(&repo, "Root cause: nothing names a file.").is_none());
+        assert!(brief_target_windows(&repo, "- ../outside.rs:1-5").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn swarm_brief_request_is_short_and_says_when_the_command_already_ran() {
+        let plain = swarm_brief_request("fix the failing test", false);
+        assert!(plain.contains("fix the failing test"));
+        assert!(plain.contains("Do not quote file contents"));
+        assert!(plain.contains("<repo-relative path>:<first line>-<last line>"));
+        assert!(!plain.contains("already_run") && !plain.contains("## Evidence"));
+        let seeded = swarm_brief_request("fix the failing test", true);
+        assert!(seeded.contains("Do not run it again before reading"));
+
+        let long = format!("{}{}", "a".repeat(6_000), "z".repeat(6_000));
+        let clipped = clip_middle(&long, 8_000);
+        assert!(clipped.starts_with("aaa") && clipped.ends_with("zzz"));
+        assert!(clipped.contains("[4000 chars cut]"));
+        assert_eq!(clip_middle("short", 8_000), "short");
+    }
+
+    /// The text of every message in a recorded `/api/chat` request, in order.
+    fn request_messages(raw: &str) -> Vec<(String, String)> {
+        let body = raw.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+        let json: serde_json::Value = serde_json::from_str(body).unwrap();
+        json["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                (
+                    m["role"].as_str().unwrap_or_default().to_string(),
+                    m["content"].as_str().unwrap_or_default().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn swarm_scout_is_seeded_and_gets_the_target_text_attached() {
+        let (url, served, requests) = serve_recording_fake_ollama(vec![
+            ollama_tool_call(
+                "read_file",
+                serde_json::json!({"path": "src/lib.rs", "start_line": 1, "end_line": 30}),
+            ),
+            ollama_reply(serde_json::json!({
+                "role": "assistant",
+                "content": "Root cause: `limit` is off by one.\nEdit targets:\n- src/lib.rs:12-13 - limit - returns 9, must return 10\nVerify: cargo test"
+            })),
+        ])
+        .await;
+        let (orch, tmp) = orchestrator_against(&url, "swarm-scout-seed").await;
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        let source: String = (1..=30).map(|i| format!("// row {i}\n")).collect();
+        std::fs::write(tmp.join("src/lib.rs"), source).unwrap();
+
+        let brief = orch
+            .run_swarm_scout(
+                "the tests fail, fix them",
+                Some("$ cargo test\nthread 'limit_is_ten' panicked at src/lib.rs:12:5"),
+                &NoopEventSink,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(served.load(Ordering::SeqCst), 2);
+        assert!(
+            brief.starts_with("Root cause: `limit` is off by one."),
+            "{brief}"
+        );
+        assert!(brief.contains(BRIEF_WINDOWS_HEADING), "{brief}");
+        assert!(
+            brief.contains("=== src/lib.rs lines 4-21 (of 30) ===\n   4 | // row 4\n"),
+            "{brief}"
+        );
+
+        let first = request_messages(&requests.lock().unwrap()[0]);
+        let (role, question) = first.last().unwrap();
+        assert_eq!(role, "user");
+        let seed_at = question.find("<already_run>\n$ cargo test").unwrap();
+        let task_at = question.find("the tests fail, fix them").unwrap();
+        assert!(seed_at < task_at, "{question}");
+        assert!(
+            question.contains("Do not run it again before reading"),
+            "{question}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn scout_step_limit_forces_the_short_brief_and_leaves_the_standalone_scout_alone() {
+        let read = |start: usize| {
+            ollama_tool_call(
+                "read_file",
+                serde_json::json!({"path": "a.txt", "start_line": start, "end_line": start}),
+            )
+        };
+        let answer = || {
+            ollama_reply(serde_json::json!({"role": "assistant", "content": "Root cause: found."}))
+        };
+        let (url, served, requests) = serve_recording_fake_ollama(vec![
+            read(1),
+            read(2),
+            read(3),
+            answer(),
+            // Standalone Scout: same script, no limit reached, no brief wording.
+            read(1),
+            answer(),
+        ])
+        .await;
+        let (orch, tmp) = orchestrator_against(&url, "scout-steps").await;
+        std::fs::write(tmp.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+
+        let call = ScoutCall {
+            seed: None,
+            max_steps: Some(3),
+            synthesis_request: Some(SWARM_BRIEF_SHAPE),
+        };
+        let (brief, _, _) = orch
+            .run_scout_call(
+                &swarm_brief_request("why", false),
+                &[],
+                &call,
+                &NoopEventSink,
+            )
+            .await
+            .unwrap();
+        assert_eq!(brief, "Root cause: found.");
+        assert_eq!(served.load(Ordering::SeqCst), 4);
+        {
+            let seen = requests.lock().unwrap();
+            let forced: serde_json::Value =
+                serde_json::from_str(seen[3].split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert!(
+                forced["tools"].as_array().is_none_or(Vec::is_empty),
+                "{forced}"
+            );
+            let (role, last) = request_messages(&seen[3]).pop().unwrap();
+            assert_eq!(role, "user");
+            assert!(last.contains("no more tool calls"), "{last}");
+            assert!(last.contains("Do not quote file contents"), "{last}");
+        }
+
+        let plain = orch.run_scout("where is a.txt read?").await.unwrap();
+        assert_eq!(plain, "Root cause: found.");
+        let seen = requests.lock().unwrap();
+        let (_, question) = request_messages(&seen[4])
+            .into_iter()
+            .find(|(role, _)| role == "user")
+            .unwrap();
+        assert!(question.starts_with("where is a.txt read?"), "{question}");
+        assert!(
+            !question.contains("already_run") && !question.contains("Edit targets:"),
+            "{question}"
+        );
+        assert!(SWARM_SCOUT_MAX_STEPS < DevcodeConfig::default().scout_max_steps);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     fn swarm_plan_reply(plan: serde_json::Value) -> (u16, String) {
         ollama_reply(serde_json::json!({"role": "assistant", "content": plan.to_string()}))
     }
@@ -5883,6 +7155,273 @@ mod tests {
         assert_eq!(report.usage.generation_ms, 2_000);
         assert_eq!(report.usage.prompt_ms, 4_000);
         assert_eq!(events.total(), report.usage);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn evidence_helpers_find_test_bodies_and_what_they_call() {
+        let rust = "pub fn limit() -> usize {\n    9\n}\n\n// fn limit_is_ten is below\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn limit_is_ten() {\n        let got = limit();\n        assert_eq!(got, 10, \"{}\", describe_limit(got).to_string());\n    }\n\n    fn limit_is_ten_helper();\n}\n";
+        let lines: Vec<&str> = rust.lines().collect();
+        assert_eq!(find_fn_definition(rust, "limit"), Some(1));
+        assert_eq!(find_fn_definition(rust, "limit_is_ten"), Some(11));
+        assert_eq!(find_fn_definition(rust, "limit_is"), None);
+        // The attribute comes along; the body ends at its closing brace.
+        assert_eq!(fn_body_range(&lines, 11, 80), (10, 14));
+        assert_eq!(fn_body_range(&lines, 11, 2), (10, 12));
+        assert_eq!(fn_body_range(&lines, 16, 80), (16, 16));
+        assert_eq!(
+            called_identifiers(&lines[9..14]),
+            vec!["limit_is_ten", "limit", "describe_limit"]
+        );
+
+        let python = "import pytest\n\n@pytest.mark.slow\ndef test_total():\n    assert total([1]) == 1\n\n    # still inside\n    check()\n\ndef other():\n    pass\n";
+        let lines: Vec<&str> = python.lines().collect();
+        assert_eq!(find_fn_definition(python, "test_total"), Some(4));
+        assert_eq!(fn_body_range(&lines, 4, 80), (3, 8));
+
+        let failure = evidence::FailureEvidence {
+            excerpt: "exit_code: 101\nthread 'tests::limit_is_ten' panicked at src/calc.rs:5:9:\nparseConfig returned max_rows = 9".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            evidence_query(
+                "`cargo test` is failing in read_limit, find the bug",
+                &failure,
+                &["limit_is_ten".to_string()],
+                &["limit".to_string()],
+            ),
+            "limit_is_ten limit read_limit parseConfig max_rows"
+        );
+
+        let text: String = (1..=30).map(|i| format!("row {i}\n")).collect();
+        assert_eq!(
+            window_blocks("a.rs", &text, &[(20, 22), (3, 4), (5, 6), (29, 99)]).unwrap(),
+            "\n=== a.rs lines 3-6 (of 30) ===\n   3 | row 3\n   4 | row 4\n   5 | row 5\n   6 | row 6\n\n=== a.rs lines 20-22 (of 30) ===\n  20 | row 20\n  21 | row 21\n  22 | row 22\n\n=== a.rs lines 29-30 (of 30) ===\n  29 | row 29\n  30 | row 30\n"
+        );
+        assert_eq!(window_blocks("a.rs", &text, &[]), None);
+        assert_eq!(
+            target_line_path("- src/a.rs (12L — L3 fn x)"),
+            Some("src/a.rs")
+        );
+    }
+
+    /// An executable `name` in `dir` that prints `output` and exits with `code`. A
+    /// child process writes it, so no thread of this test binary ever holds the file
+    /// open for writing while another one forks (which fails an exec with ETXTBSY).
+    #[cfg(unix)]
+    fn write_fake_command(dir: &std::path::Path, name: &str, output: &str, code: i32) {
+        std::fs::write(dir.join(format!("{name}.out")), output).unwrap();
+        let body = format!("#!/bin/sh\ntouch {name}.ran\ncat {name}.out\nexit {code}\n");
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("printf '%s' \"$1\" > \"$2\" && chmod +x \"$2\"")
+            .arg("sh")
+            .arg(body)
+            .arg(dir.join(name))
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    /// A 500-line file whose only test fails at line 495, in the shape cargo prints it.
+    #[cfg(unix)]
+    fn write_failing_calc_repo(tmp: &std::path::Path) -> &'static str {
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        let mut source = String::from("pub fn limit() -> usize {\n    9\n}\n");
+        for row in 4..=489 {
+            source.push_str(&format!("// filler row {row}\n"));
+        }
+        source.push_str("#[cfg(test)]\nmod tests {\n    #[test]\n    fn limit_is_ten() {\n        let got = super::limit();\n        assert_eq!(got, 10);\n    }\n}\n// tail 498\n// tail 499\n// tail 500\n");
+        assert_eq!(source.lines().count(), 500);
+        std::fs::write(tmp.join("src/calc.rs"), source).unwrap();
+        "running 1 test\ntest tests::limit_is_ten ... FAILED\n\nfailures:\n\n---- tests::limit_is_ten stdout ----\nthread 'tests::limit_is_ten' panicked at src/calc.rs:495:9:\nassertion `left == right` failed\n  left: 9\n right: 10\n\nfailures:\n    tests::limit_is_ten\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n"
+    }
+
+    fn swarm_plan_and_idle_worker() -> Vec<(u16, String)> {
+        vec![
+            ollama_reply(
+                serde_json::json!({"role": "assistant", "content": serde_json::json!({
+                "summary": "limit returns 9",
+                "work_orders": [{"title": "fix limit", "files": ["src/calc.rs"], "instructions": "return 10"}]
+            }).to_string()}),
+            ),
+            ollama_reply(
+                serde_json::json!({"role": "assistant", "content": "Nothing to change.\nNo check needed."}),
+            ),
+        ]
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn swarm_bug_hunt_reads_the_failure_itself_and_skips_the_scout() {
+        let (url, served, requests) =
+            serve_recording_fake_ollama(swarm_plan_and_idle_worker()).await;
+        let (mut orch, tmp) = orchestrator_against(&url, "swarm-direct").await;
+        let output = write_failing_calc_repo(&tmp);
+        write_fake_command(&tmp, "pytest", output, 101);
+
+        let report = orch
+            .run_turn("/swarm `./pytest` is failing, find the bug and fix it")
+            .await
+            .unwrap();
+
+        // The orchestrator and one worker: no research-model call.
+        assert_eq!(served.load(Ordering::SeqCst), 2, "{}", report.answer);
+        let requests = requests.lock().unwrap();
+        let (_, plan_prompt) = request_messages(&requests[0]).pop().unwrap();
+        assert!(
+            plan_prompt.contains("You are the orchestrator"),
+            "{plan_prompt}"
+        );
+        assert!(
+            plan_prompt.contains("Gathered by devcode, not by a model: it ran `./pytest`"),
+            "{plan_prompt}"
+        );
+        assert!(
+            plan_prompt.contains("$ ./pytest\n")
+                && plan_prompt.contains("panicked at src/calc.rs:495:9:"),
+            "{plan_prompt}"
+        );
+        assert!(!plan_prompt.contains("running 1 test"), "{plan_prompt}");
+        assert!(
+            plan_prompt.contains("- src/calc.rs: failure at line 495; test `limit_is_ten` at line 493; `limit`, called by a failing test, at line 1"),
+            "{plan_prompt}"
+        );
+        // The function under test, then the failure site merged with the test body.
+        assert!(
+            plan_prompt.contains("=== src/calc.rs lines 1-3 (of 500) ===\n   1 | pub fn limit() -> usize {\n   2 |     9\n"),
+            "{plan_prompt}"
+        );
+        assert!(
+            plan_prompt
+                .contains("=== src/calc.rs lines 483-500 (of 500) ===\n 483 | // filler row 483\n"),
+            "{plan_prompt}"
+        );
+        assert!(
+            plan_prompt.contains(" 495 |         assert_eq!(got, 10);\n"),
+            "{plan_prompt}"
+        );
+        assert!(!plan_prompt.contains("// filler row 200"), "{plan_prompt}");
+        assert!(
+            report.answer.starts_with(
+                "Evidence: devcode ran `./pytest` and read the code it points at (no Scout).\n"
+            ),
+            "{}",
+            report.answer
+        );
+        assert!(
+            report.answer.contains("\nTiming: evidence "),
+            "{}",
+            report.answer
+        );
+        assert!(!report.answer.contains("scout "), "{}", report.answer);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn swarm_bug_hunt_without_a_usable_failure_seeds_the_scout() {
+        let cases = [
+            (
+                "pass",
+                "all 3 tests passed\n",
+                0,
+                "PASSED",
+                "the Scout (`./pytest` passed when devcode ran it)",
+            ),
+            (
+                "vague",
+                "something went wrong\n",
+                1,
+                "something went wrong",
+                "the Scout, starting from the output of `./pytest`",
+            ),
+        ];
+        for (tag, output, code, seeded_with, source) in cases {
+            let mut script = vec![ollama_reply(serde_json::json!({
+                "role": "assistant",
+                "content": "Root cause: unknown.\nVerify: ./pytest"
+            }))];
+            script.extend(swarm_plan_and_idle_worker());
+            let (url, served, requests) = serve_recording_fake_ollama(script).await;
+            let (mut orch, tmp) = orchestrator_against(&url, &format!("swarm-seeded-{tag}")).await;
+            write_failing_calc_repo(&tmp);
+            write_fake_command(&tmp, "pytest", output, code);
+
+            let report = orch
+                .run_turn("/swarm `./pytest` is failing, find the bug and fix it")
+                .await
+                .unwrap();
+
+            assert_eq!(served.load(Ordering::SeqCst), 3, "{}", report.answer);
+            let requests = requests.lock().unwrap();
+            let (_, question) = request_messages(&requests[0]).pop().unwrap();
+            assert!(
+                question.contains("<already_run>\n$ ./pytest\n"),
+                "{question}"
+            );
+            assert!(question.contains(seeded_with), "{question}");
+            let (_, plan_prompt) = request_messages(&requests[1]).pop().unwrap();
+            assert!(
+                plan_prompt.contains("Root cause: unknown."),
+                "{plan_prompt}"
+            );
+            assert!(
+                report.answer.starts_with(&format!("Evidence: {source}.\n")),
+                "{}",
+                report.answer
+            );
+            assert!(
+                report.answer.contains("\nTiming: command "),
+                "{}",
+                report.answer
+            );
+            assert!(report.answer.contains(" · scout "), "{}", report.answer);
+
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn swarm_direct_evidence_off_leaves_the_bug_hunt_to_the_scout() {
+        let mut script = vec![ollama_reply(serde_json::json!({
+            "role": "assistant",
+            "content": "Root cause: `limit` returns 9.\nEdit targets:\n- src/calc.rs:1-3 - limit\nVerify: ./pytest"
+        }))];
+        script.extend(swarm_plan_and_idle_worker());
+        let (url, served, requests) = serve_recording_fake_ollama(script).await;
+        let (mut orch, tmp) = orchestrator_against(&url, "swarm-direct-off").await;
+        orch.config.swarm_direct_evidence = false;
+        let output = write_failing_calc_repo(&tmp);
+        write_fake_command(&tmp, "pytest", output, 101);
+
+        let report = orch
+            .run_turn("/swarm `./pytest` is failing, find the bug and fix it")
+            .await
+            .unwrap();
+
+        assert_eq!(served.load(Ordering::SeqCst), 3, "{}", report.answer);
+        assert!(!tmp.join("pytest.ran").exists(), "the command must not run");
+        let requests = requests.lock().unwrap();
+        let (_, question) = request_messages(&requests[0]).pop().unwrap();
+        assert!(!question.contains("<already_run>"), "{question}");
+        assert!(
+            question.contains("Find what the orchestrator needs"),
+            "{question}"
+        );
+        assert!(
+            report.answer.starts_with("Evidence: the Scout.\n"),
+            "{}",
+            report.answer
+        );
+        assert!(
+            report.answer.contains("\nTiming: scout "),
+            "{}",
+            report.answer
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

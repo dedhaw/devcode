@@ -126,17 +126,26 @@ Role flags never pull a model: an uninstalled tag is an error that lists what is
 
 Small local models build well when they get exact direction and a short context. Swarm mode gives them both:
 
-1. Evidence: the files the repo cache matches to the task are inlined for the orchestrator (no model call). For a diagnosis task ("the tests are failing, find the bug"), or when nothing matches, the Scout reads around first.
+1. Evidence, gathered without a model call where possible:
+   - A known change: the files the repo cache matches to the task are inlined for the orchestrator. When nothing matches, the Scout reads around first.
+   - A diagnosis task ("`cargo test -p core` is failing, find the bug"): devcode runs the build or test command the task names and reads the failure itself. The orchestrator gets the failure output without progress noise, the lines around each place it points at, the failing tests and the functions they call, and the small files involved.
+   - The Scout investigates only when that yields nothing to read: the task names no command, the command passes, or its output points at no file in the repo. It starts from the command's output and returns a short brief; devcode attaches the lines the brief names.
+
+   devcode runs a command from the task only if every part of it is a build or test command (`cd <dir> &&` is allowed); pipes, redirections, `;`, and flags that rewrite files or never exit (`--fix`, `--watch`, ...) rule it out. It runs in the same sandbox and with the same time limit as the final verification.
 2. The orchestrator writes 1–6 **work orders** (`swarm_max_orders`): file, symbol, the lines that change, what not to touch, and optional `depends_on`.
 3. The coding model executes the orders, each in a fresh context that holds only that order and the current contents of its files (so a worker can edit without a read step). Orders that touch different files run **in parallel**, up to `swarm_parallel` (default 3); an order with `depends_on` waits for those orders.
 4. devcode runs the orchestrator's final verification command. If it fails, the orchestrator reads the output and writes fix orders, up to `swarm_max_rounds` (default 2) times.
 
-The report ends with where the time went and how fast each role's model ran:
+The report opens with where the evidence came from and ends with where the time went and how fast each role's model ran:
 
 ```
-Timing: plan 18s · workers 35s (3 in 1 wave) · verify 0s
+Evidence: devcode ran `cargo test -p core` and read the code it points at (no Scout).
+...
+Timing: evidence 4s · plan 18s · workers 35s (3 in 1 wave) · verify 0s
 Models: orchestrator 720 tok @ 61 tok/s, prompt 6.5s · workers (9 calls) 1.9k tok @ 42 tok/s
 ```
+
+`evidence` is the time the failing command took; a run that needed the Scout shows `scout` there (after `command` when the command ran first).
 
 `prompt` is time spent reading the prompt before the first output token. Worker speed is per request, so with parallel workers the combined rate is higher. Every turn footer shows the same figures for local models, and `--debug` prints them per model step.
 
@@ -155,9 +164,11 @@ In the REPL: `/swarm <task>`, or `/mode swarm` for the next turn.
 | `ollama_num_parallel` | `4` | Request slots per model devcode asks Ollama for; `0` leaves the server alone |
 | `swarm_plan_think` | `low` | Thinking level of a local orchestrator while it writes work orders |
 | `swarm_worker_think` | `low` | Thinking level of the workers |
+| `swarm_worker_max_thinking_chars` | `6000` | A worker step that thinks longer is cut off and retried with thinking off |
 | `swarm_worker_max_steps` | `24` | Most model steps per worker |
 | `swarm_worker_timeout_secs` | `900` | Longest one worker may run |
-| `swarm_scout` | `false` | Always run the Scout before planning |
+| `swarm_scout` | `false` | Treat every task as a diagnosis task: no cache-matched files, the failing command or the Scout instead |
+| `swarm_direct_evidence` | `true` | Run the failing command a diagnosis task names and read the failure without the Scout; `false` sends every diagnosis task to the Scout |
 | `swarm_max_orders` / `swarm_max_rounds` | `6` / `2` | Orders per round / fix rounds |
 
 **Parallel Ollama by default.** Ollama serves a model's requests one at a time unless it is started with `OLLAMA_NUM_PARALLEL`, and then parallel workers only queue. devcode sets it to `ollama_num_parallel` (default `4`) for you:

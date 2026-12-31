@@ -60,6 +60,10 @@ pub struct DevcodeConfig {
     /// (`OLLAMA_NUM_PARALLEL`). devcode starts Ollama with it, and restarts an idle macOS
     /// Ollama app that runs without it. Each slot reserves its own context, so memory
     /// per loaded model grows with it. `0` leaves the server alone.
+    /// Swarm mode: a worker step that thinks longer than this many characters is cut off
+    /// and retried with thinking off. `0` uses `local_max_thinking_chars`.
+    #[serde(default = "default_swarm_worker_max_thinking_chars")]
+    pub swarm_worker_max_thinking_chars: usize,
     #[serde(default = "default_ollama_num_parallel")]
     pub ollama_num_parallel: usize,
     /// Swarm mode: thinking level for a local orchestrator while it writes work orders.
@@ -76,11 +80,17 @@ pub struct DevcodeConfig {
     /// Swarm mode: the longest one worker may run before it is stopped and reported as failed.
     #[serde(default = "default_swarm_worker_timeout_secs")]
     pub swarm_worker_timeout_secs: u64,
-    /// Swarm mode: run the Scout before planning. Off by default: the orchestrator gets the
-    /// matched files inlined instead, which costs no model time. The Scout still runs when
-    /// nothing matches.
+    /// Swarm mode: gather evidence for every task the way a diagnosis task gets it (the
+    /// failing command when `swarm_direct_evidence` allows it, else the Scout). Off by
+    /// default: the orchestrator gets the matched files inlined instead, which costs no
+    /// model time. The Scout still runs when nothing matches.
     #[serde(default)]
     pub swarm_scout: bool,
+    /// Swarm mode: for a diagnosis task that names its failing build / test command, run the
+    /// command and hand the orchestrator the failure output with the source it points at,
+    /// without the Scout. Off: the Scout investigates every diagnosis task.
+    #[serde(default = "default_swarm_direct_evidence")]
+    pub swarm_direct_evidence: bool,
     /// Per-role agent assignments written by `devcode setup` (orchestrator / coding / research).
     /// When `setup_completed` is true these take precedence over the legacy
     /// `local_model` / `*_think` / `cloud_backend` fields above.
@@ -337,6 +347,10 @@ fn default_auto_commit() -> bool {
     true
 }
 
+fn default_swarm_worker_max_thinking_chars() -> usize {
+    6_000
+}
+
 fn default_ollama_num_parallel() -> usize {
     4
 }
@@ -357,6 +371,10 @@ fn default_swarm_worker_max_steps() -> usize {
 // cold worktree must not be dropped mid-command.
 fn default_swarm_worker_timeout_secs() -> u64 {
     900
+}
+
+fn default_swarm_direct_evidence() -> bool {
+    true
 }
 
 fn default_swarm_max_rounds() -> usize {
@@ -395,11 +413,13 @@ impl Default for DevcodeConfig {
             swarm_max_orders: default_swarm_max_orders(),
             swarm_parallel: default_swarm_parallel(),
             ollama_num_parallel: default_ollama_num_parallel(),
+            swarm_worker_max_thinking_chars: default_swarm_worker_max_thinking_chars(),
             swarm_plan_think: default_swarm_worker_think(),
             swarm_worker_think: default_swarm_worker_think(),
             swarm_worker_max_steps: default_swarm_worker_max_steps(),
             swarm_worker_timeout_secs: default_swarm_worker_timeout_secs(),
             swarm_scout: false,
+            swarm_direct_evidence: default_swarm_direct_evidence(),
             agents: AgentsConfig::all_local("inkling-2-mini-64k:latest"),
             setup_completed: false,
             ui: UiConfig::default(),
@@ -677,5 +697,8 @@ model = "mid:12b"
         assert!(!cfg.setup_completed);
         let cfg = DevcodeConfig::from_layers(None, None).unwrap();
         assert_eq!(cfg.swarm_worker_timeout_secs, 900);
+        assert!(cfg.swarm_direct_evidence);
+        let cfg = DevcodeConfig::from_layers(None, table("swarm_direct_evidence = false")).unwrap();
+        assert!(!cfg.swarm_direct_evidence);
     }
 }
