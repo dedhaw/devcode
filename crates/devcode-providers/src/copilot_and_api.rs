@@ -263,6 +263,7 @@ fn parse_chat_completion(val: &Value, model: &str, provider: &str) -> Result<Com
         usage: TokenUsage {
             input_tokens,
             output_tokens,
+            ..TokenUsage::default()
         },
         model: model.to_string(),
         provider: provider.to_string(),

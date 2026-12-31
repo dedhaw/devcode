@@ -23,7 +23,10 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use unicode_width::UnicodeWidthChar;
 
 use crate::composer::{layout_composer_rows, ComposerAction, LineComposer};
-use crate::ui::{extract_rolling_preview, format_duration_ms, truncate_visible, TerminalStyle};
+use crate::ui::{
+    extract_rolling_preview, format_duration_ms, format_speed, format_step_timing,
+    format_token_usage, timed_usage, truncate_visible, TerminalStyle,
+};
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -372,6 +375,7 @@ struct DockShared {
     cursor_row_in_dock: usize,
     turn_reads: usize,
     turn_edits: usize,
+    turn_usage: TokenUsage,
 }
 
 impl DockShared {
@@ -407,6 +411,7 @@ impl DockShared {
             cursor_row_in_dock: 0,
             turn_reads: 0,
             turn_edits: 0,
+            turn_usage: TokenUsage::default(),
             top_bar_template: String::new(),
             top_bar_enabled: true,
             bottom_bar_enabled: true,
@@ -1284,11 +1289,18 @@ impl EventSink for DockEventSink {
                 }
                 guard.render();
             }
-            TurnEvent::ModelTurnFinished { .. } => {
+            TurnEvent::ModelTurnFinished { usage, .. } => {
                 guard.active_agent = None;
                 guard.collapse_thinking_if_active();
                 guard.flush_streaming_partial_to_scrollback();
                 guard.status = None;
+                guard.turn_usage.accumulate(&usage);
+                if guard.debug {
+                    if let Some(line) = format_step_timing(&usage) {
+                        let text = guard.paint("2", &line);
+                        guard.pending_scrollback.push(format!("    {text}"));
+                    }
+                }
                 guard.render();
             }
             TurnEvent::ToolStarted { name, summary, .. } => {
@@ -1660,6 +1672,7 @@ impl ReplDock {
             g.streaming_partial.clear();
             g.turn_reads = 0;
             g.turn_edits = 0;
+            g.turn_usage = TokenUsage::default();
             g.render();
         }
     }
@@ -1682,7 +1695,12 @@ impl ReplDock {
                 TaskRouteKind::Swarm => "Swarm",
             };
             let dur = format_duration_ms(report.elapsed_ms);
-            let tok = format_token_usage(&report.usage);
+            let seen = std::mem::take(&mut g.turn_usage);
+            let tok = format!(
+                "{}{}",
+                format_token_usage(&report.usage),
+                format_speed(timed_usage(&report.usage, &seen))
+            );
             let esc = if report.escalated_to_cloud && report.route != TaskRouteKind::PlanFirst {
                 format!(" · {}", g.paint("33", "escalated"))
             } else {
@@ -1710,8 +1728,9 @@ impl ReplDock {
             }
 
             let dur = format_duration_ms(elapsed_ms);
+            let speed = format_speed(&std::mem::take(&mut g.turn_usage));
             let meta = format!(
-                "─ Scout · {model} (think={}) · {dur}",
+                "─ Scout · {model} (think={}) · {dur}{speed}",
                 think.as_ollama_str()
             );
             let footer = format!("  {}", g.paint("2", &meta));
@@ -1947,14 +1966,6 @@ fn spawn_pipe_line_reader(stop: Arc<AtomicBool>, tx: UnboundedSender<TermEvent>)
             }
         }
     })
-}
-
-fn format_token_usage(u: &TokenUsage) -> String {
-    if u.input_tokens == 0 && u.output_tokens == 0 {
-        String::new()
-    } else {
-        format!(" · {}→{} tok", u.input_tokens, u.output_tokens)
-    }
 }
 
 fn format_k_tokens(tokens: u64) -> String {

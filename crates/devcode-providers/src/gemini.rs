@@ -213,6 +213,7 @@ fn parse_generate_content_response(
         usage: TokenUsage {
             input_tokens,
             output_tokens,
+            ..TokenUsage::default()
         },
         model: model.to_string(),
         provider: provider.to_string(),

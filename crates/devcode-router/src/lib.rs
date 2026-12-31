@@ -352,6 +352,41 @@ impl EventSink for ContentTrackingSink<'_> {
     }
 }
 
+/// Sums the usage of every model call finished under it, for callers that only
+/// get the answer text back (the Scout brief, the orchestrator's work orders).
+struct UsageTapSink<'a> {
+    inner: &'a dyn EventSink,
+    usage: std::sync::Mutex<TokenUsage>,
+}
+
+impl<'a> UsageTapSink<'a> {
+    fn new(inner: &'a dyn EventSink) -> Self {
+        Self {
+            inner,
+            usage: std::sync::Mutex::new(TokenUsage::default()),
+        }
+    }
+
+    fn total(&self) -> TokenUsage {
+        self.usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl EventSink for UsageTapSink<'_> {
+    fn on_event(&self, event: TurnEvent) {
+        if let TurnEvent::ModelTurnFinished { ref usage, .. } = event {
+            self.usage
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .accumulate(usage);
+        }
+        self.inner.on_event(event);
+    }
+}
+
 impl HybridOrchestrator {
     pub async fn initialize(config: DevcodeConfig, ox: OxRuntime) -> Result<Self> {
         let origin_root = ox.repo_root().to_path_buf();
@@ -778,8 +813,7 @@ impl HybridOrchestrator {
                 }
             };
             let step_ms = u64::try_from(step_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-            total_usage.input_tokens += resp.usage.input_tokens;
-            total_usage.output_tokens += resp.usage.output_tokens;
+            total_usage.accumulate(&resp.usage);
 
             sink.on_event(TurnEvent::ModelTurnFinished {
                 thinking_chars: resp.thinking.as_ref().map_or(0, String::len),
@@ -912,8 +946,7 @@ impl HybridOrchestrator {
             Err(err) => return Err(err),
         };
         let step_ms = u64::try_from(step_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        total_usage.input_tokens += final_resp.usage.input_tokens;
-        total_usage.output_tokens += final_resp.usage.output_tokens;
+        total_usage.accumulate(&final_resp.usage);
         sink.on_event(TurnEvent::ModelTurnFinished {
             thinking_chars: final_resp.thinking.as_ref().map_or(0, String::len),
             elapsed_ms: step_ms,
@@ -1676,8 +1709,7 @@ Respond ONLY with a valid JSON object matching this schema:\n\
             progress.model_steps += 1;
 
             let step_ms = u64::try_from(step_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-            total_usage.input_tokens += resp.usage.input_tokens;
-            total_usage.output_tokens += resp.usage.output_tokens;
+            total_usage.accumulate(&resp.usage);
 
             sink.on_event(TurnEvent::ModelTurnFinished {
                 thinking_chars: resp.thinking.as_ref().map_or(0, String::len),
@@ -2150,8 +2182,7 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                 Ok(Ok(final_resp)) => {
                     let step_ms =
                         u64::try_from(step_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    total_usage.input_tokens += final_resp.usage.input_tokens;
-                    total_usage.output_tokens += final_resp.usage.output_tokens;
+                    total_usage.accumulate(&final_resp.usage);
                     sink.on_event(TurnEvent::ModelTurnFinished {
                         thinking_chars: final_resp.thinking.as_ref().map_or(0, String::len),
                         elapsed_ms: step_ms,
@@ -2408,6 +2439,11 @@ Respond ONLY with a valid JSON object matching this schema:\n\
     async fn run_swarm_inner(&mut self, task: &str, sink: &dyn EventSink) -> SwarmRun {
         let mut run = SwarmRun::default();
         let mut timing: Vec<String> = Vec::new();
+        let mut scout_usage = TokenUsage::default();
+        let mut worker_usage = TokenUsage::default();
+        let mut worker_calls = 0usize;
+        // Planning returns only the plan, so the orchestrator's usage is read off its events.
+        let lead_tap = UsageTapSink::new(sink);
         let _ = self.repo_cache.refresh_incremental();
 
         let phase = Instant::now();
@@ -2423,6 +2459,7 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                     label: "Swarm: Scout gathering evidence for the orchestrator".to_string(),
                 });
                 let quiet_sink = ThinkingOnlySink(sink);
+                let scout_tap = UsageTapSink::new(&quiet_sink);
                 let brief = self
                     .run_scout_with_sink(
                         &format!(
@@ -2434,9 +2471,10 @@ Return ONLY the Scout output format: ## Answer, ## Evidence, ## Callers / Depend
 - State the build/test commands this project uses.\n\
 - Do not propose a design; only report evidence and unknowns."
                         ),
-                        &quiet_sink,
+                        &scout_tap,
                     )
                     .await;
+                scout_usage = scout_tap.total();
                 timing.push(format!("scout {}s", phase.elapsed().as_secs()));
                 match brief {
                     Ok(brief) if !brief.trim().is_empty() => brief,
@@ -2454,7 +2492,7 @@ Return ONLY the Scout output format: ## Answer, ## Evidence, ## Callers / Depend
         let worker_sys = build_system_prompt(AgentRoleProfile::Builder, &self.prompt_ctx);
         let mut report = String::new();
         let phase = Instant::now();
-        let mut plan = self.plan_swarm(task, &evidence, None, sink).await;
+        let mut plan = self.plan_swarm(task, &evidence, None, &lead_tap).await;
         timing.push(format!("plan {}s", phase.elapsed().as_secs()));
         if !plan.summary.trim().is_empty() {
             report.push_str(&format!("Swarm plan: {}\n", plan.summary.trim()));
@@ -2496,17 +2534,33 @@ Return ONLY the Scout output format: ## Answer, ## Evidence, ## Callers / Depend
                     flight.workers_started += wave.len();
                 }
                 let worker_sys = &worker_sys;
-                let (plan_ref, titles_ref) = (&plan, &titles);
                 let this = &*self;
-                let results = futures_util::future::join_all(wave.iter().map(|&idx| async move {
-                    let input = plan_ref.work_orders[idx].render(idx, titles_ref, task, alone);
-                    this.run_swarm_worker(idx, worker_sys, input, deadline, sink)
-                        .await
-                }))
+                // Read as the wave starts, so an order that waited on another sees its edits.
+                let briefs: Vec<(usize, String, Vec<String>)> = wave
+                    .iter()
+                    .map(|&idx| {
+                        let order = &plan.work_orders[idx];
+                        let snapshot = snapshot_order_files(&this.tools.repo_root, &order.files);
+                        let input = order.render(
+                            idx,
+                            &titles,
+                            task,
+                            alone,
+                            snapshot.as_ref().map(|s| s.text.as_str()),
+                        );
+                        (idx, input, snapshot.map(|s| s.shown).unwrap_or_default())
+                    })
+                    .collect();
+                let results = futures_util::future::join_all(briefs.into_iter().map(
+                    |(idx, input, shown)| async move {
+                        this.run_swarm_worker(idx, worker_sys, input, &shown, deadline, sink)
+                            .await
+                    },
+                ))
                 .await;
                 for (&idx, worker) in wave.iter().zip(results) {
-                    run.usage.input_tokens += worker.usage.input_tokens;
-                    run.usage.output_tokens += worker.usage.output_tokens;
+                    worker_usage.accumulate(&worker.usage);
+                    worker_calls += worker.model_calls;
                     run.workers_run += 1;
                     failed_orders += usize::from(worker.failed);
                     // Recorded per wave so an interrupted turn keeps what already ran.
@@ -2621,7 +2675,9 @@ Return ONLY the Scout output format: ## Answer, ## Evidence, ## Callers / Depend
                 .swarm_context_pack(task)
                 .unwrap_or_else(|| evidence.clone());
             let phase = Instant::now();
-            plan = self.plan_swarm(task, &fresh, Some(&review), sink).await;
+            plan = self
+                .plan_swarm(task, &fresh, Some(&review), &lead_tap)
+                .await;
             timing.push(format!("review {}s", phase.elapsed().as_secs()));
             // Fix orders rarely repeat the final command; the one that failed still decides.
             if plan
@@ -2636,6 +2692,15 @@ Return ONLY the Scout output format: ## Answer, ## Evidence, ## Callers / Depend
             }
         }
         report.push_str(&format!("\nTiming: {}\n", timing.join(" · ")));
+        let lead_usage = lead_tap.total();
+        if let Some(line) =
+            swarm_models_line(&lead_usage, &worker_usage, worker_calls, &scout_usage)
+        {
+            report.push_str(&format!("{line}\n"));
+        }
+        for usage in [&scout_usage, &lead_usage, &worker_usage] {
+            run.usage.accumulate(usage);
+        }
         run.answer = report.trim_end().to_string();
         run
     }
@@ -2648,6 +2713,7 @@ Return ONLY the Scout output format: ## Answer, ## Evidence, ## Callers / Depend
         idx: usize,
         system: &str,
         input: String,
+        shown_files: &[String],
         deadline: tokio::time::Instant,
         sink: &dyn EventSink,
     ) -> SwarmWorkerResult {
@@ -2659,6 +2725,10 @@ Return ONLY the Scout output format: ## Answer, ## Evidence, ## Callers / Depend
             self.ox.clone(),
             self.config.sandbox_bash,
         );
+        // `edit_file` refuses a file that was not read; these are already in `input`.
+        for file in shown_files {
+            tools.read_tracker.record_read(&tools.repo_root.join(file));
+        }
         let defs: Vec<_> = ToolExecutor::builder_definitions()
             .into_iter()
             .filter(|d| {
@@ -2717,8 +2787,8 @@ Return ONLY the Scout output format: ## Answer, ## Evidence, ## Callers / Depend
                 }
             };
             model_failures = 0;
-            result.usage.input_tokens += resp.usage.input_tokens;
-            result.usage.output_tokens += resp.usage.output_tokens;
+            result.usage.accumulate(&resp.usage);
+            result.model_calls += 1;
             if resp.tool_calls.is_empty() {
                 if resp.content.trim().is_empty() {
                     empty_replies += 1;
@@ -2855,6 +2925,7 @@ The workers are small models that need exact direction. Each one starts with an 
 - 1 to {max_orders} work orders; one worker edits one file or one tightly coupled change. Use a single order when the task is small. Two orders must not edit the same file.\n\
 - Workers cannot see each other's work, so repeat in every order the exact names, signatures and types it relies on from the others. Set `depends_on` (1-based order numbers) only when a worker truly has to read what an earlier one wrote; it then waits for it.\n\
 - `instructions` must be copy-and-apply: the file path, the symbol, the read window, verbatim old text and new text where the Scout quoted it, exact new signatures, names and imports, and what must not be touched. State every decision; the worker must not have to design anything.\n\
+- Each worker is handed the current contents of the files in its `files` (the first {snapshot_lines} lines of each), so list every file it edits there. It reads anything else itself.\n\
 - `verify` is a cheap command that can pass as soon as that single order is done, or an empty string. It is skipped while other workers are running, so do not rely on it.\n\
 - Keep `instructions` short enough to write quickly: quote only the lines that change, not whole files.\n\
 - `final_verify` is the one command that proves the whole task (the full test command).\n\n\
@@ -2862,6 +2933,7 @@ Respond ONLY with a JSON object:\n\
 {{\"summary\": \"one sentence\", \"work_orders\": [{{\"title\": \"...\", \"files\": [\"path\"], \"depends_on\": [], \"instructions\": \"...\", \"verify\": \"...\"}}], \"final_verify\": \"...\"}}",
             max_orders = self.config.swarm_max_orders.max(1),
             parallel = self.config.swarm_parallel.max(1),
+            snapshot_lines = SNAPSHOT_FILE_LINES,
         );
         let mut dialogue = vec![Message::user(prompt)];
         let mut think = self.config.swarm_plan_think;
@@ -3101,6 +3173,8 @@ struct SwarmWorkerResult {
     status: String,
     failed: bool,
     usage: TokenUsage,
+    /// Model calls that returned a response.
+    model_calls: usize,
     /// Messages with the model that produced them, for the session transcript.
     transcript: Vec<(Message, Option<String>)>,
 }
@@ -3272,6 +3346,149 @@ fn next_swarm_wave(
     Some(wave)
 }
 
+const SNAPSHOT_FILE_LINES: usize = 400;
+const SNAPSHOT_FILE_CHARS: usize = 16_000;
+const SNAPSHOT_TOTAL_CHARS: usize = 40_000;
+/// Larger files are never loaded just to show their head.
+const SNAPSHOT_MAX_FILE_BYTES: u64 = 1024 * 1024;
+/// Same cap `read_file` puts on one line.
+const SNAPSHOT_LINE_CHARS: usize = 1_000;
+
+#[derive(Debug, Default)]
+struct OrderSnapshot {
+    /// The block appended to the worker's first message.
+    text: String,
+    /// Files whose contents (all, or a head) are in `text`.
+    shown: Vec<String>,
+}
+
+/// The current contents of a work order's files, numbered the way `read_file`
+/// numbers them, so a worker can edit without a read round trip. Bounded per file
+/// and in total; whatever is cut or left out is named so the worker reads it.
+/// `None` when the order names no usable file.
+fn snapshot_order_files(repo_root: &std::path::Path, files: &[String]) -> Option<OrderSnapshot> {
+    use std::path::{Component, Path};
+    let mut snapshot = OrderSnapshot::default();
+    let mut blocks = String::new();
+    let (mut cut, mut left_out, mut missing) = (Vec::new(), Vec::new(), Vec::new());
+    for file in files {
+        let rel = Path::new(file);
+        // The worker's tools refuse anything outside the repo; so does this.
+        if rel.is_absolute() || rel.components().any(|c| matches!(c, Component::ParentDir)) {
+            continue;
+        }
+        let path = repo_root.join(rel);
+        let Ok(meta) = std::fs::metadata(&path) else {
+            missing.push(file.as_str());
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let text = if meta.len() > SNAPSHOT_MAX_FILE_BYTES {
+            None
+        } else {
+            std::fs::read_to_string(&path).ok()
+        };
+        let Some(text) = text else {
+            left_out.push(file.as_str());
+            continue;
+        };
+        let total = text.lines().count();
+        let mut body = String::new();
+        let mut end = 0usize;
+        for (n, line) in text.lines().take(SNAPSHOT_FILE_LINES).enumerate() {
+            let formatted = if line.chars().nth(SNAPSHOT_LINE_CHARS).is_some() {
+                let head: String = line.chars().take(SNAPSHOT_LINE_CHARS).collect();
+                format!(
+                    "{:>4} | {head}...[line truncated: {} chars total]\n",
+                    n + 1,
+                    line.chars().count()
+                )
+            } else {
+                format!("{:>4} | {line}\n", n + 1)
+            };
+            if body.len() + formatted.len() > SNAPSHOT_FILE_CHARS {
+                break;
+            }
+            body.push_str(&formatted);
+            end = n + 1;
+        }
+        if total > 0 && end == 0 {
+            left_out.push(file.as_str());
+            continue;
+        }
+        let block = if total == 0 {
+            format!("\nFile: {file} (empty file)\n")
+        } else {
+            format!("\nFile: {file} (lines 1-{end} of {total})\n{body}")
+        };
+        if blocks.len() + block.len() > SNAPSHOT_TOTAL_CHARS {
+            left_out.push(file.as_str());
+            continue;
+        }
+        blocks.push_str(&block);
+        if end < total {
+            cut.push(format!("{file} (from line {})", end + 1));
+        }
+        snapshot.shown.push(file.clone());
+    }
+    if !snapshot.shown.is_empty() {
+        snapshot.text.push_str(
+            "Current contents of this order's files, read at the start of this order (line numbers as `read_file` prints them). They are up to date: edit them directly, do not `read_file` them first.\n",
+        );
+        snapshot.text.push_str(&blocks);
+    }
+    if !cut.is_empty() {
+        snapshot.text.push_str(&format!(
+            "\nCut short above - `read_file` the rest with `start_line` before editing there: {}\n",
+            cut.join(", ")
+        ));
+    }
+    if !left_out.is_empty() {
+        snapshot.text.push_str(&format!(
+            "\nNot shown (size limit or not text) - `read_file` before editing: {}\n",
+            left_out.join(", ")
+        ));
+    }
+    if !missing.is_empty() {
+        snapshot.text.push_str(&format!(
+            "\nNot on disk yet - create with `write_file`, there is nothing to read: {}\n",
+            missing.join(", ")
+        ));
+    }
+    (!snapshot.text.is_empty()).then_some(snapshot)
+}
+
+/// The report line saying what the models did, per role that produced output.
+/// Worker figures are sums over every worker call, so their tokens per second is
+/// the rate of one request, not the combined rate of workers running together.
+fn swarm_models_line(
+    orchestrator: &TokenUsage,
+    workers: &TokenUsage,
+    worker_calls: usize,
+    scout: &TokenUsage,
+) -> Option<String> {
+    let mut roles: Vec<String> = Vec::new();
+    for (role, usage) in [
+        ("orchestrator".to_string(), orchestrator),
+        (
+            format!(
+                "workers ({worker_calls} call{})",
+                if worker_calls == 1 { "" } else { "s" }
+            ),
+            workers,
+        ),
+        ("scout".to_string(), scout),
+    ] {
+        let summary = usage.timing_summary();
+        if !summary.is_empty() {
+            roles.push(format!("{role} {summary}"));
+        }
+    }
+    (!roles.is_empty()).then(|| format!("Models: {}", roles.join(" · ")))
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 struct WorkOrder {
     #[serde(default)]
@@ -3290,7 +3507,15 @@ struct WorkOrder {
 impl WorkOrder {
     /// The full request a worker sees: its own order plus just enough of the
     /// surrounding swarm to know what is not its job.
-    fn render(&self, idx: usize, titles: &[String], task: &str, alone: bool) -> String {
+    /// `files_now` is the text of [`snapshot_order_files`] for this order.
+    fn render(
+        &self,
+        idx: usize,
+        titles: &[String],
+        task: &str,
+        alone: bool,
+        files_now: Option<&str>,
+    ) -> String {
         let mut out = format!(
             "Work order {} of {}: {}\n",
             idx + 1,
@@ -3301,11 +3526,19 @@ impl WorkOrder {
             out.push_str(&format!("Files: {}\n", self.files.join(", ")));
         }
         out.push_str(&format!("\n{}\n", self.instructions.trim()));
-        if !alone || self.verify.trim().is_empty() {
-            out.push_str("\nDo not run the build or tests: other workers are changing other files, and the orchestrator verifies everything at the end. Make the edits, re-read the changed lines once to confirm them, then report.\n");
-        } else {
-            out.push_str(&format!("\nVerify with: `{}`\n", self.verify.trim()));
+        if let Some(files_now) = files_now {
+            out.push_str(&format!("\n{}\n", files_now.trim_end()));
         }
+        out.push_str("\nHow to work:\n- Send every edit you already know in ONE response, as several tool calls. They run in order. Do not send one edit per response.\n");
+        if !alone || self.verify.trim().is_empty() {
+            out.push_str("- Do not run the build or tests: other workers are changing other files, and the orchestrator verifies everything at the end. Check your work by re-reading the changed lines once with `read_file`; that call can follow the edits in the same response.\n");
+        } else {
+            out.push_str(&format!(
+                "- Check your work with: `{}` (it can follow the edits in the same response). If it fails, fix the cause and run it again.\n",
+                self.verify.trim()
+            ));
+        }
+        out.push_str("- Finish with a final message of at most two short lines and nothing else: line 1 what you changed, line 2 the check you ran and its result.\n");
         let others: Vec<String> = titles
             .iter()
             .enumerate()
@@ -4564,7 +4797,7 @@ mod tests {
         assert!(parse_swarm_plan(two, 1).is_err());
 
         let rendered =
-            plan.work_orders[0].render(0, &["one".into(), "two".into()], "the goal", true);
+            plan.work_orders[0].render(0, &["one".into(), "two".into()], "the goal", true, None);
         assert!(rendered.contains("Work order 1 of 2"));
         assert!(rendered.contains("Do not run the build or tests"));
         assert!(rendered.contains("2. two"));
@@ -5036,6 +5269,18 @@ mod tests {
     async fn serve_fake_ollama(
         script: Vec<(u16, String)>,
     ) -> (String, std::sync::Arc<AtomicUsize>) {
+        let (url, served, _) = serve_recording_fake_ollama(script).await;
+        (url, served)
+    }
+
+    /// [`serve_fake_ollama`] that also keeps each raw request, in the order served.
+    async fn serve_recording_fake_ollama(
+        script: Vec<(u16, String)>,
+    ) -> (
+        String,
+        std::sync::Arc<AtomicUsize>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
@@ -5044,6 +5289,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let served = std::sync::Arc::new(AtomicUsize::new(0));
         let counter = std::sync::Arc::clone(&served);
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&requests);
         tokio::spawn(async move {
             for (status, body) in script {
                 let Ok((mut stream, _)) = listener.accept().await else {
@@ -5069,6 +5316,9 @@ mod tests {
                         break;
                     }
                 }
+                seen.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf).into_owned());
                 counter.fetch_add(1, Ordering::SeqCst);
                 let reply = format!(
                     "HTTP/1.1 {status} X\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -5078,7 +5328,24 @@ mod tests {
                 let _ = stream.shutdown().await;
             }
         });
-        (format!("http://{addr}"), served)
+        (format!("http://{addr}"), served, requests)
+    }
+
+    /// A reply whose final frame carries Ollama's timing: 50 tokens generated in
+    /// 1s after 2s of prompt reading.
+    fn ollama_timed_reply(message: serde_json::Value) -> (u16, String) {
+        let first = serde_json::json!({"model": "fake", "message": message, "done": false});
+        let last = serde_json::json!({
+            "model": "fake",
+            "message": {"role": "assistant", "content": ""},
+            "done": true,
+            "done_reason": "stop",
+            "prompt_eval_count": 100,
+            "eval_count": 50,
+            "eval_duration": 1_000_000_000u64,
+            "prompt_eval_duration": 2_000_000_000u64
+        });
+        (200, format!("{first}\n{last}\n"))
     }
 
     fn ollama_reply(message: serde_json::Value) -> (u16, String) {
@@ -5342,6 +5609,7 @@ mod tests {
                 0,
                 "sys",
                 "write w.txt".to_string(),
+                &[],
                 deadline,
                 &NoopEventSink,
             )
@@ -5416,6 +5684,205 @@ mod tests {
         assert!(text.contains("is not installed"), "{text}");
         assert!(text.contains("ollama pull"), "{text}");
         assert_eq!(served.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn order_snapshot_numbers_lines_like_read_file_and_names_what_it_left_out() {
+        let tmp = std::env::temp_dir().join(format!("devcode-router-snap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        std::fs::write(tmp.join("src/a.rs"), "fn a() {}\n\nfn b() {}\n").unwrap();
+        let long: String = (1..=450).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(tmp.join("long.txt"), long).unwrap();
+        std::fs::write(tmp.join("bin.dat"), [0xff_u8, 0xfe, 0x00, 0x80]).unwrap();
+
+        let files: Vec<String> = ["src/a.rs", "long.txt", "new.rs", "bin.dat", "../out.rs"]
+            .iter()
+            .map(|f| (*f).to_string())
+            .collect();
+        let snap = snapshot_order_files(&tmp, &files).unwrap();
+
+        assert_eq!(snap.shown, vec!["src/a.rs", "long.txt"]);
+        let tools = ToolExecutor::new(tmp.clone(), OxRuntime::detect(&tmp, false).await, false);
+        let read = tools
+            .execute(&call(
+                "r",
+                "read_file",
+                serde_json::json!({"path": "src/a.rs"}),
+            ))
+            .await;
+        assert!(snap.text.contains(read.output.trim_end()), "{}", snap.text);
+        assert!(snap.text.contains("File: long.txt (lines 1-400 of 450)"));
+        assert!(snap.text.contains(" 400 | line 400\n"));
+        assert!(!snap.text.contains(" 401 | "));
+        assert!(snap.text.contains("long.txt (from line 401)"));
+        assert!(snap.text.contains("`read_file` before editing: bin.dat\n"));
+        assert!(snap.text.contains("nothing to read: new.rs\n"));
+        assert!(!snap.text.contains("out.rs"));
+
+        // Three files of ~15k chars: the third is past the total budget.
+        let wide: String = (1..=150).map(|_| format!("{}\n", "x".repeat(92))).collect();
+        let names: Vec<String> = (1..=3).map(|n| format!("w{n}.txt")).collect();
+        for name in &names {
+            std::fs::write(tmp.join(name), &wide).unwrap();
+        }
+        let snap = snapshot_order_files(&tmp, &names).unwrap();
+        assert_eq!(snap.shown, vec!["w1.txt", "w2.txt"]);
+        assert!(snap.text.len() <= SNAPSHOT_TOTAL_CHARS + 600);
+        assert!(snap.text.contains("`read_file` before editing: w3.txt\n"));
+
+        assert!(snapshot_order_files(&tmp, &[]).is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn work_order_tells_the_worker_to_batch_edits_check_and_report_in_two_lines() {
+        let order = WorkOrder {
+            title: "one".into(),
+            files: vec!["a.rs".into()],
+            instructions: "rename a to b".into(),
+            verify: "cargo check".into(),
+            ..WorkOrder::default()
+        };
+        let titles = ["one".to_string()];
+
+        let alone = order.render(0, &titles, "goal", true, Some("CONTENTS\n"));
+        let at = |needle: &str| {
+            alone
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle}: {alone}"))
+        };
+        assert!(at("rename a to b") < at("CONTENTS"));
+        assert!(at("CONTENTS") < at("in ONE response"));
+        assert!(alone.contains("Check your work with: `cargo check`"));
+        assert!(alone.contains("at most two short lines"));
+
+        // With other workers running, the check is a re-read, not the build.
+        let parallel = order.render(0, &titles, "goal", false, None);
+        assert!(parallel.contains("Do not run the build or tests"));
+        assert!(parallel.contains("re-reading the changed lines"));
+        assert!(!parallel.contains("cargo check"));
+    }
+
+    #[test]
+    fn swarm_models_line_reports_each_role_that_has_data() {
+        let call = TokenUsage {
+            input_tokens: 100,
+            output_tokens: 50,
+            generation_ms: 1_000,
+            prompt_ms: 2_000,
+            load_ms: 0,
+        };
+        let mut workers = TokenUsage::default();
+        workers.accumulate(&call);
+        workers.accumulate(&call);
+        let none = TokenUsage::default();
+
+        assert_eq!(
+            swarm_models_line(&call, &workers, 2, &none).as_deref(),
+            Some("Models: orchestrator 50 tok @ 50 tok/s, prompt 2.0s · workers (2 calls) 100 tok @ 50 tok/s, prompt 4.0s")
+        );
+        assert_eq!(
+            swarm_models_line(&none, &none, 0, &call).as_deref(),
+            Some("Models: scout 50 tok @ 50 tok/s, prompt 2.0s")
+        );
+        assert_eq!(swarm_models_line(&none, &none, 3, &none), None);
+    }
+
+    #[tokio::test]
+    async fn swarm_hands_workers_current_files_and_reports_what_the_models_did() {
+        let (url, served, requests) = serve_recording_fake_ollama(vec![
+            ollama_timed_reply(serde_json::json!({"role": "assistant", "content": "## Answer\na.txt holds one line."})),
+            ollama_timed_reply(serde_json::json!({"role": "assistant", "content": serde_json::json!({
+                "summary": "two passes over a.txt",
+                "work_orders": [
+                    {"title": "first", "files": ["a.txt"], "instructions": "replace before with after"},
+                    {"title": "second", "files": ["a.txt"], "depends_on": [1], "instructions": "nothing left"}
+                ]
+            }).to_string()})),
+            // No read_file first: the contents came with the order.
+            ollama_timed_reply(serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"function": {"name": "edit_file", "arguments": {
+                    "path": "a.txt", "target": "before", "replacement": "after"
+                }}}]
+            })),
+            ollama_timed_reply(serde_json::json!({"role": "assistant", "content": "Replaced before with after in a.txt.\nRe-read line 1: ok."})),
+            ollama_timed_reply(serde_json::json!({"role": "assistant", "content": "Nothing to change.\nNo check needed."})),
+        ])
+        .await;
+        let (mut orch, tmp) = orchestrator_against(&url, "swarm-snapshot").await;
+        orch.config.swarm_scout = true;
+        std::fs::write(tmp.join("a.txt"), "before\n").unwrap();
+
+        let report = orch.run_turn("/swarm update a.txt").await.unwrap();
+
+        assert_eq!(served.load(Ordering::SeqCst), 5, "{}", report.answer);
+        assert_eq!(
+            std::fs::read_to_string(tmp.join("a.txt")).unwrap(),
+            "after\n"
+        );
+        let requests = requests.lock().unwrap();
+        assert!(requests[2].contains("   1 | before"), "{}", requests[2]);
+        // The second order waited for the first and is shown the file as it left it.
+        assert!(requests[4].contains("   1 | after"), "{}", requests[4]);
+        assert!(!requests[4].contains("   1 | before"), "{}", requests[4]);
+        assert!(
+            report
+                .answer
+                .contains("1. first - Replaced before with after in a.txt. Re-read line 1: ok."),
+            "{}",
+            report.answer
+        );
+        let last = report.answer.lines().last().unwrap();
+        assert_eq!(
+            last,
+            "Models: orchestrator 50 tok @ 50 tok/s, prompt 2.0s · workers (3 calls) 150 tok @ 50 tok/s, prompt 6.0s · scout 50 tok @ 50 tok/s, prompt 2.0s"
+        );
+        assert_eq!(
+            report.usage,
+            TokenUsage {
+                input_tokens: 500,
+                output_tokens: 250,
+                generation_ms: 5_000,
+                prompt_ms: 10_000,
+                load_ms: 0,
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn builder_turn_total_and_step_events_keep_model_timing() {
+        let (url, _served) = serve_fake_ollama(vec![
+            ollama_timed_reply(serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"function": {"name": "write_file", "arguments": {
+                    "path": "t.txt", "content": "t\n"
+                }}}]
+            })),
+            ollama_timed_reply(
+                serde_json::json!({"role": "assistant", "content": "Done: wrote t.txt"}),
+            ),
+        ])
+        .await;
+        let (mut orch, tmp) = orchestrator_against(&url, "timing").await;
+        let events = UsageTapSink::new(&NoopEventSink);
+
+        let report = orch
+            .run_turn_with_sink("write t.txt", &events)
+            .await
+            .unwrap();
+
+        assert_eq!(report.usage.output_tokens, 100);
+        assert_eq!(report.usage.generation_ms, 2_000);
+        assert_eq!(report.usage.prompt_ms, 4_000);
+        assert_eq!(events.total(), report.usage);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

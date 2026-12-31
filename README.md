@@ -128,10 +128,19 @@ Small local models build well when they get exact direction and a short context.
 
 1. Evidence: the files the repo cache matches to the task are inlined for the orchestrator (no model call). For a diagnosis task ("the tests are failing, find the bug"), or when nothing matches, the Scout reads around first.
 2. The orchestrator writes 1–6 **work orders** (`swarm_max_orders`): file, symbol, the lines that change, what not to touch, and optional `depends_on`.
-3. The coding model executes the orders, each in a fresh context that holds only that order. Orders that touch different files run **in parallel**, up to `swarm_parallel` (default 3); an order with `depends_on` waits for those orders.
+3. The coding model executes the orders, each in a fresh context that holds only that order and the current contents of its files (so a worker can edit without a read step). Orders that touch different files run **in parallel**, up to `swarm_parallel` (default 3); an order with `depends_on` waits for those orders.
 4. devcode runs the orchestrator's final verification command. If it fails, the orchestrator reads the output and writes fix orders, up to `swarm_max_rounds` (default 2) times.
 
-The report ends with a timing line, e.g. `Timing: plan 18s · workers 35s (3 in 1 wave) · verify 0s`.
+The report ends with where the time went and how fast each role's model ran:
+
+```
+Timing: plan 18s · workers 35s (3 in 1 wave) · verify 0s
+Models: orchestrator 720 tok @ 61 tok/s, prompt 6.5s · workers (9 calls) 1.9k tok @ 42 tok/s
+```
+
+`prompt` is time spent reading the prompt before the first output token. Worker speed is per request, so with parallel workers the combined rate is higher. Every turn footer shows the same figures for local models, and `--debug` prints them per model step.
+
+**Prompt caching differs by model.** Some Ollama models re-read the whole conversation on every step of a tool loop: their runner can only continue from exactly what the model generated, and an agent loop never sends that back unchanged. On this project's test machine `muse-glimmer-1.5` behaved that way (about 700 prompt tokens per second on every call) while `ornith-1.5:9b` and `inkling-2-mini` reused their cache. That is cheap for the orchestrator's single calls and expensive in the coding and research roles, which make many calls over a growing conversation. `devcode setup` measures it for each chosen model with a tool-loop-shaped request and warns when a multi-step role is on a model without a working cache.
 
 ```bash
 devcode -p "/swarm Add a category column to the inventory format"   # one task

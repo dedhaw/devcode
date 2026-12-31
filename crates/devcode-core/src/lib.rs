@@ -150,10 +150,73 @@ pub struct ToolDefinition {
     pub parameters: Value,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// Milliseconds spent generating `output_tokens`. Zero when the provider
+    /// does not report timing (everything but local Ollama).
+    #[serde(default)]
+    pub generation_ms: u64,
+    /// Milliseconds spent reading the prompt before the first output token.
+    /// Near zero when the runner reused its prompt cache.
+    #[serde(default)]
+    pub prompt_ms: u64,
+    /// Milliseconds spent loading the model into memory.
+    #[serde(default)]
+    pub load_ms: u64,
+}
+
+impl TokenUsage {
+    /// Adds `other` into `self`, timing included.
+    pub fn accumulate(&mut self, other: &TokenUsage) {
+        self.input_tokens += other.input_tokens;
+        self.output_tokens += other.output_tokens;
+        self.generation_ms += other.generation_ms;
+        self.prompt_ms += other.prompt_ms;
+        self.load_ms += other.load_ms;
+    }
+
+    /// Output tokens per second of generation time; `None` when no generation
+    /// time was recorded. On a sum of calls this is the per-request average,
+    /// not the combined throughput of requests that ran at the same time.
+    #[must_use]
+    pub fn tokens_per_second(&self) -> Option<f64> {
+        if self.generation_ms == 0 || self.output_tokens == 0 {
+            return None;
+        }
+        Some(self.output_tokens as f64 * 1000.0 / self.generation_ms as f64)
+    }
+
+    /// Short human summary such as `1.3k tok @ 61 tok/s, prompt 6.5s`. Parts
+    /// that are zero (or under 0.05s) are left out; empty when all are.
+    #[must_use]
+    pub fn timing_summary(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.output_tokens > 0 {
+            let mut generated = format!("{} tok", format_token_count(self.output_tokens));
+            if let Some(rate) = self.tokens_per_second() {
+                generated.push_str(&format!(" @ {rate:.0} tok/s"));
+            }
+            parts.push(generated);
+        }
+        for (label, ms) in [("prompt", self.prompt_ms), ("load", self.load_ms)] {
+            if ms >= 50 {
+                parts.push(format!("{label} {:.1}s", ms as f64 / 1000.0));
+            }
+        }
+        parts.join(", ")
+    }
+}
+
+fn format_token_count(tokens: u64) -> String {
+    if tokens < 1_000 {
+        tokens.to_string()
+    } else if tokens < 99_950 {
+        format!("{:.1}k", tokens as f64 / 1000.0)
+    } else {
+        format!("{:.0}k", tokens as f64 / 1000.0)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -313,6 +376,47 @@ mod tests {
     fn think_level_roundtrip() {
         assert_eq!(ThinkLevel::from_label("xhigh"), Some(ThinkLevel::XHigh));
         assert_eq!(ThinkLevel::Minimal.as_ollama_str(), "minimal");
+    }
+
+    #[test]
+    fn token_usage_without_timing_still_parses_and_reports_no_rate() {
+        let old: TokenUsage =
+            serde_json::from_str(r#"{"input_tokens":120,"output_tokens":42}"#).unwrap();
+        assert_eq!(old.input_tokens, 120);
+        assert_eq!(old.generation_ms, 0);
+        assert_eq!(old.tokens_per_second(), None);
+        assert_eq!(old.timing_summary(), "42 tok");
+        assert_eq!(TokenUsage::default().timing_summary(), "");
+    }
+
+    #[test]
+    fn token_usage_accumulates_timing_and_summarises_it() {
+        let mut total = TokenUsage::default();
+        total.accumulate(&TokenUsage {
+            input_tokens: 6_000,
+            output_tokens: 800,
+            generation_ms: 13_000,
+            prompt_ms: 6_400,
+            load_ms: 20,
+        });
+        total.accumulate(&TokenUsage {
+            input_tokens: 6_200,
+            output_tokens: 500,
+            generation_ms: 8_311,
+            prompt_ms: 100,
+            load_ms: 0,
+        });
+        assert_eq!(total.input_tokens, 12_200);
+        assert_eq!(total.output_tokens, 1_300);
+        assert_eq!(total.generation_ms, 21_311);
+        let rate = total.tokens_per_second().unwrap();
+        assert!((rate - 61.0).abs() < 0.01, "{rate}");
+        assert_eq!(total.timing_summary(), "1.3k tok @ 61 tok/s, prompt 6.5s");
+
+        total.load_ms = 2_140;
+        total.output_tokens = 123_456;
+        total.generation_ms = 0;
+        assert_eq!(total.timing_summary(), "123k tok, prompt 6.5s, load 2.1s");
     }
 
     #[test]
