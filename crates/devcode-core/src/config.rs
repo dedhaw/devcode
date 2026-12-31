@@ -91,6 +91,11 @@ pub struct DevcodeConfig {
     /// without the Scout. Off: the Scout investigates every diagnosis task.
     #[serde(default = "default_swarm_direct_evidence")]
     pub swarm_direct_evidence: bool,
+    /// Swarm mode: the orchestrator returns its exact edits as data and devcode applies
+    /// them itself, so a worker model runs only for an order without edits or one whose
+    /// edits did not apply. Off: every order goes to a worker, as before.
+    #[serde(default = "default_swarm_direct_edits")]
+    pub swarm_direct_edits: bool,
     /// Per-role agent assignments written by `devcode setup` (orchestrator / coding / research).
     /// When `setup_completed` is true these take precedence over the legacy
     /// `local_model` / `*_think` / `cloud_backend` fields above.
@@ -377,6 +382,10 @@ fn default_swarm_direct_evidence() -> bool {
     true
 }
 
+fn default_swarm_direct_edits() -> bool {
+    true
+}
+
 fn default_swarm_max_rounds() -> usize {
     2
 }
@@ -420,6 +429,7 @@ impl Default for DevcodeConfig {
             swarm_worker_timeout_secs: default_swarm_worker_timeout_secs(),
             swarm_scout: false,
             swarm_direct_evidence: default_swarm_direct_evidence(),
+            swarm_direct_edits: default_swarm_direct_edits(),
             agents: AgentsConfig::all_local("inkling-2-mini-64k:latest"),
             setup_completed: false,
             ui: UiConfig::default(),
@@ -700,5 +710,14 @@ model = "mid:12b"
         assert!(cfg.swarm_direct_evidence);
         let cfg = DevcodeConfig::from_layers(None, table("swarm_direct_evidence = false")).unwrap();
         assert!(!cfg.swarm_direct_evidence);
+    }
+
+    #[test]
+    fn swarm_direct_edits_is_on_unless_a_layer_turns_it_off() {
+        let cfg = DevcodeConfig::from_layers(None, None).unwrap();
+        assert!(cfg.swarm_direct_edits);
+        assert!(DevcodeConfig::default().swarm_direct_edits);
+        let cfg = DevcodeConfig::from_layers(None, table("swarm_direct_edits = false")).unwrap();
+        assert!(!cfg.swarm_direct_edits);
     }
 }
