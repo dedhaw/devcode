@@ -827,7 +827,8 @@ impl EventSink for TurnUiSession {
     }
 }
 
-/// Renders the startup REPL welcome card showing `OxMode`, local Ollama config, and Cloud Lead.
+/// Renders the startup REPL welcome line: a short greeting plus the three model tiers
+/// (SageOx / local / Cloud Lead) so the user knows what will drive each turn.
 pub fn print_repl_banner(orch: &HybridOrchestrator) {
     let style = TerminalStyle::detect();
     let version = env!("CARGO_PKG_VERSION");
@@ -835,71 +836,27 @@ pub fn print_repl_banner(orch: &HybridOrchestrator) {
     let (ox_dot, ox_desc) = format_ox_banner_line(&orch.ox, &style);
     let local_dot = style.paint_out("32", "●");
     let local_desc = format!(
-        "{} {}",
+        "{} · (scout={}, build={})",
         orch.config.local_model,
-        style.paint_out(
-            "2",
-            &format!(
-                "(scout={} · build={})",
-                orch.config.scout_think.as_ollama_str(),
-                orch.config.builder_think.as_ollama_str()
-            )
-        )
+        orch.config.scout_think.as_ollama_str(),
+        orch.config.builder_think.as_ollama_str()
     );
 
-    let (cloud_dot, cloud_desc) = if let Some(cloud) = &orch.cloud {
-        (
-            style.paint_out("36", "●"),
-            format!(
-                "{} {}",
-                cloud.name(),
-                style.paint_out("2", &format!("({})", cloud.model_id()))
-            ),
-        )
-    } else {
-        (
-            style.paint_out("2", "○"),
-            style.paint_out("2", "local-only (type `/login` to add a subscription)"),
-        )
+    let cloud_desc = match &orch.cloud {
+        Some(cloud) => format!("{} ({})", cloud.name(), cloud.model_id()),
+        None => "local-only (type `/login` to add a Cloud Lead)".to_string(),
     };
 
-    let border_top = style.paint_out(
-        "2",
-        &format!("╭─ devcode v{version} · Ox-First Hybrid Rust Harness"),
-    );
-    let border_bot = style.paint_out("2", "╰────────────────────────────────────────────────────");
-    let pipe = style.paint_out("2", "│");
+    let cloud_dot = if orch.cloud.is_some() {
+        style.paint_out("36", "●")
+    } else {
+        style.paint_out("2", "○")
+    };
 
-    let st = orch.repo_cache.last_stats;
-    let cache_dot = style.paint_out("32", "●");
-    let cache_desc = format!(
-        "{} files · {} symbols {}",
-        st.total_files,
-        st.total_symbols,
-        style.paint_out(
-            "2",
-            &format!("({} disk hits · `/map` to inspect)", st.cache_hits)
-        )
-    );
-
-    println!("\n{border_top}");
     println!(
-        "{pipe}  {:<8} {ox_dot} {ox_desc}",
-        style.paint_out("1", "SageOx")
+        "\n  devcode v{version} · {ox_dot} {ox_desc}\n  {local_dot} {local_desc}\n  {cloud_dot} {cloud_desc}\n",
     );
-    println!(
-        "{pipe}  {:<8} {local_dot} {local_desc}",
-        style.paint_out("1", "Local")
-    );
-    println!(
-        "{pipe}  {:<8} {cloud_dot} {cloud_desc}",
-        style.paint_out("1", "Cloud")
-    );
-    println!(
-        "{pipe}  {:<8} {cache_dot} {cache_desc}",
-        style.paint_out("1", "Cache")
-    );
-    println!("{border_bot}\n");
+    println!("  Type your task, or /help for commands.\n");
 }
 
 fn format_ox_banner_line(ox: &OxRuntime, style: &TerminalStyle) -> (String, String) {
