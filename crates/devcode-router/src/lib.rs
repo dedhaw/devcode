@@ -27,6 +27,7 @@ use devcode_providers::{
 use devcode_tools::{is_verification_command, ToolExecutor};
 use serde::Deserialize;
 
+mod direct_apply;
 mod evidence;
 
 /// Background SageOx telemetry (`session log`, murmurs) must never hold a turn open.
@@ -2463,28 +2464,56 @@ Respond ONLY with a valid JSON object matching this schema:\n\
     fn swarm_context_pack(&self, task: &str) -> Option<String> {
         const MAX_FILE_LINES: usize = SWARM_PACK_MAX_FILE_LINES;
         const MAX_PACK_CHARS: usize = SWARM_PACK_MAX_CHARS;
-        let targets = self.repo_cache.match_relevant_targets(task, 8)?;
+        let targets = self.repo_cache.match_relevant_targets(task, 8);
+        // Files the task names by path come first and are shown further down: the
+        // orchestrator can only write an exact edit for text it has in front of it.
+        let named = task_named_files(&self.tools.repo_root, task);
+        if targets.is_none() && named.is_empty() {
+            return None;
+        }
+        let targets = targets.unwrap_or_default();
+        let mut paths: Vec<&str> = named.iter().map(String::as_str).collect();
+        for line in targets.lines() {
+            if let Some(path) = target_line_path(line) {
+                if !paths
+                    .iter()
+                    .any(|p| order_file_key(p) == order_file_key(path))
+                {
+                    paths.push(path);
+                }
+            }
+        }
         let mut pack = format!("Files matched to the task:\n{targets}\n");
         let mut inlined = 0usize;
-        for line in targets.lines() {
-            let Some(path) = target_line_path(line) else {
-                continue;
-            };
+        for (n, path) in paths.into_iter().enumerate() {
+            let is_named = n < named.len();
             let Ok(text) = std::fs::read_to_string(self.tools.repo_root.join(path)) else {
                 continue;
             };
             let total = text.lines().count();
+            let max_lines = if is_named {
+                SWARM_PACK_NAMED_FILE_LINES
+            } else {
+                MAX_FILE_LINES
+            };
+            // Once the named files are in, the rest only fill a smaller budget: an
+            // orchestrator without a prompt cache reads every token before it writes.
+            let budget = if named.is_empty() || is_named {
+                MAX_PACK_CHARS
+            } else {
+                SWARM_PACK_NAMED_REST_CHARS
+            };
             let mut block = format!("\n=== {path} ({total} lines) ===\n");
-            for (n, l) in text.lines().take(MAX_FILE_LINES).enumerate() {
+            for (n, l) in text.lines().take(max_lines).enumerate() {
                 block.push_str(&format!("{:>4} | {l}\n", n + 1));
             }
-            if total > MAX_FILE_LINES {
+            if total > max_lines {
                 block.push_str(&format!(
                     "... ({} more lines not shown; tell the worker to read the window it needs)\n",
-                    total - MAX_FILE_LINES
+                    total - max_lines
                 ));
             }
-            if pack.len() + block.len() > MAX_PACK_CHARS {
+            if pack.len() + block.len() > budget {
                 pack.push_str(&format!("\n=== {path} ({total} lines) === not inlined (size budget); tell the worker which window to read\n"));
                 continue;
             }
@@ -2898,6 +2927,67 @@ Respond ONLY with a valid JSON object matching this schema:\n\
             let mut statuses: Vec<Option<String>> = vec![None; total];
             let mut failed_orders = 0usize;
             let mut waves = 0usize;
+            // Orders whose planned edits apply are done here, with no model call, before
+            // any wave is built; `apply_failures` holds why for the ones that did not.
+            let mut applied = 0usize;
+            let mut apply_failures: Vec<Option<String>> = vec![None; total];
+            if self.config.swarm_direct_edits {
+                for idx in 0..total {
+                    let order = &plan.work_orders[idx];
+                    if order.edits.is_empty() {
+                        continue;
+                    }
+                    match self.apply_order_edits(idx, order).await {
+                        Ok(summary) if !order.remaining.trim().is_empty() => {
+                            // The edits were only part of the order: a worker does the rest.
+                            sink.on_event(TurnEvent::PhaseStarted {
+                                label: format!(
+                                    "Swarm: applied the exact edits of order {}/{total}, a worker finishes it",
+                                    idx + 1
+                                ),
+                            });
+                            let order = &mut plan.work_orders[idx];
+                            order.instructions = format!(
+                                "devcode has ALREADY applied this order's exact edits ({summary}); they are on disk, so do not make them again. Still to do, and the only thing you do:\n{}\n\nContext for the whole order: {}",
+                                order.remaining.trim(),
+                                order.instructions.trim()
+                            );
+                            order.edits.clear();
+                            let _ = self.repo_cache.refresh_incremental();
+                        }
+                        Ok(summary) => {
+                            applied += 1;
+                            sink.on_event(TurnEvent::PhaseStarted {
+                                label: format!(
+                                    "Swarm: applied order {}/{total} directly ({})",
+                                    idx + 1,
+                                    order.files.join(", ")
+                                ),
+                            });
+                            let status = format!("Applied by devcode: {summary}");
+                            if let Some(flight) = self.swarm_flight().as_mut() {
+                                flight.finished.push(format!(
+                                    "{}. {} - {status}",
+                                    idx + 1,
+                                    titles[idx]
+                                ));
+                            }
+                            statuses[idx] = Some(status);
+                        }
+                        Err(why) => apply_failures[idx] = Some(why),
+                    }
+                }
+                if applied > 0 {
+                    // Workers of this round, the final command and a fix round read the new text.
+                    let _ = self.repo_cache.refresh_incremental();
+                    timing.push(format!(
+                        "applied {}s ({applied} order{})",
+                        phase.elapsed().as_secs(),
+                        if applied == 1 { "" } else { "s" }
+                    ));
+                }
+            }
+            let phase = Instant::now();
             while let Some(wave) = next_swarm_wave(&plan.work_orders, &statuses, parallel) {
                 waves += 1;
                 let alone = wave.len() == 1;
@@ -2926,7 +3016,12 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                 let briefs: Vec<(usize, String, Vec<String>)> = wave
                     .iter()
                     .map(|&idx| {
-                        let order = &plan.work_orders[idx];
+                        let mut order = std::borrow::Cow::Borrowed(&plan.work_orders[idx]);
+                        if let Some(why) = &apply_failures[idx] {
+                            order.to_mut().instructions.push_str(&format!(
+                                "\n\ndevcode tried to apply the planned edits below itself and could not, so none of them were written. {why}"
+                            ));
+                        }
                         let snapshot = snapshot_order_files(&this.tools.repo_root, &order.files);
                         let input = order.render(
                             idx,
@@ -2973,11 +3068,14 @@ Respond ONLY with a valid JSON object matching this schema:\n\
                     status.as_deref().unwrap_or("not run")
                 ));
             }
-            timing.push(format!(
-                "workers {}s ({total} in {waves} wave{})",
-                phase.elapsed().as_secs(),
-                if waves == 1 { "" } else { "s" }
-            ));
+            if waves > 0 {
+                timing.push(format!(
+                    "workers {}s ({} in {waves} wave{})",
+                    phase.elapsed().as_secs(),
+                    total - applied,
+                    if waves == 1 { "" } else { "s" }
+                ));
+            }
 
             let cmd = plan
                 .final_verify
@@ -3288,6 +3386,98 @@ Respond ONLY with a valid JSON object matching this schema:\n\
         result.fail(format!("not finished after {max_steps} steps"))
     }
 
+    /// Writes one order's planned edits without a model call and returns a summary per
+    /// file. All of the order's files are computed first and written only if every edit
+    /// applies; a write that fails part way puts back what was already written. The
+    /// error says which edit failed and why, for the worker that takes the order over.
+    async fn apply_order_edits(
+        &self,
+        idx: usize,
+        order: &WorkOrder,
+    ) -> std::result::Result<String, String> {
+        let root = &self.tools.repo_root;
+        // Edit numbers per file, files in the order the edits first name them.
+        let mut by_file: Vec<(&str, Vec<usize>)> = Vec::new();
+        for (n, edit) in order.edits.iter().enumerate() {
+            let key = order_file_key(&edit.file);
+            match by_file.iter_mut().find(|(f, _)| order_file_key(f) == key) {
+                Some((_, numbers)) => numbers.push(n),
+                None => by_file.push((edit.file.as_str(), vec![n])),
+            }
+        }
+        // (file, text before or `None` for a new file, text after)
+        let mut staged: Vec<(&str, Option<String>, String)> = Vec::new();
+        for (file, numbers) in &by_file {
+            let before = direct_edit_source(root, file)
+                .map_err(|why| format!("Edit {} (`{file}`): {why}", numbers[0] + 1))?;
+            let specs: Vec<direct_apply::EditSpec> = numbers
+                .iter()
+                .map(|&n| direct_apply::EditSpec {
+                    old: &order.edits[n].old,
+                    new: &order.edits[n].new,
+                })
+                .collect();
+            let after = direct_apply::apply_edits(before.as_deref(), &specs)
+                .map_err(|(i, err)| format!("Edit {} (`{file}`): {err}", numbers[i] + 1))?;
+            staged.push((file, before, after));
+        }
+        for (n, (file, before, after)) in staged.iter().enumerate() {
+            let Err(why) = self.write_planned(idx, file, before.is_some(), after).await else {
+                continue;
+            };
+            for (file, before, _) in &staged[..n] {
+                match before {
+                    Some(text) => {
+                        let _ = self.write_planned(idx, file, true, text).await;
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(root.join(file));
+                    }
+                }
+            }
+            return Err(format!("Writing `{file}` failed: {why}"));
+        }
+        let mut summaries = Vec::new();
+        for (file, before, after) in &staged {
+            summaries.push(direct_apply::summarize(file, before.as_deref(), after));
+            if let Some(flight) = self.swarm_flight().as_mut() {
+                if !flight.edited.iter().any(|p| p == file) {
+                    flight.edited.push((*file).to_string());
+                }
+            }
+        }
+        Ok(summaries.join("; "))
+    }
+
+    /// One whole-file write through the tool executor, so its path, sandbox and secret
+    /// rules hold for direct edits as they do for a worker's.
+    async fn write_planned(
+        &self,
+        idx: usize,
+        file: &str,
+        existed: bool,
+        content: &str,
+    ) -> std::result::Result<(), String> {
+        // `write_file` refuses to overwrite a file that was not read; devcode just read it.
+        if existed {
+            self.tools
+                .read_tracker
+                .record_read(&self.tools.repo_root.join(file));
+        }
+        let outcome = self
+            .tools
+            .execute(&ToolCall {
+                id: format!("swarm_apply_{}", idx + 1),
+                name: "write_file".to_string(),
+                arguments: serde_json::json!({ "path": file, "content": content }),
+            })
+            .await;
+        if outcome.is_error {
+            return Err(collapse_inline(&outcome.output, 200));
+        }
+        Ok(())
+    }
+
     fn note_swarm_edit(&self, call: &ToolCall) {
         let Some(path) = call.arguments.get("path").and_then(|v| v.as_str()) else {
             return;
@@ -3329,23 +3519,14 @@ Respond ONLY with a valid JSON object matching this schema:\n\
         } else {
             "Scout findings (evidence only - trust only quoted, read lines)"
         };
-        let prompt = format!(
-            "You are the orchestrator of a swarm of small coding models. Task: {task}\n\n\
-{evidence_label}:\n{scout_brief}\n\n\
-{situation}\n\n\
-The workers are small models that need exact direction. Each one starts with an empty context and sees only its own work order. Up to {parallel} run at the same time when their `files` do not overlap. Rules:\n\
-- 1 to {max_orders} work orders; one worker edits one file or one tightly coupled change. Use a single order when the task is small. Two orders must not edit the same file.\n\
-- Workers cannot see each other's work, so repeat in every order the exact names, signatures and types it relies on from the others. Set `depends_on` (1-based order numbers) only when a worker truly has to read what an earlier one wrote; it then waits for it.\n\
-- `instructions` must be copy-and-apply: the file path, the symbol, the read window, verbatim old text and new text where the Scout quoted it, exact new signatures, names and imports, and what must not be touched. State every decision; the worker must not have to design anything.\n\
-- Each worker is handed the current contents of the files in its `files` (the first {snapshot_lines} lines of each), so list every file it edits there. It reads anything else itself.\n\
-- `verify` is a cheap command that can pass as soon as that single order is done, or an empty string. It is skipped while other workers are running, so do not rely on it.\n\
-- Keep `instructions` short enough to write quickly: quote only the lines that change, not whole files.\n\
-- `final_verify` is the one command that proves the whole task (the full test command).\n\n\
-Respond ONLY with a JSON object:\n\
-{{\"summary\": \"one sentence\", \"work_orders\": [{{\"title\": \"...\", \"files\": [\"path\"], \"depends_on\": [], \"instructions\": \"...\", \"verify\": \"...\"}}], \"final_verify\": \"...\"}}",
-            max_orders = self.config.swarm_max_orders.max(1),
-            parallel = self.config.swarm_parallel.max(1),
-            snapshot_lines = SNAPSHOT_FILE_LINES,
+        let prompt = swarm_plan_prompt(
+            task,
+            evidence_label,
+            scout_brief,
+            &situation,
+            self.config.swarm_parallel.max(1),
+            self.config.swarm_max_orders.max(1),
+            self.config.swarm_direct_edits,
         );
         let mut dialogue = vec![Message::user(prompt)];
         let mut think = self.config.swarm_plan_think;
@@ -3367,14 +3548,7 @@ Respond ONLY with a JSON object:\n\
             match parse_swarm_plan(&raw, self.config.swarm_max_orders.max(1)) {
                 Ok(mut plan) => {
                     for order in &mut plan.work_orders {
-                        let mut files: Vec<String> = Vec::new();
-                        for raw in &order.files {
-                            let clean = clean_order_file(&self.tools.repo_root, raw);
-                            if !clean.is_empty() && !files.contains(&clean) {
-                                files.push(clean);
-                            }
-                        }
-                        order.files = files;
+                        clean_order_paths(&self.tools.repo_root, order);
                     }
                     return plan;
                 }
@@ -3423,6 +3597,8 @@ Respond ONLY with a JSON object:\n\
                     None => task.to_string(),
                 },
                 verify: String::new(),
+                edits: Vec::new(),
+                remaining: String::new(),
             }],
             final_verify: None,
         }
@@ -3537,16 +3713,17 @@ enum SwarmRequest {
 struct SwarmInFlight {
     user_input: String,
     workers_started: usize,
-    /// One `n. title - status` line per worker that returned.
+    /// One `n. title - status` line per worker that returned or order devcode applied.
     finished: Vec<String>,
     /// Paths workers changed with `edit_file` / `write_file`, including workers still running.
     edited: Vec<String>,
 }
 
 impl SwarmInFlight {
-    /// `None` when no worker had started, so nothing can have changed.
+    /// `None` when no worker had started and no order was applied directly, so nothing
+    /// can have changed.
     fn interrupt_note(&self) -> Option<String> {
-        if self.workers_started == 0 {
+        if self.workers_started == 0 && self.finished.is_empty() {
             return None;
         }
         let mut note = String::from(
@@ -3558,7 +3735,12 @@ impl SwarmInFlight {
                 self.finished.join("\n")
             ));
         }
-        let running = self.workers_started.saturating_sub(self.finished.len());
+        let by_workers = self
+            .finished
+            .iter()
+            .filter(|line| !line.contains(" - Applied by devcode: "))
+            .count();
+        let running = self.workers_started.saturating_sub(by_workers);
         if running > 0 {
             note.push_str(&format!(
                 "\n{running} worker(s) were stopped mid-order; their work may be partial."
@@ -3615,6 +3797,29 @@ fn bash_outcome_succeeded(output: &str, is_error: bool) -> bool {
 
 /// One spelling per path, relative to the repo, so the same-file guard is not fooled
 /// by `./src/a.rs` against `src/a.rs` or an absolute path.
+/// Repo-relative files the task text names by path (`src/store.rs`), in the order
+/// they appear. A bare file name without a directory does not count.
+fn task_named_files(repo_root: &std::path::Path, task: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for word in
+        task.split(|c: char| c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '(' | ')' | ','))
+    {
+        let word = word.trim_end_matches(['.', ':', ';']);
+        if !word.contains('/') || word.contains("..") || word.starts_with('/') || word.len() > 200 {
+            continue;
+        }
+        let rel = clean_order_file(repo_root, word);
+        if rel.is_empty() || found.contains(&rel) || !repo_root.join(&rel).is_file() {
+            continue;
+        }
+        found.push(rel);
+        if found.len() == 4 {
+            break;
+        }
+    }
+    found
+}
+
 fn clean_order_file(repo_root: &std::path::Path, raw: &str) -> String {
     use std::path::{Component, Path, PathBuf};
     let trimmed = raw
@@ -3635,6 +3840,79 @@ fn clean_order_file(repo_root: &std::path::Path, raw: &str) -> String {
         }
     }
     clean.to_string_lossy().into_owned()
+}
+
+/// Gives every path of an order the one spelling [`clean_order_file`] produces. A file
+/// named only by an edit joins `files`, so the same-file guard and the worker's
+/// snapshot cover it too.
+fn clean_order_paths(repo_root: &std::path::Path, order: &mut WorkOrder) {
+    let mut files: Vec<String> = Vec::new();
+    for raw in &order.files {
+        let clean = clean_order_file(repo_root, raw);
+        if !clean.is_empty() && !files.contains(&clean) {
+            files.push(clean);
+        }
+    }
+    for edit in &mut order.edits {
+        edit.file = clean_order_file(repo_root, &edit.file);
+        if !edit.file.is_empty() && !files.contains(&edit.file) {
+            files.push(edit.file.clone());
+        }
+    }
+    order.edits.retain(|edit| !edit.file.is_empty());
+    order.files = files;
+}
+
+/// The planning prompt. With `direct_edits` the orchestrator returns its changes as
+/// data devcode applies itself, so the edit text is written once instead of once in
+/// `instructions` and again by a worker. Without it the wording is exactly what it
+/// was before direct edits existed: planning is sensitive to prompt changes.
+fn swarm_plan_prompt(
+    task: &str,
+    evidence_label: &str,
+    scout_brief: &str,
+    situation: &str,
+    parallel: usize,
+    max_orders: usize,
+    direct_edits: bool,
+) -> String {
+    let rules = if direct_edits {
+        format!(
+            "devcode applies each order's `edits` itself, exactly as written, before any worker runs. An order whose edits are complete needs no worker. A worker (a small model that starts with an empty context and sees only its own work order) runs only for an order without edits, or one whose edits did not apply. Up to {parallel} run at the same time when their `files` do not overlap. Rules:\n\
+- 1 to {max_orders} work orders; one order is one file or one tightly coupled change. Use a single order when the task is small. Two orders must not edit the same file.\n\
+- Give every change as an entry of `edits` whenever the current text is in the evidence above. `file` is the repo-relative path. `old` is verbatim text of the file as it is now, indentation included, that occurs exactly once in that file; keep it as small as stays unique. `new` replaces it. An empty `old` appends `new` to the end of the file, or creates the file when it does not exist. Several edits to one file apply in order, each against the result of the one before. If one edit of an order does not apply, none of that order's edits are written.\n\
+- When an order has `edits`, its `instructions` are one or two sentences of intent plus the names it relies on. They are read only if an edit fails to apply, so do NOT repeat the edit text there: every changed line is written once, in `edits`.\n\
+- Applied edits FINISH an order: nothing else in it gets done. If part of an order cannot be an exact edit (for example it adds to code that is not quoted above), put that part in `remaining` as copy-and-apply instructions; a worker then does only that part after the edits are applied. Leave `remaining` empty when the edits are the whole order. Check before answering that every requirement of the task is covered by some edit or some `remaining` or some worker order.\n\
+- An order whose current text is not quoted in the evidence keeps `edits` empty and gets copy-and-apply `instructions` for a worker: the file path, the symbol, the read window, exact new signatures, names and imports, and what must not be touched. State every decision; the worker must not have to design anything. Workers cannot see each other's work, so repeat there the exact names, signatures and types the order relies on from the others.\n\
+- `depends_on` (1-based order numbers) is only for orders a worker has to run, when that worker truly has to read what an earlier order wrote; it then waits for it. Orders with complete edits need none.\n\
+- List every file an order changes in `files`. A worker is handed their current contents (the first {snapshot_lines} lines of each) and reads anything else itself.\n\
+- `verify` is a cheap command that can pass as soon as that single order is done, or an empty string. It is skipped while other orders are in progress, so do not rely on it.\n\
+- `final_verify` is the one command that proves the whole task (the full test command).\n\n\
+Respond ONLY with a JSON object:\n\
+{{\"summary\": \"one sentence\", \"work_orders\": [{{\"title\": \"...\", \"files\": [\"path\"], \"depends_on\": [], \"instructions\": \"...\", \"edits\": [{{\"file\": \"path\", \"old\": \"...\", \"new\": \"...\"}}], \"remaining\": \"\", \"verify\": \"...\"}}], \"final_verify\": \"...\"}}",
+            snapshot_lines = SNAPSHOT_FILE_LINES,
+        )
+    } else {
+        format!(
+            "The workers are small models that need exact direction. Each one starts with an empty context and sees only its own work order. Up to {parallel} run at the same time when their `files` do not overlap. Rules:\n\
+- 1 to {max_orders} work orders; one worker edits one file or one tightly coupled change. Use a single order when the task is small. Two orders must not edit the same file.\n\
+- Workers cannot see each other's work, so repeat in every order the exact names, signatures and types it relies on from the others. Set `depends_on` (1-based order numbers) only when a worker truly has to read what an earlier one wrote; it then waits for it.\n\
+- `instructions` must be copy-and-apply: the file path, the symbol, the read window, verbatim old text and new text where the Scout quoted it, exact new signatures, names and imports, and what must not be touched. State every decision; the worker must not have to design anything.\n\
+- Each worker is handed the current contents of the files in its `files` (the first {snapshot_lines} lines of each), so list every file it edits there. It reads anything else itself.\n\
+- `verify` is a cheap command that can pass as soon as that single order is done, or an empty string. It is skipped while other workers are running, so do not rely on it.\n\
+- Keep `instructions` short enough to write quickly: quote only the lines that change, not whole files.\n\
+- `final_verify` is the one command that proves the whole task (the full test command).\n\n\
+Respond ONLY with a JSON object:\n\
+{{\"summary\": \"one sentence\", \"work_orders\": [{{\"title\": \"...\", \"files\": [\"path\"], \"depends_on\": [], \"instructions\": \"...\", \"verify\": \"...\"}}], \"final_verify\": \"...\"}}",
+            snapshot_lines = SNAPSHOT_FILE_LINES,
+        )
+    };
+    format!(
+        "You are the orchestrator of a swarm of small coding models. Task: {task}\n\n\
+{evidence_label}:\n{scout_brief}\n\n\
+{situation}\n\n\
+{rules}"
+    )
 }
 
 /// Comparison key for the same-file guard: the default macOS and Windows volumes
@@ -3915,6 +4193,44 @@ struct WorkOrder {
     instructions: String,
     #[serde(default)]
     verify: String,
+    /// The order's changes as data devcode can apply without a model call.
+    #[serde(default, deserialize_with = "lenient_edits")]
+    edits: Vec<PlannedEdit>,
+    /// Work of this order that `edits` does not cover. Not empty means a worker still
+    /// runs after the edits are applied; without it, applied edits finish the order.
+    #[serde(default, alias = "rest", deserialize_with = "lenient_text")]
+    remaining: String,
+}
+
+/// A string field a model may fill with null or something else: that reads as empty.
+fn lenient_text<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(text) => text,
+        _ => String::new(),
+    })
+}
+
+/// One exact replacement the orchestrator planned. `old` must occur exactly once in
+/// `file`; an empty `old` appends `new` to the file, or creates it.
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+struct PlannedEdit {
+    #[serde(alias = "path")]
+    file: String,
+    #[serde(default, alias = "old_text", alias = "target")]
+    old: String,
+    #[serde(default, alias = "new_text", alias = "replacement")]
+    new: String,
+}
+
+/// `edits` of any other shape (null, a string, an entry without a file) reads as no
+/// edits at all, never as some of them: the order then goes to a worker whole, where
+/// a partly read list would be applied as if it were the complete change.
+fn lenient_edits<'de, D>(deserializer: D) -> std::result::Result<Vec<PlannedEdit>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 impl WorkOrder {
@@ -3939,6 +4255,29 @@ impl WorkOrder {
             out.push_str(&format!("Files: {}\n", self.files.join(", ")));
         }
         out.push_str(&format!("\n{}\n", self.instructions.trim()));
+        // With planned edits the instructions are only a line of intent, so a worker
+        // that runs for this order needs the edit text itself.
+        if !self.edits.is_empty() {
+            out.push_str("\nPlanned edits for this order, not applied yet. Make them with `edit_file`; where an old text does not match the file, find the real text first:\n");
+            for (n, edit) in self.edits.iter().enumerate() {
+                if edit.old.is_empty() {
+                    out.push_str(&format!(
+                        "{}. `{}` - append to the end of the file (create it if missing)\nNew text:\n{}\n",
+                        n + 1,
+                        edit.file,
+                        edit.new.trim_end()
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "{}. `{}` - replace\nOld text:\n{}\nNew text:\n{}\n",
+                        n + 1,
+                        edit.file,
+                        edit.old.trim_end(),
+                        edit.new.trim_end()
+                    ));
+                }
+            }
+        }
         if let Some(files_now) = files_now {
             out.push_str(&format!("\n{}\n", files_now.trim_end()));
         }
@@ -3986,8 +4325,9 @@ fn parse_swarm_plan(raw: &str, max_orders: usize) -> std::result::Result<SwarmPl
     let json = extract_json_object(raw).ok_or("no JSON object in the reply")?;
     let mut plan: SwarmPlan =
         serde_json::from_str(json).map_err(|e| format!("invalid JSON: {e}"))?;
+    // An order may carry its whole change in `edits` and leave `instructions` empty.
     plan.work_orders
-        .retain(|o| !o.instructions.trim().is_empty());
+        .retain(|o| !o.instructions.trim().is_empty() || !o.edits.is_empty());
     if plan.work_orders.is_empty() {
         return Err("no work order has instructions".to_string());
     }
@@ -4265,6 +4605,10 @@ fn brief_target_windows(repo_root: &std::path::Path, brief: &str) -> Option<Stri
 /// the size of the whole pack.
 const SWARM_PACK_MAX_FILE_LINES: usize = 400;
 const SWARM_PACK_MAX_CHARS: usize = 48_000;
+/// A file the task names by path is shown up to this many lines.
+const SWARM_PACK_NAMED_FILE_LINES: usize = 1_000;
+/// When the task names files, how far other matched files may fill the pack.
+const SWARM_PACK_NAMED_REST_CHARS: usize = 24_000;
 /// Limits of the pack built from a failing command's output.
 /// How a pack built from a failing command's output begins.
 const DIRECT_PACK_OPENING: &str = "Gathered by devcode, not by a model";
@@ -4308,6 +4652,46 @@ fn read_repo_text(repo_root: &std::path::Path, rel: &str) -> Option<String> {
         return None;
     }
     std::fs::read_to_string(path).ok()
+}
+
+/// Current text of a file a planned edit names, `None` when the file does not exist
+/// yet. Refuses anything [`read_repo_text`] would: a path or link that leaves the repo,
+/// a directory, text that is not UTF-8, a file over its size limit.
+fn direct_edit_source(
+    repo_root: &std::path::Path,
+    rel: &str,
+) -> std::result::Result<Option<String>, String> {
+    use std::path::{Component, Path};
+    const OUTSIDE: &str = "the path is outside the repo.";
+    let path = Path::new(rel);
+    if path
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err(OUTSIDE.to_string());
+    }
+    if let Some(text) = read_repo_text(repo_root, rel) {
+        return Ok(Some(text));
+    }
+    let full = repo_root.join(path);
+    if full.symlink_metadata().is_ok() {
+        return Err(
+            "devcode cannot read it as a text file inside the repo (a directory, a link, not UTF-8, or over 2 MB)."
+                .to_string(),
+        );
+    }
+    // A new file: the nearest folder that exists decides where the write would land.
+    let root = repo_root.canonicalize().map_err(|e| e.to_string())?;
+    let inside = full
+        .ancestors()
+        .skip(1)
+        .find_map(|dir| dir.canonicalize().ok())
+        .is_some_and(|dir| dir.starts_with(&root));
+    if inside {
+        Ok(None)
+    } else {
+        Err(OUTSIDE.to_string())
+    }
 }
 
 /// Index of `rel` in `files`, reading it from disk the first time it is named.
@@ -5817,6 +6201,91 @@ mod tests {
     }
 
     #[test]
+    fn swarm_plan_parser_reads_edits_and_survives_malformed_ones() {
+        let plan = parse_swarm_plan(
+            &serde_json::json!({
+                "work_orders": [
+                    {"title": "a", "files": ["src/a.rs"], "instructions": "widen the limit",
+                     "edits": [
+                        {"file": "./src/a.rs", "old": "    9\n", "new": "    10\n"},
+                        {"path": "`src/new.rs`", "new_text": "pub fn added() {}\n"},
+                        {"file": "src/b.rs", "target": "x", "replacement": "y"},
+                        {"file": "src/c.rs", "old_text": "gone"},
+                        {"file": "  ", "old": "x", "new": "y"}
+                     ]},
+                    {"title": "edits only", "instructions": "",
+                     "edits": [{"file": "src/d.rs", "old": "1", "new": "2"}]},
+                    {"title": "null", "instructions": "do b", "edits": null},
+                    {"title": "string", "instructions": "do c", "edits": "replace x with y"},
+                    {"title": "one bad entry", "instructions": "do d",
+                     "edits": [{"file": "src/e.rs", "old": "1", "new": "2"}, {"old": 3}]}
+                ]
+            })
+            .to_string(),
+            6,
+        )
+        .unwrap();
+        assert_eq!(plan.work_orders.len(), 5);
+        let mut first = plan.work_orders[0].clone();
+        assert_eq!(first.edits.len(), 5);
+        clean_order_paths(std::path::Path::new("/repo"), &mut first);
+        let edit = |file: &str, old: &str, new: &str| PlannedEdit {
+            file: file.into(),
+            old: old.into(),
+            new: new.into(),
+        };
+        assert_eq!(
+            first.edits,
+            vec![
+                edit("src/a.rs", "    9\n", "    10\n"),
+                edit("src/new.rs", "", "pub fn added() {}\n"),
+                edit("src/b.rs", "x", "y"),
+                edit("src/c.rs", "gone", ""),
+            ]
+        );
+        assert_eq!(
+            first.files,
+            ["src/a.rs", "src/new.rs", "src/b.rs", "src/c.rs"]
+        );
+        assert_eq!(plan.work_orders[1].edits.len(), 1);
+        for order in &plan.work_orders[2..] {
+            assert!(order.edits.is_empty(), "{}", order.title);
+            assert!(!order.instructions.is_empty());
+        }
+
+        // A worker that runs for an order with edits is shown them.
+        let rendered = first.render(0, &["a".into()], "goal", true, None);
+        assert!(rendered.contains("1. `src/a.rs` - replace\nOld text:\n    9\nNew text:\n    10\n"));
+        assert!(rendered.contains("2. `src/new.rs` - append to the end of the file"));
+        let plain = plan.work_orders[2].render(0, &["a".into()], "goal", true, None);
+        assert!(!plain.contains("Planned edits"));
+    }
+
+    #[test]
+    fn swarm_plan_prompt_asks_for_edits_only_when_direct_edits_is_on() {
+        let prompt = |direct| swarm_plan_prompt("T", "Evidence", "E", "Split.", 3, 6, direct);
+        let off = prompt(false);
+        assert!(!off.contains("`edits`") && !off.contains("\"edits\""));
+        assert!(off.starts_with(
+            "You are the orchestrator of a swarm of small coding models. Task: T\n\nEvidence:\nE\n\nSplit.\n\nThe workers are small models that need exact direction."
+        ));
+        assert!(off.contains("verbatim old text and new text where the Scout quoted it"));
+        assert!(off.ends_with(
+            "\"depends_on\": [], \"instructions\": \"...\", \"verify\": \"...\"}], \"final_verify\": \"...\"}"
+        ));
+
+        let on = prompt(true);
+        assert!(on.starts_with(
+            "You are the orchestrator of a swarm of small coding models. Task: T\n\nEvidence:\nE\n\nSplit.\n\ndevcode applies each order's `edits` itself"
+        ));
+        assert!(
+            on.contains("\"edits\": [{\"file\": \"path\", \"old\": \"...\", \"new\": \"...\"}]")
+        );
+        assert!(on.contains("do NOT repeat the edit text"));
+        assert!(on.contains("Up to 3 run at the same time") && on.contains("1 to 6 work orders"));
+    }
+
+    #[test]
     fn diagnosis_tasks_get_a_scout_and_known_changes_do_not() {
         assert!(needs_investigation(
             "`cargo test` is failing. Find the bug and fix it."
@@ -5840,6 +6309,8 @@ mod tests {
             depends_on: deps.to_vec(),
             instructions: "i".into(),
             verify: String::new(),
+            edits: Vec::new(),
+            remaining: String::new(),
         };
         let orders = vec![
             order(&["a.rs"], &[]),
@@ -7422,6 +7893,337 @@ Verify: cargo test -p core";
             "{}",
             report.answer
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    const STORE_RS: &str = "pub struct Store {\n    items: Vec<u32>,\n}\n\nimpl Store {\n    pub fn len(&self) -> usize {\n        self.items.len()\n    }\n}\n";
+    const PARSER_RS: &str =
+        "pub fn parse(line: &str) -> Vec<&str> {\n    line.split(',').collect()\n}\n";
+    const DIRECT_TASK: &str = "/swarm add is_empty to the store and trim fields in the parser";
+
+    /// A two-file repo the cache matches to [`DIRECT_TASK`], so the plan is the first call.
+    fn write_store_repo(tmp: &std::path::Path) {
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        std::fs::write(tmp.join("src/store.rs"), STORE_RS).unwrap();
+        std::fs::write(tmp.join("src/parser.rs"), PARSER_RS).unwrap();
+    }
+
+    /// Two orders with edits; `parser_old` is the text the second one looks for.
+    fn direct_edit_plan(parser_old: &str) -> (u16, String) {
+        swarm_plan_reply(serde_json::json!({
+            "summary": "is_empty and trimmed fields",
+            "work_orders": [
+                {"title": "store", "files": ["src/store.rs"], "instructions": "Add Store::is_empty.",
+                 "edits": [{"file": "src/store.rs",
+                            "old": "        self.items.len()\n    }\n",
+                            "new": "        self.items.len()\n    }\n\n    pub fn is_empty(&self) -> bool {\n        self.items.is_empty()\n    }\n"}]},
+                {"title": "parser", "files": ["src/parser.rs"], "depends_on": [1],
+                 "instructions": "Trim every field in parse.",
+                 "edits": [
+                    {"file": "src/parser.rs", "old": "pub fn parse(", "new": "pub fn parse_line("},
+                    {"file": "src/parser.rs", "old": parser_old,
+                     "new": "    line.split(',').map(str::trim).collect()\n"}]}
+            ],
+            "final_verify": "test -f src/store.rs"
+        }))
+    }
+
+    #[tokio::test]
+    async fn swarm_applies_planned_edits_itself_without_a_worker() {
+        let (url, served) =
+            serve_fake_ollama(vec![direct_edit_plan("    line.split(',').collect()\n")]).await;
+        let (mut orch, tmp) = orchestrator_against(&url, "swarm-direct-edits").await;
+        write_store_repo(&tmp);
+
+        let report = orch.run_turn(DIRECT_TASK).await.unwrap();
+
+        assert_eq!(served.load(Ordering::SeqCst), 1, "{}", report.answer);
+        let store = std::fs::read_to_string(tmp.join("src/store.rs")).unwrap();
+        assert!(
+            store.contains("    pub fn is_empty(&self) -> bool {\n"),
+            "{store}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.join("src/parser.rs")).unwrap(),
+            "pub fn parse_line(line: &str) -> Vec<&str> {\n    line.split(',').map(str::trim).collect()\n}\n"
+        );
+        for line in [
+            "1. store - Applied by devcode: src/store.rs +4 -0 lines",
+            "2. parser - Applied by devcode: src/parser.rs +2 -2 lines",
+            "Verification: `test -f src/store.rs` passed.",
+        ] {
+            assert!(
+                report.answer.lines().any(|l| l == line),
+                "{}",
+                report.answer
+            );
+        }
+        let timing = report
+            .answer
+            .lines()
+            .find(|l| l.starts_with("Timing: "))
+            .unwrap();
+        assert!(timing.contains(" · applied "), "{timing}");
+        assert!(timing.contains("s (2 orders) · verify "), "{timing}");
+        assert!(!timing.contains("workers"), "{timing}");
+        assert!(!report.answer.contains("workers ("), "{}", report.answer);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn an_order_whose_edits_do_not_apply_goes_to_a_worker_with_the_reason() {
+        let (url, served, requests) = serve_recording_fake_ollama(vec![
+            // The second edit of order 2 quotes text the file does not hold.
+            direct_edit_plan("    line.split(';').collect()\n"),
+            ollama_reply(
+                serde_json::json!({"role": "assistant", "content": "Left as is.\nNo check."}),
+            ),
+        ])
+        .await;
+        let (mut orch, tmp) = orchestrator_against(&url, "swarm-direct-fallback").await;
+        write_store_repo(&tmp);
+
+        let report = orch.run_turn(DIRECT_TASK).await.unwrap();
+
+        assert_eq!(served.load(Ordering::SeqCst), 2, "{}", report.answer);
+        assert!(std::fs::read_to_string(tmp.join("src/store.rs"))
+            .unwrap()
+            .contains("is_empty"));
+        // The first edit of the failed order applied in memory and was not written.
+        assert_eq!(
+            std::fs::read_to_string(tmp.join("src/parser.rs")).unwrap(),
+            PARSER_RS
+        );
+        let requests = requests.lock().unwrap();
+        let messages = request_messages(&requests[1]);
+        let (role, order) = &messages[1];
+        assert_eq!(role, "user");
+        assert!(order.starts_with("Work order 2 of 2: parser\n"), "{order}");
+        assert!(
+            order.contains("could not, so none of them were written. Edit 2 (`src/parser.rs`): old text not found in the file (it starts `line.split(';').collect()`)"),
+            "{order}"
+        );
+        assert!(
+            order.contains("1. `src/parser.rs` - replace\nOld text:\npub fn parse(\nNew text:\npub fn parse_line(\n"),
+            "{order}"
+        );
+        assert!(
+            order.contains("Old text:\n    line.split(';').collect()\nNew text:\n    line.split(',').map(str::trim).collect()\n"),
+            "{order}"
+        );
+        assert!(
+            report
+                .answer
+                .contains("1. store - Applied by devcode: src/store.rs +4 -0 lines\n2. parser - Left as is. No check.\n"),
+            "{}",
+            report.answer
+        );
+        let timing = report
+            .answer
+            .lines()
+            .find(|l| l.starts_with("Timing: "))
+            .unwrap();
+        assert!(timing.contains("s (1 order) · workers "), "{timing}");
+        assert!(timing.contains("s (1 in 1 wave)"), "{timing}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn an_order_with_remaining_work_still_gets_a_worker_after_its_edits() {
+        let plan = swarm_plan_reply(serde_json::json!({
+            "summary": "is_empty and a test",
+            "work_orders": [
+                {"title": "store", "files": ["src/store.rs"], "instructions": "Add Store::is_empty.",
+                 "remaining": "Add a test `empty_store_is_empty` to the test module.",
+                 "edits": [{"file": "src/store.rs",
+                            "old": "        self.items.len()\n    }\n",
+                            "new": "        self.items.len()\n    }\n\n    pub fn is_empty(&self) -> bool {\n        self.items.is_empty()\n    }\n"}]}
+            ],
+            "final_verify": "test -f src/store.rs"
+        }));
+        let (url, served, requests) = serve_recording_fake_ollama(vec![
+            plan,
+            ollama_reply(serde_json::json!({"role": "assistant", "content": "Test added."})),
+        ])
+        .await;
+        let (mut orch, tmp) = orchestrator_against(&url, "swarm-direct-remaining").await;
+        write_store_repo(&tmp);
+
+        let report = orch.run_turn(DIRECT_TASK).await.unwrap();
+
+        assert_eq!(served.load(Ordering::SeqCst), 2, "{}", report.answer);
+        assert!(std::fs::read_to_string(tmp.join("src/store.rs"))
+            .unwrap()
+            .contains("is_empty"));
+        let requests = requests.lock().unwrap();
+        let messages = request_messages(&requests[1]);
+        let (_, order) = &messages[1];
+        assert!(order.contains("ALREADY applied"), "{order}");
+        assert!(order.contains("empty_store_is_empty"), "{order}");
+        assert!(!order.contains("Old text:"), "{order}");
+        // The worker is shown the file as it is after the edits.
+        assert!(order.contains("pub fn is_empty"), "{order}");
+        assert!(
+            report.answer.contains("1. store - Test added."),
+            "{}",
+            report.answer
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn swarm_direct_edits_off_leaves_every_order_to_a_worker() {
+        let done = || ollama_reply(serde_json::json!({"role": "assistant", "content": "Done."}));
+        let (url, served) = serve_fake_ollama(vec![
+            direct_edit_plan("    line.split(',').collect()\n"),
+            done(),
+            done(),
+        ])
+        .await;
+        let (mut orch, tmp) = orchestrator_against(&url, "swarm-direct-edits-off").await;
+        orch.config.swarm_direct_edits = false;
+        write_store_repo(&tmp);
+
+        let report = orch.run_turn(DIRECT_TASK).await.unwrap();
+
+        assert_eq!(served.load(Ordering::SeqCst), 3, "{}", report.answer);
+        assert_eq!(
+            std::fs::read_to_string(tmp.join("src/store.rs")).unwrap(),
+            STORE_RS
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.join("src/parser.rs")).unwrap(),
+            PARSER_RS
+        );
+        assert!(
+            !report.answer.contains("Applied by devcode"),
+            "{}",
+            report.answer
+        );
+        assert!(!report.answer.contains("applied "), "{}", report.answer);
+        assert!(
+            report.answer.contains("s · workers ") && report.answer.contains("s (2 in 2 waves)"),
+            "{}",
+            report.answer
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn planned_edits_with_no_old_text_create_a_file_or_append_to_one() {
+        let (url, served) = serve_fake_ollama(vec![swarm_plan_reply(serde_json::json!({
+            "work_orders": [{
+                "title": "notes and a test module",
+                "instructions": "Add the notes file and a test module to the store.",
+                "edits": [
+                    {"file": "docs/notes/store.md", "old": "", "new": "# Store\n\nHolds items."},
+                    {"file": "./src/store.rs", "old": "", "new": "\n#[cfg(test)]\nmod tests {}\n"},
+                    {"file": "docs/notes/store.md", "old": "Holds items.", "new": "Holds the items."}
+                ]
+            }]
+        }))])
+        .await;
+        let (mut orch, tmp) = orchestrator_against(&url, "swarm-direct-create").await;
+        write_store_repo(&tmp);
+        // No final newline: the appended text must still start on its own line.
+        std::fs::write(tmp.join("src/store.rs"), STORE_RS.trim_end()).unwrap();
+
+        let report = orch.run_turn(DIRECT_TASK).await.unwrap();
+
+        assert_eq!(served.load(Ordering::SeqCst), 1, "{}", report.answer);
+        assert_eq!(
+            std::fs::read_to_string(tmp.join("docs/notes/store.md")).unwrap(),
+            "# Store\n\nHolds the items.\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.join("src/store.rs")).unwrap(),
+            format!("{STORE_RS}\n#[cfg(test)]\nmod tests {{}}\n")
+        );
+        assert!(
+            report.answer.contains(
+                "1. notes and a test module - Applied by devcode: docs/notes/store.md +3 lines (new file); src/store.rs +3 -0 lines\n"
+            ),
+            "{}",
+            report.answer
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn a_write_that_fails_part_way_puts_the_order_s_files_back() {
+        let (url, served, requests) = serve_recording_fake_ollama(vec![
+            swarm_plan_reply(serde_json::json!({
+                "work_orders": [{
+                    "title": "three files",
+                    "instructions": "Rename parse and add notes.",
+                    "edits": [
+                        {"file": "docs/new.md", "old": "", "new": "# New\n"},
+                        {"file": "src/parser.rs", "old": "pub fn parse(", "new": "pub fn parse_line("},
+                        // Its parent is a file, so the edit computes and the write fails.
+                        {"file": "src/store.rs/notes.md", "old": "", "new": "notes\n"}
+                    ]
+                }]
+            })),
+            ollama_reply(serde_json::json!({"role": "assistant", "content": "Done."})),
+        ])
+        .await;
+        let (mut orch, tmp) = orchestrator_against(&url, "swarm-direct-rollback").await;
+        write_store_repo(&tmp);
+
+        let report = orch.run_turn(DIRECT_TASK).await.unwrap();
+
+        assert_eq!(served.load(Ordering::SeqCst), 2, "{}", report.answer);
+        assert!(!tmp.join("docs/new.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(tmp.join("src/parser.rs")).unwrap(),
+            PARSER_RS
+        );
+        let requests = requests.lock().unwrap();
+        let (_, order) = &request_messages(&requests[1])[1];
+        assert!(
+            order.contains("Writing `src/store.rs/notes.md` failed: "),
+            "{order}"
+        );
+        assert!(
+            !report.answer.contains("Applied by devcode"),
+            "{}",
+            report.answer
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn planned_edits_are_read_only_from_inside_the_repo() {
+        let tmp =
+            std::env::temp_dir().join(format!("devcode-direct-source-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("repo/src")).unwrap();
+        std::fs::write(tmp.join("outside.txt"), "secret\n").unwrap();
+        std::fs::write(tmp.join("repo/src/a.rs"), "fn a() {}\n").unwrap();
+        let root = tmp.join("repo");
+
+        assert_eq!(
+            direct_edit_source(&root, "src/a.rs"),
+            Ok(Some("fn a() {}\n".to_string()))
+        );
+        assert_eq!(direct_edit_source(&root, "src/deep/new.rs"), Ok(None));
+        let outside = tmp.join("outside.txt");
+        for path in ["../outside.txt", outside.to_str().unwrap(), "src"] {
+            assert!(direct_edit_source(&root, path).is_err(), "{path}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&tmp, root.join("up")).unwrap();
+            assert!(direct_edit_source(&root, "up/outside.txt").is_err());
+            assert!(direct_edit_source(&root, "up/new.txt").is_err());
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

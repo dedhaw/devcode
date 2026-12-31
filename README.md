@@ -132,9 +132,10 @@ Small local models build well when they get exact direction and a short context.
    - The Scout investigates only when that yields nothing to read: the task names no command, the command passes, or its output points at no file in the repo. It starts from the command's output and returns a short brief; devcode attaches the lines the brief names.
 
    devcode runs a command from the task only if every part of it is a build or test command (`cd <dir> &&` is allowed); pipes, redirections, `;`, and flags that rewrite files or never exit (`--fix`, `--watch`, ...) rule it out. It runs in the same sandbox and with the same time limit as the final verification.
-2. The orchestrator writes 1–6 **work orders** (`swarm_max_orders`): file, symbol, the lines that change, what not to touch, and optional `depends_on`.
-3. The coding model executes the orders, each in a fresh context that holds only that order and the current contents of its files (so a worker can edit without a read step). Orders that touch different files run **in parallel**, up to `swarm_parallel` (default 3); an order with `depends_on` waits for those orders.
-4. devcode runs the orchestrator's final verification command. If it fails, the orchestrator reads the output and writes fix orders, up to `swarm_max_rounds` (default 2) times.
+2. The orchestrator writes 1–6 **work orders** (`swarm_max_orders`): file, symbol, the lines that change, what not to touch, and optional `depends_on`. Where it has the current text in front of it, it gives the change as exact `edits`: the file, the text there now, and the text that replaces it.
+3. devcode applies those edits itself, with no model call. The old text must occur exactly once in the file; an edit with no old text appends to the file or creates it. An order is all or nothing: if one of its edits does not apply, none of them is written, and the order goes to a worker together with the reason and the planned text. `swarm_direct_edits = false` sends every order to a worker instead. When part of an order cannot be written as an exact edit, the orchestrator puts that part in `remaining` and a worker does only that part after the edits are applied. Files the task names by path are shown to the orchestrator up to 1,000 lines so it can quote them.
+4. The coding model executes the orders that are left (no edits, or edits that did not apply), each in a fresh context that holds only that order and the current contents of its files (so a worker can edit without a read step). Orders that touch different files run **in parallel**, up to `swarm_parallel` (default 3); an order with `depends_on` waits for those orders.
+5. devcode runs the orchestrator's final verification command. If it fails, the orchestrator reads the output and writes fix orders, up to `swarm_max_rounds` (default 2) times.
 
 The report opens with where the evidence came from and ends with where the time went and how fast each role's model ran:
 
@@ -144,6 +145,16 @@ Evidence: devcode ran `cargo test -p core` and read the code it points at (no Sc
 Timing: evidence 4s · plan 18s · workers 35s (3 in 1 wave) · verify 0s
 Models: orchestrator 720 tok @ 61 tok/s, prompt 6.5s · workers (9 calls) 1.9k tok @ 42 tok/s
 ```
+
+A run where devcode applied every order itself has no `workers` part, and its order lines say what changed:
+
+```
+1. Add Store::is_empty - Applied by devcode: src/store.rs +4 -0 lines
+...
+Timing: plan 18s · applied 0s (4 orders) · verify 1s
+```
+
+When some orders still needed a worker, both parts are there: `applied 0s (3 orders) · workers 12s (1 in 1 wave)`.
 
 `evidence` is the time the failing command took; a run that needed the Scout shows `scout` there (after `command` when the command ran first).
 
@@ -169,6 +180,7 @@ In the REPL: `/swarm <task>`, or `/mode swarm` for the next turn.
 | `swarm_worker_timeout_secs` | `900` | Longest one worker may run |
 | `swarm_scout` | `false` | Treat every task as a diagnosis task: no cache-matched files, the failing command or the Scout instead |
 | `swarm_direct_evidence` | `true` | Run the failing command a diagnosis task names and read the failure without the Scout; `false` sends every diagnosis task to the Scout |
+| `swarm_direct_edits` | `true` | Apply the exact edits the orchestrator plans without a worker; `false` leaves every order to a worker |
 | `swarm_max_orders` / `swarm_max_rounds` | `6` / `2` | Orders per round / fix rounds |
 
 **Parallel Ollama by default.** Ollama serves a model's requests one at a time unless it is started with `OLLAMA_NUM_PARALLEL`, and then parallel workers only queue. devcode sets it to `ollama_num_parallel` (default `4`) for you:
