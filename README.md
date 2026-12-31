@@ -143,6 +143,7 @@ In the REPL: `/swarm <task>`, or `/mode swarm` for the next turn.
 | Config key | Default | Meaning |
 | :--- | :--- | :--- |
 | `swarm_parallel` | `3` | Workers that may run at once |
+| `ollama_num_parallel` | `4` | Request slots per model devcode asks Ollama for; `0` leaves the server alone |
 | `swarm_plan_think` | `low` | Thinking level of a local orchestrator while it writes work orders |
 | `swarm_worker_think` | `low` | Thinking level of the workers |
 | `swarm_worker_max_steps` | `24` | Most model steps per worker |
@@ -150,7 +151,13 @@ In the REPL: `/swarm <task>`, or `/mode swarm` for the next turn.
 | `swarm_scout` | `false` | Always run the Scout before planning |
 | `swarm_max_orders` / `swarm_max_rounds` | `6` / `2` | Orders per round / fix rounds |
 
-**Parallel workers need a parallel Ollama.** Ollama serves a model's requests one at a time unless the server is started with `OLLAMA_NUM_PARALLEL` (e.g. `OLLAMA_NUM_PARALLEL=4 ollama serve`); without it, parallel workers queue and finish no sooner than serial ones. Each parallel slot adds context memory for that model.
+**Parallel Ollama by default.** Ollama serves a model's requests one at a time unless it is started with `OLLAMA_NUM_PARALLEL`, and then parallel workers only queue. devcode sets it to `ollama_num_parallel` (default `4`) for you:
+
+- Ollama not running: devcode starts `ollama serve` with the variable set.
+- Ollama running without it (the macOS app, a system service): that server is left alone. devcode starts its own `ollama serve` on the next port (`11435`) with the same model store and uses it for the session. It keeps running for later sessions; models unload from it when idle like on any Ollama server.
+- A server that already has the variable set, or a remote server: used as it is.
+
+Each slot reserves its own context, so a loaded model uses more memory (about 2x for a 9B model at 4 slots and a 98k context). Set `ollama_num_parallel = 0` to keep devcode from touching the server. `devcode doctor` shows what the running server has.
 
 With a local orchestrator that differs from the coding model, `/plan` and 2-strike escalation also go to the orchestrator model.
 

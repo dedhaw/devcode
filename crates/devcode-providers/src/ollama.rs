@@ -189,39 +189,119 @@ impl OllamaProvider {
     }
 
     /// Spawns a detached `ollama serve` (null stdio) and polls until reachable.
-    /// Returns `Ok(true)` if the server is up afterwards, `Ok(false)` if the
-    /// `ollama` binary is missing or the server did not come up in 10s.
+    /// Returns `true` if the server is up afterwards, `false` if the `ollama`
+    /// binary is missing or the server did not come up in 10s.
     pub async fn ensure_server_running(&self) -> bool {
-        if self.is_reachable().await {
-            return true;
+        !matches!(
+            self.ensure_server_with_parallel(0).await,
+            ParallelSlots::Unreachable
+        )
+    }
+
+    /// Makes sure a local Ollama server is up that serves `want` requests per model at
+    /// once (`OLLAMA_NUM_PARALLEL`); `0` only starts the server when it is down.
+    ///
+    /// - Not running: starts `ollama serve` with the variable set.
+    /// - Running with the variable set to anything: left alone (the user's choice wins).
+    /// - Running without it (the macOS app, a system service): that server is not
+    ///   touched. devcode starts, or reuses, its own `ollama serve` on the next port with
+    ///   the same model store, and the caller talks to that one.
+    pub async fn ensure_server_with_parallel(&self, want: usize) -> ParallelSlots {
+        let ollama_host = std::env::var("OLLAMA_HOST").ok();
+        let manageable = local_serve_can_answer(&self.base_url, ollama_host.as_deref());
+        if !self.is_reachable().await {
+            if !manageable || !ollama_binary_exists() {
+                return ParallelSlots::Unreachable;
+            }
+            let inherited = env_parallel();
+            let slots = (want > 0 && inherited.is_none()).then_some(want);
+            spawn_serve(None, slots, None);
+            if !self.wait_reachable(Duration::from_secs(10)).await {
+                return ParallelSlots::Unreachable;
+            }
+            return ParallelSlots::Started(inherited.unwrap_or(want));
         }
-        // `ollama serve` binds its own address, so spawning one cannot help a
-        // URL that points anywhere else.
-        if !local_serve_can_answer(&self.base_url, std::env::var("OLLAMA_HOST").ok().as_deref()) {
-            return false;
+        if want == 0 || !manageable {
+            return ParallelSlots::Unmanaged;
         }
-        if std::process::Command::new("ollama")
-            .arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_err()
-        {
-            return false;
+        let Some(port) = url::Url::parse(&self.base_url)
+            .ok()
+            .and_then(|u| u.port_or_known_default())
+        else {
+            return ParallelSlots::Unmanaged;
+        };
+        let main = find_serve_process(port);
+        if let Some(current) = main.as_ref().and_then(|m| m.num_parallel) {
+            return ParallelSlots::Already(current);
         }
-        let _ = std::process::Command::new("ollama")
-            .arg("serve")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        for _ in 0..20 {
-            tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let Some(side_port) = port.checked_add(1) else {
+            return ParallelSlots::Unmanaged;
+        };
+        let side_host = format!("127.0.0.1:{side_port}");
+        let side_url = format!("http://{side_host}");
+        let side = OllamaProvider::new(&side_url, &self.model, self.num_ctx);
+        let needs_restart = |why: &str| {
+            ParallelSlots::NeedsRestart {
+            want,
+            how: format!(
+                "{why}; restart Ollama with `{NUM_PARALLEL_VAR}={want}` (macOS app: `launchctl setenv {NUM_PARALLEL_VAR} {want}`, then quit and reopen it)"
+            ),
+        }
+        };
+        if side.is_reachable().await {
+            return match find_serve_process(side_port).and_then(|p| p.num_parallel) {
+                Some(slots) => ParallelSlots::Side {
+                    base_url: side_url,
+                    slots,
+                    started: false,
+                },
+                None => needs_restart(&format!(
+                    "port {side_port} is taken by another server, so devcode could not start its own"
+                )),
+            };
+        }
+        if !ollama_binary_exists() {
+            return needs_restart(
+                "the `ollama` command is not on PATH, so devcode could not start its own server",
+            );
+        }
+        let models_dir = main.and_then(|m| m.models_dir);
+        spawn_serve(Some(&side_host), Some(want), models_dir.as_deref());
+        if side.wait_reachable(Duration::from_secs(10)).await {
+            ParallelSlots::Side {
+                base_url: side_url,
+                slots: want,
+                started: true,
+            }
+        } else {
+            needs_restart(&format!(
+                "devcode's own server did not come up on port {side_port}"
+            ))
+        }
+    }
+
+    /// `OLLAMA_NUM_PARALLEL` of the running local server, when it belongs to this user
+    /// and has the variable set. Read-only.
+    #[must_use]
+    pub fn server_num_parallel(&self) -> Option<usize> {
+        let port = url::Url::parse(&self.base_url)
+            .ok()?
+            .port_or_known_default()?;
+        find_serve_process(port)?.num_parallel
+    }
+
+    async fn wait_reachable(&self, limit: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
             if self.is_reachable().await {
                 return true;
             }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        false
     }
 
     #[must_use]
@@ -942,6 +1022,120 @@ fn local_serve_can_answer(base_url: &str, ollama_host: Option<&str>) -> bool {
     is_local && url.port_or_known_default() == Some(serve_port)
 }
 
+const NUM_PARALLEL_VAR: &str = "OLLAMA_NUM_PARALLEL";
+
+/// Outcome of [`OllamaProvider::ensure_server_with_parallel`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParallelSlots {
+    /// The server was already running with this many slots configured.
+    Already(usize),
+    /// devcode started `ollama serve` with this many slots.
+    Started(usize),
+    /// The configured server runs without the setting; use devcode's own server at
+    /// `base_url` instead. `started` is false when an earlier session's was reused.
+    Side {
+        base_url: String,
+        slots: usize,
+        started: bool,
+    },
+    /// The server runs without the setting and devcode could not provide its own.
+    NeedsRestart {
+        want: usize,
+        how: String,
+    },
+    /// Remote server, disabled (`0`), or a server whose settings cannot be read.
+    Unmanaged,
+    Unreachable,
+}
+
+fn env_parallel() -> Option<usize> {
+    std::env::var(NUM_PARALLEL_VAR)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+}
+
+fn ollama_binary_exists() -> bool {
+    std::process::Command::new("ollama")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok()
+}
+
+/// Detached `ollama serve` with null stdio. Only the given variables are added to the
+/// inherited environment.
+fn spawn_serve(host: Option<&str>, slots: Option<usize>, models_dir: Option<&str>) {
+    let mut serve = std::process::Command::new("ollama");
+    serve
+        .arg("serve")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Some(host) = host {
+        serve.env("OLLAMA_HOST", host);
+    }
+    if let Some(slots) = slots {
+        serve.env(NUM_PARALLEL_VAR, slots.to_string());
+    }
+    if let Some(dir) = models_dir {
+        serve.env("OLLAMA_MODELS", dir);
+    }
+    let _ = serve.spawn();
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ServeProcess {
+    num_parallel: Option<usize>,
+    /// `OLLAMA_MODELS` of that server, so a second one can share its model store.
+    models_dir: Option<String>,
+}
+
+/// The `ollama serve` process of this user that listens on `port`, read from `ps`
+/// (`e` prints the environment of the caller's own processes). `None` when there is no
+/// such process or it belongs to another user (a system service).
+fn find_serve_process(port: u16) -> Option<ServeProcess> {
+    if !cfg!(unix) {
+        return None;
+    }
+    let user = std::env::var("USER").ok()?;
+    let out = std::process::Command::new("ps")
+        .args(["eww", "-U", &user, "-o", "command="])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    pick_serve_process(&String::from_utf8_lossy(&out.stdout), port)
+}
+
+fn pick_serve_process(ps_output: &str, port: u16) -> Option<ServeProcess> {
+    ps_output.lines().find_map(|line| {
+        let (_, env) = split_serve_line(line.trim())?;
+        let var = |name: &str| {
+            env.split_whitespace()
+                .find_map(|kv| kv.strip_prefix(name)?.strip_prefix('='))
+        };
+        let listens_on = var("OLLAMA_HOST")
+            .and_then(|host| host.trim_end_matches('/').rsplit_once(':'))
+            .and_then(|(_, p)| p.parse::<u16>().ok())
+            .unwrap_or(11434);
+        (listens_on == port).then(|| ServeProcess {
+            num_parallel: var(NUM_PARALLEL_VAR).and_then(|v| v.parse().ok()),
+            models_dir: var("OLLAMA_MODELS").map(str::to_string),
+        })
+    })
+}
+
+/// Splits `<path>/ollama serve ENV=...` into the command and its environment.
+fn split_serve_line(line: &str) -> Option<(&str, &str)> {
+    let marker = "ollama serve";
+    let at = line.find(marker)?;
+    let (command, rest) = line.split_at(at + marker.len());
+    // The program itself, not a mention of it in another command's arguments.
+    let dir = &command[..at];
+    let is_binary = dir.is_empty() || (dir.ends_with('/') && !dir.contains(' '));
+    (is_binary && (rest.is_empty() || rest.starts_with(' '))).then_some((command, rest))
+}
+
 const LOOP_WINDOW_CHARS: usize = 160;
 const LOOP_MIN_REPEATS: usize = 4;
 
@@ -1130,6 +1324,32 @@ mod tests {
         assert_eq!(resp.tool_calls.len(), 1);
         assert_eq!(resp.tool_calls[0].name, "read_file");
         assert!(sink.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn serve_process_is_matched_by_port_and_reports_its_parallel_setting() {
+        let ps = "\
+/bin/zsh -c ollama serve --help HOME=/Users/u
+/Applications/Ollama.app/Contents/MacOS/Ollama HOME=/Users/u
+/Applications/Ollama.app/Contents/Resources/ollama serve HOME=/Users/u OLLAMA_MODELS=/Users/u/.ollama/models
+ollama serve OLLAMA_HOST=127.0.0.1:11500 OLLAMA_NUM_PARALLEL=4 HOME=/Users/u
+";
+        assert_eq!(
+            pick_serve_process(ps, 11434),
+            Some(ServeProcess {
+                num_parallel: None,
+                models_dir: Some("/Users/u/.ollama/models".to_string())
+            })
+        );
+        assert_eq!(
+            pick_serve_process(ps, 11500),
+            Some(ServeProcess {
+                num_parallel: Some(4),
+                models_dir: None
+            })
+        );
+        assert_eq!(pick_serve_process(ps, 9999), None);
+        assert_eq!(pick_serve_process("grep ollama server.log", 11434), None);
     }
 
     #[test]

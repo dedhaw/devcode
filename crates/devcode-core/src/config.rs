@@ -56,6 +56,12 @@ pub struct DevcodeConfig {
     /// started with `OLLAMA_NUM_PARALLEL` at least this high.
     #[serde(default = "default_swarm_parallel")]
     pub swarm_parallel: usize,
+    /// Requests per model the local Ollama server should serve at once
+    /// (`OLLAMA_NUM_PARALLEL`). devcode starts Ollama with it, and restarts an idle macOS
+    /// Ollama app that runs without it. Each slot reserves its own context, so memory
+    /// per loaded model grows with it. `0` leaves the server alone.
+    #[serde(default = "default_ollama_num_parallel")]
+    pub ollama_num_parallel: usize,
     /// Swarm mode: thinking level for a local orchestrator while it writes work orders.
     /// Low by default: on the benchmark tasks it planned 3-4x faster than xhigh with the
     /// same pass rate. `/plan` keeps the orchestrator's own level.
@@ -331,6 +337,10 @@ fn default_auto_commit() -> bool {
     true
 }
 
+fn default_ollama_num_parallel() -> usize {
+    4
+}
+
 fn default_swarm_parallel() -> usize {
     3
 }
@@ -384,6 +394,7 @@ impl Default for DevcodeConfig {
             swarm_max_rounds: default_swarm_max_rounds(),
             swarm_max_orders: default_swarm_max_orders(),
             swarm_parallel: default_swarm_parallel(),
+            ollama_num_parallel: default_ollama_num_parallel(),
             swarm_plan_think: default_swarm_worker_think(),
             swarm_worker_think: default_swarm_worker_think(),
             swarm_worker_max_steps: default_swarm_worker_max_steps(),
