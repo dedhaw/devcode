@@ -16,6 +16,9 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
+mod pr_staging;
+use pr_staging::PendingBaseline;
+
 const BASH_DEFAULT_TIMEOUT_SECS: u64 = 120;
 /// Session worktrees start without `target/` / `node_modules`, so the first build is cold.
 const BASH_VERIFICATION_TIMEOUT_SECS: u64 = 300;
@@ -44,6 +47,7 @@ pub struct ToolExecutor {
     pub read_tracker: ReadTracker,
     pub ox: OxRuntime,
     pub sandbox_bash: bool,
+    pending_baseline: Arc<PendingBaseline>,
 }
 
 impl ToolExecutor {
@@ -54,7 +58,16 @@ impl ToolExecutor {
             read_tracker: ReadTracker::new(),
             ox,
             sandbox_bash,
+            pending_baseline: Arc::default(),
         }
+    }
+
+    /// Remembers the files that are pending right now as the user's own, so `create_pr` and
+    /// `update_pr` leave them out. Call once at session start, before any tool runs.
+    #[must_use]
+    pub fn with_pending_baseline(mut self) -> Self {
+        self.pending_baseline = Arc::new(PendingBaseline::capture(&self.repo_root));
+        self
     }
 
     /// Minimal (<600 tokens) read-only schema set for Scout (`inkling-2-mini-64k` @ `think: low`).
@@ -581,6 +594,58 @@ impl ToolExecutor {
         ))
     }
 
+    /// Commits the pending changes that belong to this session. Returns the new commit's
+    /// short sha (`None` when there was nothing to commit) and a note on files left out.
+    async fn commit_session_changes(
+        &self,
+        args: &Value,
+        message: &str,
+    ) -> Result<(Option<String>, Option<String>)> {
+        let include: Vec<String> = args
+            .get("include_files")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let baseline = Arc::clone(&self.pending_baseline);
+        let root = self.repo_root.clone();
+        let plan = tokio::task::spawn_blocking(move || baseline.split(&root, &include))
+            .await
+            .context("staging task failed")?
+            .context("failed listing pending changes via `git status`")?;
+        let note = plan.left_out_note();
+        if plan.commit.is_empty() {
+            return Ok((None, note));
+        }
+
+        if plan.left_out.is_empty() {
+            run_cmd_capture(&self.repo_root, "git", &["add", "-A"]).await?;
+            run_cmd_capture(&self.repo_root, "git", &["commit", "-m", message]).await?;
+        } else {
+            // Naming the paths on `commit` too keeps out anything the user had staged.
+            let specs: Vec<String> = plan
+                .commit
+                .iter()
+                .map(|path| format!(":(top,literal){path}"))
+                .collect();
+            let mut add = vec!["add", "-A", "--"];
+            add.extend(specs.iter().map(String::as_str));
+            run_cmd_capture(&self.repo_root, "git", &add).await?;
+            let mut commit = vec!["commit", "-m", message, "--only", "--"];
+            commit.extend(specs.iter().map(String::as_str));
+            run_cmd_capture(&self.repo_root, "git", &commit).await?;
+        }
+        let sha = run_cmd_capture(&self.repo_root, "git", &["rev-parse", "--short", "HEAD"])
+            .await
+            .unwrap_or_default();
+        Ok((Some(sha), note))
+    }
+
     async fn exec_create_pr(&self, args: &Value) -> Result<String> {
         let title = args
             .get("title")
@@ -631,16 +696,14 @@ impl ToolExecutor {
             branch = new_branch;
         }
 
-        // Stage & commit any pending changes in the repository/worktree
-        let status = run_cmd_capture(&self.repo_root, "git", &["status", "--porcelain"]).await?;
+        let (committed, left_out) = self.commit_session_changes(args, commit_message).await?;
         let mut commit_note = String::new();
-        if !status.is_empty() {
-            run_cmd_capture(&self.repo_root, "git", &["add", "-A"]).await?;
-            run_cmd_capture(&self.repo_root, "git", &["commit", "-m", commit_message]).await?;
-            let sha = run_cmd_capture(&self.repo_root, "git", &["rev-parse", "--short", "HEAD"])
-                .await
-                .unwrap_or_default();
+        if let Some(sha) = committed {
             commit_note = format!("Committed changes ({sha}) on `{branch}`.\n");
+        }
+        if let Some(note) = &left_out {
+            commit_note.push_str(note);
+            commit_note.push('\n');
         }
 
         // Verify there is at least 1 commit ahead of the target base branch
@@ -656,7 +719,8 @@ impl ToolExecutor {
         .unwrap_or(0);
         if ahead_count == 0 {
             anyhow::bail!(
-                "branch `{branch}` has 0 commits ahead of `{base}`; make edits before calling `create_pr`"
+                "branch `{branch}` has 0 commits ahead of `{base}`; make edits before calling `create_pr`{}",
+                left_out.map(|note| format!(". {note}")).unwrap_or_default()
             );
         }
 
@@ -741,18 +805,12 @@ impl ToolExecutor {
             );
         }
 
-        let status = run_cmd_capture(&self.repo_root, "git", &["status", "--porcelain"]).await?;
-        let mut notes = Vec::new();
-        if !status.is_empty() {
-            run_cmd_capture(&self.repo_root, "git", &["add", "-A"]).await?;
-            run_cmd_capture(&self.repo_root, "git", &["commit", "-m", commit_message]).await?;
-            let sha = run_cmd_capture(&self.repo_root, "git", &["rev-parse", "--short", "HEAD"])
-                .await
-                .unwrap_or_default();
-            notes.push(format!("Committed changes ({sha}) on `{branch}`."));
-        } else {
-            notes.push(format!("No uncommitted edits; pushing `{branch}`."));
-        }
+        let (committed, left_out) = self.commit_session_changes(args, commit_message).await?;
+        let mut notes = vec![match committed {
+            Some(sha) => format!("Committed changes ({sha}) on `{branch}`."),
+            None => format!("No new edits to commit; pushing `{branch}`."),
+        }];
+        notes.extend(left_out);
 
         run_cmd_capture(&self.repo_root, "git", &["push", "-u", "origin", &branch])
             .await
@@ -1016,6 +1074,7 @@ fn def_create_pr() -> ToolDefinition {
                 "base": { "type": "string", "description": "Target base branch (default: \"main\")." },
                 "branch": { "type": "string", "description": "Optional feature branch name if currently on main/master." },
                 "commit_message": { "type": "string", "description": "Optional commit message if working tree has uncommitted changes." },
+                "include_files": { "type": "array", "items": { "type": "string" }, "description": "Files that were already changed before this session and should be committed too. They are left out by default." },
                 "draft": { "type": "boolean", "description": "Open as a draft pull request (default: false)." }
             },
             "required": ["title", "body"]
@@ -1030,6 +1089,7 @@ fn def_update_pr() -> ToolDefinition {
         parameters: json!({
             "type": "object",
             "properties": {
+                "include_files": { "type": "array", "items": { "type": "string" }, "description": "Files that were already changed before this session and should be committed too. They are left out by default." },
                 "commit_message": { "type": "string", "description": "Commit message for pending edits (default: \"fix: update PR changes\")." },
                 "pr": { "type": "string", "description": "Optional PR number or branch (defaults to current branch's PR)." },
                 "title": { "type": "string", "description": "Optional updated PR title." },
@@ -1354,7 +1414,7 @@ fn format_bash_outcome(
             .any(|s| s.contains("peration not permitted") || s.contains("EPERM"))
     {
         combined.push_str(
-            "[devcode sandbox: bash may only write inside the repository, temp dirs and common tool caches. If this command must write elsewhere, the user can set `sandbox_bash = false` in the devcode config.]\n",
+            "[devcode sandbox: bash may only write inside the repository, temp dirs and common tool caches, and may not read stored credentials (~/.ssh keys, ~/.aws, ...) or install programs into ~/.cargo/bin and similar. If this command needs that, the user can set `sandbox_bash = false` in the devcode config.]\n",
         );
     }
 
@@ -1727,7 +1787,80 @@ fn validate_safe_shell_command(cmd: &str) -> Result<()> {
             anyhow::bail!("blocked potentially destructive command pattern `{pat}`");
         }
     }
+    if let Some(what) = destructive_git_command(cmd) {
+        anyhow::bail!("blocked potentially destructive command: {what}");
+    }
     Ok(())
+}
+
+/// Finds a force push or hard reset however its arguments are ordered or spelled
+/// (`git push origin main --force`, `git -C dir push -uf`, `git push origin +main`).
+/// This catches mistakes; it is not a boundary against a command built to hide itself.
+fn destructive_git_command(cmd: &str) -> Option<&'static str> {
+    let joined = cmd.replace("\\\n", "");
+    split_shell_segments(&joined).iter().find_map(|segment| {
+        let words = shell_words(segment);
+        let program = |word: &str| {
+            let word = word.trim_start_matches(['(', '{', '$', '`']);
+            word.rsplit('/').next().unwrap_or(word).to_ascii_lowercase()
+        };
+        // `bash -c '...'` / `eval '...'`: check the script that is run.
+        if words
+            .iter()
+            .any(|w| matches!(program(w).as_str(), "sh" | "bash" | "zsh" | "dash" | "eval"))
+        {
+            let nested = words
+                .iter()
+                .filter(|w| w.len() < segment.len() && w.contains(char::is_whitespace))
+                .find_map(|script| destructive_git_command(script));
+            if nested.is_some() {
+                return nested;
+            }
+        }
+        words
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| program(w) == "git")
+            .find_map(|(i, _)| destructive_git_args(&words[i + 1..]))
+    })
+}
+
+fn destructive_git_args(args: &[String]) -> Option<&'static str> {
+    let mut args = args
+        .iter()
+        .map(|a| a.trim_end_matches([')', '}', '`']))
+        .filter(|a| !a.is_empty());
+    let subcommand = loop {
+        match args.next()? {
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => {
+                args.next();
+            }
+            option if option.starts_with('-') => {}
+            word => break word,
+        }
+    };
+    // git accepts any unambiguous prefix of a long option, hence `--for` and `--ha`.
+    match subcommand {
+        "push" => args
+            .any(|a| {
+                a.starts_with("--for")
+                    || a.starts_with("--mi")
+                    || (a.starts_with('+') && a.len() > 1)
+                    || is_short_force_flag(a)
+            })
+            .then_some("`git push` that overwrites remote history"),
+        "reset" => args
+            .any(|a| a.starts_with("--ha"))
+            .then_some("`git reset --hard`"),
+        _ => None,
+    }
+}
+
+/// `-f` alone or bundled (`-uf`). What follows `o` in a bundle is that option's value.
+fn is_short_force_flag(arg: &str) -> bool {
+    arg.strip_prefix('-')
+        .filter(|rest| !rest.starts_with('-'))
+        .is_some_and(|rest| rest.chars().take_while(|c| *c != 'o').any(|c| c == 'f'))
 }
 
 /// Splits a shell line into simple commands at `;`, `&`, `|` and newlines outside quotes.
@@ -1956,6 +2089,41 @@ fn resolve_worktree_git_dirs(repo_root: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+/// Bash may write broadly but must not read stored credentials or plant a program that
+/// runs outside the sandbox later. The network stays open: builds download packages.
+/// The last matching rule wins in a profile, so these must follow the `allow` rules.
+fn seatbelt_protection_rules(home: &str) -> String {
+    let vault = devcode_core::config::DevcodeConfig::config_dir().join("auth.json");
+    format!(
+        r##"
+(deny file-read-data
+  (subpath "{home}/.ssh")
+  (subpath "{home}/.aws")
+  (subpath "{home}/.azure")
+  (subpath "{home}/.config/gcloud")
+  (subpath "{home}/.gnupg")
+  (subpath "{home}/.kube")
+  (literal "{home}/.netrc")
+  (literal "{home}/.git-credentials")
+  (literal "{home}/.cargo/credentials")
+  (literal "{home}/.cargo/credentials.toml")
+  (literal "{home}/.config/devcode/auth.json")
+  (literal "{vault}"))
+(allow file-read-data
+  (literal "{home}/.ssh/config")
+  (literal "{home}/.ssh/known_hosts"))
+(deny file-write*
+  (subpath "{home}/.cargo/bin")
+  (literal "{home}/.cargo/env")
+  (literal "{home}/.cargo/config")
+  (literal "{home}/.cargo/config.toml")
+  (subpath "{home}/.bun/bin")
+  (subpath "{home}/.deno/bin")
+  (subpath "{home}/go/bin"))"##,
+        vault = vault.display(),
+    )
+}
+
 fn build_macos_seatbelt_profile(repo_root: &Path) -> String {
     let root = repo_root
         .canonicalize()
@@ -1999,7 +2167,8 @@ fn build_macos_seatbelt_profile(repo_root: &Path) -> String {
   (regex #"^/dev/fd/[0-9]+$")
   (literal "/dev/ptmx")
   (regex #"^/dev/ttys[0-9]+$")
-  (literal "/dev/dtracehelper"))"##,
+  (literal "/dev/dtracehelper")){protection}"##,
+        protection = seatbelt_protection_rules(&home),
         root = root.display(),
         extra_git_rules = extra_git_rules,
         home = home,
@@ -2730,5 +2899,173 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn force_pushes_and_hard_resets_are_blocked_however_they_are_spelled() {
+        for cmd in [
+            "git push --force",
+            "git push origin main --force",
+            "git push origin main --force-with-lease",
+            "git push origin -f",
+            "git push -uf origin main",
+            "git push origin +main",
+            "git push --mirror",
+            "git -C sub -c a.b=c push origin main --force",
+            "cargo test && git  push origin main --force",
+            "(git push origin main --force)",
+            "git push origin main \\\n  --force",
+            "GIT_TRACE=1 /usr/bin/git push origin main -f",
+            "bash -c 'git push origin main --force'",
+            "git reset HEAD~1 --hard",
+            "git -C sub reset --hard",
+        ] {
+            assert!(validate_safe_shell_command(cmd).is_err(), "allowed: {cmd}");
+        }
+        for cmd in [
+            "git push -u origin feature-f",
+            "git push --follow-tags origin main",
+            "git push -o ci.fast origin main",
+            "git reset --soft HEAD~1",
+            "git commit -m 'explain push origin --force'",
+            "git log -f --oneline",
+            "git push origin main && rm -f note.txt",
+        ] {
+            assert!(validate_safe_shell_command(cmd).is_ok(), "blocked: {cmd}");
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[tokio::test]
+    async fn pr_commits_leave_out_files_that_were_pending_before_the_session() {
+        let tmp = test_dir("pr-staging");
+        git(&tmp, &["init", "-b", "main"]);
+        git(&tmp, &["config", "user.name", "t"]);
+        git(&tmp, &["config", "user.email", "t@example.com"]);
+        git(&tmp, &["config", "commit.gpgsign", "false"]);
+        for name in ["a.txt", "gone.txt", "mine.txt"] {
+            fs::write(tmp.join(name), "one\n").unwrap();
+        }
+        git(&tmp, &["add", "-A"]);
+        git(&tmp, &["commit", "-m", "init"]);
+
+        // The user's own pending work: staged, untracked in a folder, and one devcode edits.
+        fs::write(tmp.join("mine.txt"), "user edit\n").unwrap();
+        git(&tmp, &["add", "mine.txt"]);
+        fs::create_dir_all(tmp.join("notes")).unwrap();
+        fs::write(tmp.join("notes/draft.md"), "draft\n").unwrap();
+        fs::write(tmp.join("shared.txt"), "user\n").unwrap();
+
+        let exec = ToolExecutor::new(tmp.clone(), OxRuntime::detect(&tmp, false).await, false)
+            .with_pending_baseline();
+
+        fs::write(tmp.join("a.txt"), "devcode\n").unwrap();
+        fs::write(tmp.join("notes/new [1].md"), "devcode\n").unwrap();
+        fs::write(tmp.join("shared.txt"), "user and devcode\n").unwrap();
+        fs::remove_file(tmp.join("gone.txt")).unwrap();
+
+        let (sha, note) = exec
+            .commit_session_changes(&json!({}), "work")
+            .await
+            .unwrap();
+        assert!(sha.is_some());
+        let note = note.unwrap();
+        assert!(
+            note.contains("mine.txt") && note.contains("notes/draft.md"),
+            "{note}"
+        );
+        let committed = git(&tmp, &["show", "--name-only", "--format=", "HEAD"]);
+        assert_eq!(
+            committed.lines().collect::<Vec<_>>(),
+            ["a.txt", "gone.txt", "notes/new [1].md", "shared.txt"]
+        );
+        assert_eq!(git(&tmp, &["diff", "--cached", "--name-only"]), "mine.txt");
+
+        // Nothing of the session's is left, so nothing is committed.
+        let (sha, note) = exec
+            .commit_session_changes(&json!({}), "again")
+            .await
+            .unwrap();
+        assert!(sha.is_none() && note.is_some());
+
+        // Named files and folders go in on request.
+        let (sha, note) = exec
+            .commit_session_changes(
+                &json!({ "include_files": ["mine.txt", "./notes/"] }),
+                "theirs",
+            )
+            .await
+            .unwrap();
+        assert!(sha.is_some() && note.is_none());
+        assert_eq!(git(&tmp, &["status", "--porcelain"]), "");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Runs the real protection rules against a stand-in home directory.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sandbox_hides_credentials_and_protects_installed_programs() {
+        let home = test_dir("sandbox-home").canonicalize().unwrap();
+        for dir in [".ssh", ".aws", ".cargo/bin", ".cargo/registry"] {
+            fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        for file in [
+            ".ssh/id_ed25519",
+            ".ssh/config",
+            ".aws/credentials",
+            ".cargo/credentials.toml",
+        ] {
+            fs::write(home.join(file), "x\n").unwrap();
+        }
+        let profile = format!(
+            "(version 1)\n(allow default){}",
+            seatbelt_protection_rules(&home.display().to_string())
+        );
+        let run = |script: &str| {
+            std::process::Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", &profile, "/bin/sh", "-c", script])
+                .current_dir(&home)
+                .output()
+                .unwrap()
+        };
+        let probe = run("true");
+        if String::from_utf8_lossy(&probe.stderr).contains("sandbox_apply") {
+            // Already inside another seatbelt sandbox, which cannot be nested.
+            let _ = fs::remove_dir_all(&home);
+            return;
+        }
+        assert!(
+            probe.status.success(),
+            "{}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        for script in [
+            "cat .ssh/id_ed25519",
+            "cat .aws/credentials",
+            "cat .cargo/credentials.toml",
+            "echo x > .cargo/bin/cargo",
+            "echo x > .cargo/config.toml",
+        ] {
+            assert!(!run(script).status.success(), "allowed: {script}");
+        }
+        for script in ["cat .ssh/config", "echo x > .cargo/registry/index"] {
+            assert!(run(script).status.success(), "denied: {script}");
+        }
+        let _ = fs::remove_dir_all(&home);
     }
 }
