@@ -94,6 +94,14 @@ At startup, `devcode-ox` checks whether `ox init` (`.sageox/`) has been initiali
 
 ---
 
+## Command Safety
+
+- **Sandbox (macOS, `sandbox_bash`, on by default):** `bash` commands may write only to the repository, temp dirs and common tool caches. They cannot read stored credentials (`~/.ssh` keys, `~/.aws`, `~/.azure`, `~/.config/gcloud`, `~/.gnupg`, `~/.kube`, `~/.netrc`, `~/.git-credentials`, Cargo and devcode credentials) or write to `~/.cargo/bin` and similar program folders, so `cargo install` has to be run outside devcode. Other files stay readable and the network stays open. There is no sandbox on Linux.
+- **Git guard:** force pushes and `git reset --hard` are refused in any argument order. It catches mistakes, not a command written to get around it.
+- **PR commits:** `create_pr` and `update_pr` leave out files that were already changed or untracked when the session started, and name them in the result. A file devcode also changed is committed whole.
+
+---
+
 ## First-Time Setup
 
 On first interactive launch (no config file anywhere), `devcode` runs `devcode setup`. It assigns three roles:

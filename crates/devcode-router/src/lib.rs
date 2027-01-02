@@ -415,7 +415,8 @@ impl HybridOrchestrator {
                 })
                 .map(|m| build_agent_ollama_provider(&config, m))
         };
-        let tools = ToolExecutor::new(active_root.clone(), ox.clone(), config.sandbox_bash);
+        let tools = ToolExecutor::new(active_root.clone(), ox.clone(), config.sandbox_bash)
+            .with_pending_baseline();
 
         let head_sha = read_git_head_sha(&active_root);
         let ox_insights = if let Some(ref sha) = head_sha {
